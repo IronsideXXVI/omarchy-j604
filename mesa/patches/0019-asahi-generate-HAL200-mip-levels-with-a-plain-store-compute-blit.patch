@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 27 Nov 2026 18:00:00 +0000
+Subject: [PATCH] asahi: generate HAL200 mip levels with a plain-store compute
+ blit
+
+util_gen_mipmap blits each level of a 2D image from the level above it.
+On HAL200 each of those blits is a render pass over the whole level, and
+a render pass loads and stores the whole surface. A texture regenerated
+every frame, such as a QuakeSpasm warp texture (10 levels at 512x512),
+pays one such pass per level.
+
+The compute blitter is off on AGX3 parts because its kernel writes
+through tile memory with a block image store, and AGX3 encodes block
+image stores only in end-of-tile programs. Add a variant that samples
+each source texel and writes it with an ordinary image store. Use it on
+HAL200 for the blits util_gen_mipmap makes: whole level n+1 from whole
+level n of the same 2D colour image, same format, linear filter, no
+integer, sRGB, compressed or depth formats. The image is moved to a
+writeable layout once, before its first compute mip level.
+
+AGX_MIP_CS=0 keeps the render blitter. AGX_MIP_STAT=1 prints cumulative
+batch and mip-blit counts every 200 frames and at exit.
+---
+ src/gallium/drivers/asahi/agx_batch.c |   2 +
+ src/gallium/drivers/asahi/agx_blit.c  | 189 +++++++++++++++++++++++++-
+ src/gallium/drivers/asahi/agx_pipe.c  |   5 +
+ src/gallium/drivers/asahi/agx_state.h |  11 +-
+ 4 files changed, 202 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/asahi/agx_batch.c b/src/gallium/drivers/asahi/agx_batch.c
+index b9213f9..e220127 100644
+--- a/src/gallium/drivers/asahi/agx_batch.c
++++ b/src/gallium/drivers/asahi/agx_batch.c
+@@ -1461,6 +1461,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+ 
+    if (batch->native_rejected) {
+       batch_debug(batch, "DROP");
++      agx_mip_stat_drop();
+       mesa_loge("asahi: dropping work: batch %u used state with no proven "
+                 "native encoding on %s; nothing was submitted",
+                 agx_batch_idx(batch), agx_chip_name(dev->chip));
+@@ -1556,6 +1557,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+ 
+    if (batch->native_rejected) {
+       batch_debug(batch, "DROP");
++      agx_mip_stat_drop();
+       mesa_loge("asahi: dropping work: batch %u used state with no proven "
+                 "native encoding on %s; nothing was submitted",
+                 agx_batch_idx(batch), agx_chip_name(dev->chip));
+diff --git a/src/gallium/drivers/asahi/agx_blit.c b/src/gallium/drivers/asahi/agx_blit.c
+index ca27916..bdde693 100644
+--- a/src/gallium/drivers/asahi/agx_blit.c
++++ b/src/gallium/drivers/asahi/agx_blit.c
+@@ -7,7 +7,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <inttypes.h>
+ #include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include "asahi/compiler/agx_nir_texture.h"
+ #include "asahi/layout/layout.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -22,6 +25,7 @@
+ #include "util/format/u_formats.h"
+ #include "util/hash_table.h"
+ #include "util/macros.h"
++#include "util/os_misc.h"
+ #include "util/ralloc.h"
+ #include "util/box.h"
+ #include "util/u_sampler.h"
+@@ -104,7 +108,7 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
+    }
+ 
+    nir_def *in_bounds;
+-   if (key->aligned) {
++   if (key->aligned && !key->plain_store) {
+       in_bounds = nir_imm_true(b);
+    } else {
+       in_bounds = nir_ige(b, logical_id_el_2d, nir_imm_ivec2(b, 0, 0));
+@@ -112,6 +116,28 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
+          nir_iand(b, in_bounds, nir_ilt(b, logical_id_el_2d, dimensions_el_2d));
+    }
+ 
++   if (key->plain_store) {
++      /* Each in-bounds thread samples its texel and stores it through the
++       * image's PBE descriptor; no tile memory, no workgroup barrier. */
++      nir_push_if(b, nir_ball(b, in_bounds));
++      {
++         nir_def *coords =
++            nir_ffma(b, nir_u2f32(b, logical_id_el_2d), trans_scale, trans_offs);
++         nir_def *texel =
++            nir_tex(b, coords, .texture_index = 0, .sampler_index = 0,
++                    .backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP,
++                    .dim = GLSL_SAMPLER_DIM_2D, .is_array = false,
++                    .dest_type = nir_type_float32);
++         nir_image_store(b, nir_imm_int(b, 0), nir_pad_vec4(b, image_pos_2d),
++                         zero, texel, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
++                         .image_array = false, .format = key->dst_format,
++                         .access = ACCESS_NON_READABLE,
++                         .src_type = nir_type_float32);
++      }
++      nir_pop_if(b, NULL);
++      return pipe_shader_from_nir(ctx, b->shader);
++   }
++
+    nir_def *colour0, *colour1;
+    nir_push_if(b, nir_ball(b, in_bounds));
+    {
+@@ -220,6 +246,138 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
+    return pipe_shader_from_nir(ctx, b->shader);
+ }
+ 
++/* AGX_MIP_STAT=1 counts, per process, what each flushed batch was and how
++ * the mip-level blits of glGenerateMipmap were done. */
++static struct {
++   uint64_t frames, render, compute, dropped, rt_l0, rt_ln;
++   uint64_t mip_cs, mip_rt, chains;
++} agx_mip_stat_n;
++
++static void
++agx_mip_stat_print(const char *when)
++{
++   fprintf(stderr,
++           "AGX_MIP_STAT %s frames=%" PRIu64 " render=%" PRIu64
++           " compute=%" PRIu64 " dropped=%" PRIu64 " rt_l0=%" PRIu64
++           " rt_ln=%" PRIu64 " mip_cs=%" PRIu64 " mip_rt=%" PRIu64
++           " chains=%" PRIu64 "\n",
++           when, agx_mip_stat_n.frames, agx_mip_stat_n.render,
++           agx_mip_stat_n.compute, agx_mip_stat_n.dropped,
++           agx_mip_stat_n.rt_l0, agx_mip_stat_n.rt_ln, agx_mip_stat_n.mip_cs,
++           agx_mip_stat_n.mip_rt, agx_mip_stat_n.chains);
++}
++
++static void
++agx_mip_stat_exit(void)
++{
++   agx_mip_stat_print("exit");
++}
++
++static bool
++agx_mip_stat_on(void)
++{
++   static int on = -1;
++   if (unlikely(on < 0)) {
++      const char *v = os_get_option("AGX_MIP_STAT");
++      on = v && v[0] == '1';
++      if (on)
++         atexit(agx_mip_stat_exit);
++   }
++   return on;
++}
++
++void
++agx_mip_stat_frame(void)
++{
++   if (!agx_mip_stat_on())
++      return;
++   if (++agx_mip_stat_n.frames % 200 == 0)
++      agx_mip_stat_print("f");
++}
++
++void
++agx_mip_stat_batch(struct agx_batch *batch)
++{
++   if (!agx_mip_stat_on())
++      return;
++   if (agx_batch_is_compute(batch)) {
++      agx_mip_stat_n.compute++;
++      return;
++   }
++   agx_mip_stat_n.render++;
++   if (batch->key.nr_cbufs && batch->key.cbufs[0].texture) {
++      if (batch->key.cbufs[0].level)
++         agx_mip_stat_n.rt_ln++;
++      else
++         agx_mip_stat_n.rt_l0++;
++   }
++}
++
++void
++agx_mip_stat_drop(void)
++{
++   if (agx_mip_stat_on())
++      agx_mip_stat_n.dropped++;
++}
++
++/* AGX_MIP_CS=0 keeps the render blitter for mip levels on HAL200. */
++static bool
++agx_mip_cs_on(void)
++{
++   static int on = -1;
++   if (unlikely(on < 0)) {
++      const char *v = os_get_option("AGX_MIP_CS");
++      on = !(v && v[0] == '0');
++   }
++   return on;
++}
++
++/* One level of util_gen_mipmap: the whole of level n+1 of a 2D colour image,
++ * filtered from the whole of level n of the same image, nothing else set. */
++static bool
++asahi_mip_level_blit_shape(const struct pipe_blit_info *info)
++{
++   const struct pipe_resource *res = info->src.resource;
++   const enum pipe_format f = info->dst.format;
++   const unsigned l = info->dst.level;
++
++   return info->dst.resource == res && l == info->src.level + 1 &&
++          res->target == PIPE_TEXTURE_2D && res->nr_samples <= 1 &&
++          info->src.format == f && res->format == f &&
++          info->filter == PIPE_TEX_FILTER_LINEAR &&
++          info->mask == util_format_get_mask(f) && !info->alpha_blend &&
++          !info->scissor_enable && !info->num_window_rectangles &&
++          !info->swizzle_enable && !info->sample0_only &&
++          info->src.box.x == 0 && info->src.box.y == 0 &&
++          info->src.box.z == 0 && info->src.box.depth == 1 &&
++          info->src.box.width == (int)u_minify(res->width0, l - 1) &&
++          info->src.box.height == (int)u_minify(res->height0, l - 1) &&
++          info->dst.box.x == 0 && info->dst.box.y == 0 &&
++          info->dst.box.z == 0 && info->dst.box.depth == 1 &&
++          info->dst.box.width == (int)u_minify(res->width0, l) &&
++          info->dst.box.height == (int)u_minify(res->height0, l) &&
++          !util_format_is_pure_integer(f) && !util_format_is_srgb(f) &&
++          !util_format_is_compressed(f) &&
++          !util_format_is_depth_or_stencil(f) &&
++          util_format_get_blocksize(f) <= 8;
++}
++
++/* HAL200 does mip levels with the plain-store compute blit: one dispatch per
++ * level in the compute stream instead of one render pass per level that
++ * loads and stores the whole level. */
++static bool
++asahi_mip_cs_blit_supported(struct agx_context *ctx,
++                            const struct pipe_blit_info *info)
++{
++   struct pipe_screen *screen = ctx->base.screen;
++
++   return agx_chip_native_hal200(agx_device(screen)->chip) && agx_mip_cs_on() &&
++          asahi_mip_level_blit_shape(info) &&
++          screen->is_format_supported(screen, info->dst.format,
++                                      PIPE_TEXTURE_2D, 0, 0,
++                                      PIPE_BIND_SHADER_IMAGE);
++}
++
+ static bool
+ asahi_compute_blit_supported(enum agx_chip chip,
+                              const struct pipe_blit_info *info)
+@@ -320,13 +478,21 @@ asahi_compute_restore(struct agx_context *ctx)
+ 
+ static void
+ asahi_compute_blit(struct pipe_context *ctx, const struct pipe_blit_info *info,
+-                   struct asahi_blitter *blitter)
++                   struct asahi_blitter *blitter, bool plain_store)
+ {
+    if (info->src.box.width == 0 || info->src.box.height == 0 ||
+        info->dst.box.width == 0 || info->dst.box.height == 0)
+       return;
+ 
+-   assert(asahi_compute_blit_supported(agx_device(ctx->screen)->chip, info));
++   assert(plain_store ||
++          asahi_compute_blit_supported(agx_device(ctx->screen)->chip, info));
++
++   /* The image store needs a writeable layout. Reallocate before saving
++    * state: the transition copies through the blitter itself. */
++   if (plain_store && !agx_resource(info->dst.resource)->layout.writeable_image)
++      agx_decompress(agx_context(ctx), agx_resource(info->dst.resource),
++                     "mip CS");
++
+    asahi_compute_save(agx_context(ctx));
+ 
+    unsigned depth = info->dst.box.depth;
+@@ -432,6 +598,7 @@ asahi_compute_blit(struct pipe_context *ctx, const struct pipe_blit_info *info,
+       .dst_format = info->dst.format,
+       .array = array,
+       .aligned = info->dst.box.width == width && info->dst.box.height == height,
++      .plain_store = plain_store,
+    };
+    struct hash_entry *ent = _mesa_hash_table_search(blitter->blit_cs, &key);
+    void *cs = NULL;
+@@ -865,9 +1032,23 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
+       return;
+    }
+ 
++   if (agx_mip_stat_on() && asahi_mip_level_blit_shape(info)) {
++      if (info->src.level == 0)
++         agx_mip_stat_n.chains++;
++      if (asahi_mip_cs_blit_supported(ctx, info))
++         agx_mip_stat_n.mip_cs++;
++      else
++         agx_mip_stat_n.mip_rt++;
++   }
++
++   if (asahi_mip_cs_blit_supported(ctx, info)) {
++      asahi_compute_blit(pipe, info, &ctx->compute_blitter, true);
++      return;
++   }
++
+    if (asahi_compute_blit_supported(agx_device(ctx->base.screen)->chip,
+                                     info)) {
+-      asahi_compute_blit(pipe, info, &ctx->compute_blitter);
++      asahi_compute_blit(pipe, info, &ctx->compute_blitter, false);
+       return;
+    }
+ 
+diff --git a/src/gallium/drivers/asahi/agx_pipe.c b/src/gallium/drivers/asahi/agx_pipe.c
+index 2f1d37a..f2c6053 100644
+--- a/src/gallium/drivers/asahi/agx_pipe.c
++++ b/src/gallium/drivers/asahi/agx_pipe.c
+@@ -1890,6 +1890,9 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+    while (agx_cleanup_batches(ctx) >= 0)
+       ;
+ 
++   if (flags & PIPE_FLUSH_END_OF_FRAME)
++      agx_mip_stat_frame();
++
+    if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
+        unlikely(screen->dev.debug & AGX_DBG_PERF)) {
+       perf_debug_ctx(ctx, "[Queue %u Frame %" PRIu64 "] draws=%" PRIu64
+@@ -2123,6 +2126,8 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
+       return;
+    }
+ 
++   agx_mip_stat_batch(batch);
++
+    if (batch->cdm.bo) {
+       agx_flush_compute(ctx, batch, &compute);
+       has_cdm = true;
+diff --git a/src/gallium/drivers/asahi/agx_state.h b/src/gallium/drivers/asahi/agx_state.h
+index 967eecf..a328001 100644
+--- a/src/gallium/drivers/asahi/agx_state.h
++++ b/src/gallium/drivers/asahi/agx_state.h
+@@ -865,7 +865,11 @@ struct asahi_blit_key {
+    enum pipe_format src_format, dst_format;
+    bool array;
+    bool aligned;
+-   bool pad[2];
++   /* Write each texel with an ordinary image store instead of the local
++    * pixel + block store pair (AGX3 encodes block stores only in EOT
++    * programs). */
++   bool plain_store;
++   bool pad[1];
+ };
+ static_assert(sizeof(struct asahi_blit_key) == 12, "packed");
+ 
+@@ -1412,6 +1416,11 @@ agx_map_texture_gpu(struct agx_resource *rsrc, unsigned z)
+ void agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
+                     const char *reason);
+ 
++/* AGX_MIP_STAT=1: cumulative batch and mip-blit counts on stderr. */
++void agx_mip_stat_frame(void);
++void agx_mip_stat_batch(struct agx_batch *batch);
++void agx_mip_stat_drop(void);
++
+ void agx_legalize_compression(struct agx_context *ctx,
+                               struct agx_resource *rsrc,
+                               enum pipe_format format);
+-- 
+2.47.0
+
