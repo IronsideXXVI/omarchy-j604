@@ -1445,3 +1445,7 @@ The base remains da8e1acf3656. Published 0001–0999 are unchanged. 1000–1003 
 # Kernel patch numbers: 1.1348 to 1.1653
 
 The base remains da8e1acf3656. Published 0001–1006 are unchanged. 1007 makes the ProRes decoder offer its 16-bit CAPTURE layouts (P216, P416) before the 8-bit ones, so a client that takes the first format it can map decodes 10- and 12-bit ProRes at full depth, and sets the CAPTURE format from a new frame header at once when the size or chroma format changes mid-stream. 1008 adds a refcounted floor word to the Apple PMC driver, held through the AP agent, and makes the ProRes driver hold its variant's floor (0x35 on T8132: DCS 5, SoC 3) from runtime resume to runtime suspend; the module parameter hold_floor turns it off. The kernel config is unchanged. Versions 1.1349 to 1.1652 were not released or published.
+
+# Kernel patch numbers: 1.1653 to 1.1661
+
+The base remains da8e1acf3656. Published 0001–1008 are unchanged. 1009 lets the PMP thermal driver hold a cool die reading through a long dark spell, scaled by the rise to the passive trip at 8 C/s and never over 10 s, and past 2 s only while the GPU rail reads idle (under 50 mW); the module parameter dark_hold_scaled (default on) turns it off, and dark_held_count and dark_gated_count count the held and the gated samples. The kernel config is unchanged. Versions 1.1654 to 1.1660 were not released or published.

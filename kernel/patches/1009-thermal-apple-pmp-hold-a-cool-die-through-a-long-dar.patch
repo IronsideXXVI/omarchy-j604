@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 27 Nov 2026 03:20:00 +0000
+Subject: [PATCH] thermal: apple-pmp: hold a cool die through a long dark spell
+ while the GPU is idle
+
+The PMP firmware publishes a die record only while its cluster has power.
+When every record is dark, the driver reuses the last reading for a fixed
+2 s, a bound taken from a J713 polled every 5 ms. On the J604 the raw poll
+runs every 50 ms while cool, and an idle desktop stays dark past 2 s every
+8 to 10 s (84 to 114 sensor error lines and 12 to 16 sensor decisions per
+129 s window on 1.1348). Each expiry caps both CPU clusters at their lowest
+clock and keeps the raw poll at 5 ms on CPU 8 for about 2 s of recovery:
+59 samples a second against the 20 the cool poll is meant to take.
+
+Scale the hold for a cool last reading by the rise it would take to reach
+the passive trip at 8 C/s, the rate the fixed hold already allows from
+90 C. It is never under 2 s and never over 10 s. A reading at or above
+90 C keeps the fixed 2 s, and -ENODEV, -EIO and -EAGAIN still fail at
+once. A dark spell ends at the first valid record, when a cluster has
+power again.
+
+Every die record is a CPU record, so a GPU under load would heat the die
+unseen through such a hold. Past the fixed 2 s the hold therefore applies
+only while the GPU rail reads idle: the power worker's newest PP1b read
+(one every 500 ms, the driver's own SMC read) succeeded, is at most 1 s
+old and is under 50 mW. An idle J604 GPU reads 0 mW there and the lightest
+benchmark load 0.61 W. Anything else, including no read yet, takes the
+stock error path at once. The power worker publishes no rail read while
+that error stands, so the hold does not come back in the same dark spell.
+A GPU load ends the hold at the first rail read that sees it. The rail
+stamp is CLOCK_MONOTONIC, which stops over a sleep, so every wake and
+every rebind clears it: no hold past 2 s until the rail is read again.
+
+dark_hold_scaled (0644, default Y) turns the scaled hold off for an A/B on
+one boot. dark_held_count (0444) counts samples held past 2 s,
+dark_gated_count (0444) the samples past 2 s that the GPU gate sent to the
+stock path.
+
+Measured on 1.1639, the same hold without the GPU gate, on 1.1348: PMP
+samples 59.1 -> 20.0/s, all-CPU timer expiries -44.7/s, sensor errors and
+decisions 0, die max 37 C against 39 C.
+---
+ drivers/thermal/apple-pmp-policy-test.c | 22 +++++++++++
+ drivers/thermal/apple-pmp-thermal.c     | 52 ++++++++++++++++++++++---
+ include/linux/soc/apple/pmp-cooling.h   | 46 ++++++++++++++++++++++
+ 3 files changed, 115 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/thermal/apple-pmp-policy-test.c b/drivers/thermal/apple-pmp-policy-test.c
+index 308c38713a7..19c2fecb2c7 100644
+--- a/drivers/thermal/apple-pmp-policy-test.c
++++ b/drivers/thermal/apple-pmp-policy-test.c
+@@ -131,6 +131,27 @@ static void apple_pmp_test_gpu_attachment(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
+ }
+ 
++static void apple_pmp_test_dark_hold_gate(struct kunit *test)
++{
++	u64 now = 10000000000ULL;
++
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(40000, false), APPLE_PMP_GATED_HOLD_NS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(90000, true), APPLE_PMP_GATED_HOLD_NS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(40000, true), 8250000000ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(0, true), APPLE_PMP_GATED_HOLD_MAX_NS);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gated_gpu_idle(0, now - 500000000ULL, 0, now));
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gated_gpu_idle(0, now - APPLE_PMP_GATED_GPU_AGE_NS,
++							 APPLE_PMP_GATED_GPU_IDLE_MW - 1, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now - APPLE_PMP_GATED_GPU_AGE_NS - 1,
++							  0, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now, APPLE_PMP_GATED_GPU_IDLE_MW, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now, 10520, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(-EIO, now, 0, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(-EAGAIN, now, 0, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, 0, 0, now));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now + 1, 0, now));
++}
++
+ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_fault_recovery),
+ 	KUNIT_CASE(apple_pmp_test_critical_confirmation),
+@@ -138,6 +159,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_gpu_budget_freshness),
+ 	KUNIT_CASE(apple_pmp_test_shared_power_arbitration),
+ 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
++	KUNIT_CASE(apple_pmp_test_dark_hold_gate),
+ 	{},
+ };
+ 
+diff --git a/drivers/thermal/apple-pmp-thermal.c b/drivers/thermal/apple-pmp-thermal.c
+index 2ebe14d0224..32bf3ff8d9b 100644
+--- a/drivers/thermal/apple-pmp-thermal.c
++++ b/drivers/thermal/apple-pmp-thermal.c
+@@ -110,6 +110,7 @@ static struct {
+ 	struct delayed_work power_work;
+ 	struct device *power_hwmon;
+ 	unsigned int rail_mw[3];
++	u64 rail_ns; /* when rail_mw was last read without an error */
+ 	int power_error;
+ 	u64 gpu_epoch;
+ 	bool power_polling;
+@@ -121,7 +122,7 @@ static struct {
+ 	u64 valid_ns;
+ 	long valid_mc;
+ 	u64 governor_ns;
+-	unsigned long long sample_count, governor_count;
++	unsigned long long sample_count, governor_count, dark_held_count, dark_gated_count;
+ 	struct apple_pmp_confirmation critical;
+ 	bool shutdown_requested;
+ 	struct hrtimer poll_timer;
+@@ -140,6 +141,18 @@ static struct {
+ module_param_named(sample_count, pmp_thermal.sample_count, ullong, 0444);
+ module_param_named(governor_count, pmp_thermal.governor_count, ullong, 0444);
+ module_param_named(ready, pmp_thermal.ready, bool, 0444);
++/* Samples held past the fixed 2 s dark hold; shows the scaled hold acted. */
++module_param_named(dark_held_count, pmp_thermal.dark_held_count, ullong, 0444);
++/* Samples past the fixed 2 s that the scaled hold would keep but the GPU gate did not. */
++module_param_named(dark_gated_count, pmp_thermal.dark_gated_count, ullong, 0444);
++
++/* Hold a cool die through a long all-dark spell while the GPU rail reads idle
++ * (pmp-cooling.h). Off restores the fixed 2 s hold at the next sample, so both can be
++ * measured on one boot.
++ */
++static bool dark_hold_scaled = true;
++module_param(dark_hold_scaled, bool, 0644);
++MODULE_PARM_DESC(dark_hold_scaled, "Scale the all-dark hold of a cool die up to 10 s while the GPU is idle (default Y)");
+ 
+ static int poll_cpu = APPLE_PMP_POLL_CPU;
+ /* Serializes moving the raw poll against arming it at setup and stopping it. */
+@@ -251,8 +264,10 @@ static void apple_pmp_power_work(struct work_struct *work)
+ 		     now - pmp_thermal.cooling.last_ns > 500000000ULL))
+ 		ret = -EAGAIN;
+ 	pmp_thermal.power_error = ret;
+-	if (!ret)
++	if (!ret) {
+ 		memcpy(pmp_thermal.rail_mw, mw, sizeof(mw));
++		pmp_thermal.rail_ns = now;
++	}
+ 	if (pmp_thermal.gpu_epoch != epoch) {
+ 		pmp_thermal.gpu_epoch = epoch;
+ 		p->level[2] = 8;
+@@ -444,10 +459,30 @@ static int __apple_pmp_sample(void)
+ 		pmp_thermal.valid_ns = snapshot.finished_ns;
+ 		pmp_thermal.valid_mc = value;
+ 	} else if (ret == -ENODATA && pmp_thermal.valid_ns &&
+-		   snapshot.finished_ns - pmp_thermal.valid_ns < APPLE_PMP_GATED_HOLD_NS &&
+ 		   pmp_thermal.valid_mc < APPLE_PMP_GATED_HOLD_MC) {
+-		value = pmp_thermal.valid_mc;
+-		ret = 0;
++		u64 dark_ns = snapshot.finished_ns - pmp_thermal.valid_ns;
++
++		if (dark_ns < APPLE_PMP_GATED_HOLD_NS) {
++			value = pmp_thermal.valid_mc;
++			ret = 0;
++		} else if (READ_ONCE(dark_hold_scaled) &&
++			   dark_ns < apple_pmp_gated_hold_ns(pmp_thermal.valid_mc, true)) {
++			/*
++			 * Not idle: the stock error path from here. The power worker then
++			 * stops publishing rail reads until a record is valid, so the
++			 * hold does not come back in this dark spell.
++			 */
++			if (apple_pmp_gated_gpu_idle(pmp_thermal.power_error,
++						     pmp_thermal.rail_ns,
++						     pmp_thermal.rail_mw[2],
++						     snapshot.finished_ns)) {
++				pmp_thermal.dark_held_count++;
++				value = pmp_thermal.valid_mc;
++				ret = 0;
++			} else {
++				pmp_thermal.dark_gated_count++;
++			}
++		}
+ 	}
+ 	was_confirmed = pmp_thermal.critical.confirmed;
+ 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
+@@ -924,6 +959,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+ 	pmp_thermal.sensors = sensors;
+ 	pmp_thermal.cached_error = -EAGAIN;
+ 	pmp_thermal.power_error = -EAGAIN;
++	pmp_thermal.rail_ns = 0;
+ 	pmp_thermal.valid_ns = 0;
+ 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
+ 	pmp_thermal.shutdown_requested = false;
+@@ -964,6 +1000,12 @@ static void apple_pmp_thermal_complete(struct device *dev)
+ {
+ 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
+ 
++	/*
++	 * CLOCK_MONOTONIC stops over a sleep, so a rail read from before it would look
++	 * fresh: the GPU gate of the dark hold stays shut until the rail is read again.
++	 */
++	scoped_guard(mutex, &pmp_thermal.lock)
++		pmp_thermal.rail_ns = 0;
+ 	if (!pmp_thermal.sleep_paused)
+ 		return;
+ 	pmp_thermal.sleep_paused = false;
+diff --git a/include/linux/soc/apple/pmp-cooling.h b/include/linux/soc/apple/pmp-cooling.h
+index 29ff8bc74b6..0a4cb077173 100644
+--- a/include/linux/soc/apple/pmp-cooling.h
++++ b/include/linux/soc/apple/pmp-cooling.h
+@@ -27,6 +27,52 @@
+  */
+ #define APPLE_PMP_GATED_HOLD_NS 2000000000ULL
+ #define APPLE_PMP_GATED_HOLD_MC 90000
++/*
++ * On the J604, with the raw poll at 50 ms while cool, an idle desktop stays dark past
++ * the fixed hold every 8 to 10 s. Each expiry is a sensor error: both clusters are
++ * capped at their lowest clock and the poll runs at 5 ms for about 2 s of recovery.
++ * A dark spell ends as soon as any cluster has power again, since its record is then
++ * valid. For a cool last reading the hold may therefore last as long as a rise of
++ * 8 C/s from it stays under the passive trip, the same rise the fixed hold allows
++ * from APPLE_PMP_GATED_HOLD_MC. It is never under the fixed hold and never over
++ * APPLE_PMP_GATED_HOLD_MAX_NS: 8.25 s at 40 C, 6.5 s at 54 C. Past the fixed hold it
++ * applies only while apple_pmp_gated_gpu_idle() holds.
++ */
++#define APPLE_PMP_GATED_HOLD_MAX_NS 10000000000ULL
++#define APPLE_PMP_GATED_NS_PER_MC \
++	(APPLE_PMP_GATED_HOLD_NS / (APPLE_PMP_PASSIVE_MC - APPLE_PMP_GATED_HOLD_MC))
++
++static inline unsigned long long apple_pmp_gated_hold_ns(long valid_mc, bool scaled)
++{
++	unsigned long long hold;
++
++	if (!scaled || valid_mc >= APPLE_PMP_GATED_HOLD_MC)
++		return APPLE_PMP_GATED_HOLD_NS;
++	hold = (unsigned long long)(APPLE_PMP_PASSIVE_MC - valid_mc) *
++	       APPLE_PMP_GATED_NS_PER_MC;
++	if (hold < APPLE_PMP_GATED_HOLD_NS)
++		return APPLE_PMP_GATED_HOLD_NS;
++	return hold > APPLE_PMP_GATED_HOLD_MAX_NS ? APPLE_PMP_GATED_HOLD_MAX_NS : hold;
++}
++/*
++ * Every die record is a CPU record: a GPU under load heats the die unseen while the CPU
++ * clusters are dark. So the hold may pass APPLE_PMP_GATED_HOLD_NS only while the GPU
++ * rail (SMC PP1b, read by the power worker every 500 ms) reads idle: the newest read
++ * succeeded, is at most APPLE_PMP_GATED_GPU_AGE_NS old and is under
++ * APPLE_PMP_GATED_GPU_IDLE_MW. An idle J604 GPU reads 0 mW there, the lightest
++ * benchmark load 0.61 W. No read yet, a failed read or an older one is not idle.
++ */
++#define APPLE_PMP_GATED_GPU_IDLE_MW 50
++#define APPLE_PMP_GATED_GPU_AGE_NS 1000000000ULL
++
++static inline bool apple_pmp_gated_gpu_idle(int rail_error, unsigned long long rail_ns,
++					    unsigned int gpu_mw, unsigned long long now_ns)
++{
++	if (rail_error || !rail_ns || now_ns < rail_ns ||
++	    now_ns - rail_ns > APPLE_PMP_GATED_GPU_AGE_NS)
++		return false;
++	return gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW;
++}
+ 
+ struct apple_pmp_cooling {
+ 	unsigned long long last_ns, good_ns, anchor_ns, release_ns;
+-- 
+2.43.0
+
