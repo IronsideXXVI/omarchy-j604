@@ -6,7 +6,7 @@ INSTALLED-SET-NOW sha256 37bafc92b4936dc542505be073d6ff53f5f6824cdc137bbefd175fd
 GOOD: 1.1661 (1d17405d3364) + mesa 1.8310 + mlx 0.7.55 + audio 6.605 + omarchy-mac 0.2.7-2.38
 DATE: 2026-12-01 0322Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
 ISET: cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines; GAP4 l.90951)
-NOTE: Linux numbers: builds 1.1653 to 1.1661 + mesa 1.8310 + mlx 0.7.55 + audio 6.605 + omarchy-mac 2.38, stock settings unless named. Rows on current set cite prev 87ea2e26. Outlined bars are provisional.
+NOTE: Linux builds 1.1653 to 1.1661 + userland carries, stock defaults. Current set: 37bafc92. Outlined bars are provisional.
 | Row | Name | Native | Ours | Unit | Dir | % | State | N | Note | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 43 | Speakers | 0.009694 | 0.003698 | rmsFS loop | hi | 38.1 | PROV | 9 | n 9/10; Linear rmsFS (10 to the dB over 20). aurora-audio 4.1.aurora3-6.605 shipped prev cdcc3149 (l.592, reverts 0009 to upstream J314/J504 FIRs): loop -48.64 dBFS vs macOS -40.27 (+8.59 dB / +24.0 pts vs 6.604); 1 kHz tone +34.3 dB over floor, vol201=6/6 faults=0. PROV-WHY: macOS n 9 under 10 and input volume ours 1.00 vs macOS 50 | l.123528 l.130399 |
