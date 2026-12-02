@@ -1,12 +1,12 @@
 # PARITY-NOW: J604 Omarchy vs macOS, one line per hardware block (ROWS, Nov 14 18:35Z; GOOD = linux-aurora-next 1.910; brought to 1.929 by UP 1200Z Nov 15, lead 11:54Z: rows 6 19 20 23 27 28 31 43 50 52 53 54 + new 56 57; row 20 to 1.932 by UP 1450Z; row 20 to 1.934 by UP 1548Z; GOOD = linux-aurora 1.946 (K2 24283, committed 03:45Z Nov 16), TRAIN MEASURE k946 24376; row 53 to 1.945 + new row 58 by UP 0402Z Nov 16; GOOD = linux-aurora-next 1.947 (K2 25168/25178, committed 04:55Z Nov 16, try 2 after the gate pin, lead-788 25031), TRAIN MEASURE k947 25276 (GPU 41 / CPU 99 / RAM 100 / DISPLAY 104; reboot 221 s); row 58 note by UP 0510Z Nov 16)
 
 INSTALLED-SET sha256 cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines)
-INSTALLED-SET-NOW sha256 de3e35a5ceafa7e9287af8985e5431adc8fafea0354401b56b9e8363ad8b0649 (set de3e35a5ceafa7e9 (956 pkgs))
+INSTALLED-SET-NOW sha256 0b7f9561d64b633fc08c97140d8c83a19e3ad057b9ac70c34b09d4e2d7899835 (set 0b7f9561d64b633f (956 pkgs))
 <!-- ITEM55-TABLE BEGIN v2 -->
-GOOD: 1.1686 (1e959da5e66c) + mesa 1.8323 + pw 1.6.11-2.604 + mlx 0.7.55-3 + audio 6.605 + omarchy-mac 2.43
-DATE: 2026-12-02 1552Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
+GOOD: 1.1686 (1e959da5e66c) + mesa 1.8323 + pw 1.6.11-2.604 + mlx 0.7.55-3 + audio 6.605 + omarchy-mac 2.44
+DATE: 2026-12-02 1602Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
 ISET: cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines; GAP4 l.90951)
-NOTE: set de3e35a5ceafa7e9 (956 pkgs); linux-aurora-next 1.1686 + mesa 1.8323 + pw 1:1.6.11-2.604 + omarchy-mlx 0.7.55-3.604 + aurora-audio 6.605 + omarchy-mac 0.2.7-2.43
+NOTE: set 0b7f9561d64b633f (956 pkgs); linux-aurora-next 1.1686 + mesa 1.8323 + pw 1:1.6.11-2.604 + omarchy-mlx 0.7.55-3.604 + aurora-audio 6.605 + omarchy-mac 0.2.7-2.44
 | Row | Name | Native | Ours | Unit | Dir | % | State | N | Note | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 23 | Ports idle power | 188.8 | 248.74 | mW PPSR | lo | 75.9 | PCT | 10 | n 10/10; n 10/10; GOOD 1.1684 prev 1c69104f detached quiet-rails 10x15s (bl=140/140, tt_ident=yes/yes, 0 faults): PPSR 248.74 mW vs native NB6 188.8 mW -> 75.9 pct (panel_idle_rtp flat -0.09 mW, APTFixedRR=5 regressed +47.02 mW; firmware/DCP-bounded) | l.109892 l.110007 l.130278 |
