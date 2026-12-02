@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 22:21:00 -0600
+Subject: [PATCH 1018/1034] pmdomain/ane: fix H16 ANE cold power-cycle reset
+ hazard on T8132
+
+On T8132 (J604), the H16 ANE backend powers off its five domains and three
+DARTs after h16_idle_off_ms (1000 ms) of idle time and cold-boots the
+engine on the next request. Three defects in the PMGR and H16 cold-cycle
+paths combine to risk a hard watchdog reset during repeated idle
+power-off / wake cycles:
+
+1. drivers/pmdomain/apple/pmgr-pwrstate.c: apple_pmgr_ps_set() gates the
+   1 ms BUSY-settle wait on ps->macos_lower (T8140 only), yet ran
+   apple_pmgr_ps_unlatch_off() at runtime on every SoC whenever ACTUAL
+   reached 0 while BUSY was still set. Because ACTUAL can read 0 briefly
+   before BUSY clears, T8132 silently pulsed APPLE_PMGR_PS_RESET on domains
+   whose block was still busy; a PS reset of a busy ANE domain can reset
+   the SoC. Restrict the off-with-BUSY PS reset pulse to T8140
+   (ps->macos_lower), matching upstream.
+
+2. drivers/accel/ane/ane_h16_backend.c: on cold-sleep platforms,
+   ane_h16_power_down() suspended the DARTs first and powered down
+   ane_base/td/mpm/cpu while the ANE CPU was still running (RUN set in
+   cpu_control), and called ane_h16_busy(h, false) which re-armed idle
+   work during power-down. Halt the ANE CPU (clear cpu_control with a
+   non-posted readback and short drain) and power off ane_base/td/mpm/cpu
+   while the DARTs and ane_sys remain powered, then suspend the DARTs and
+   drop ane_sys last. On power-up, raise ane_sys and confirm via
+   apple_pmgr_ps_verify_state() that TARGET/ACTUAL are active and BUSY is
+   clear before resuming the DARTs (whose runtime resume runs with IRQs
+   masked via pm_runtime_irq_safe), then raise and verify
+   ane_cpu/mpm/td/base before any engine MMIO runs.
+
+3. drivers/accel/ane/ane_h16_backend.c: ane_h16_power_cycle(h, true)
+   unconditionally called ane_h16_sys_cycle(), which returns -EINVAL when
+   ane_sys already transitioned off during ane_h16_power_down() after
+   ane_pm_drop_link_votes(). Only cycle ane_sys when it stayed on.
+
+Add a KUnit test in pmgr-pwrstate-test.c covering non-macos_lower vs
+macos_lower power-off with BUSY set.
+---
+ drivers/accel/ane/ane_h16_backend.c         | 93 +++++++++++++++------
+ drivers/pmdomain/apple/pmgr-pwrstate-test.c | 21 +++++
+ drivers/pmdomain/apple/pmgr-pwrstate.c      | 21 +++--
+ 3 files changed, 104 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/accel/ane/ane_h16_backend.c b/drivers/accel/ane/ane_h16_backend.c
+index ecad2f401..264a32ce1 100644
+--- a/drivers/accel/ane/ane_h16_backend.c
++++ b/drivers/accel/ane/ane_h16_backend.c
+@@ -211,6 +211,7 @@ static void ane_h16_quarantine(void *ctx, int error)
+ #define ANE_H16_CMD_SUSPEND 0x24
+ #define ANE_H16_WARM_BOOT 1
+ 
++static void ane_h16_release_floors(struct ane_h16_device *h);
+ static void ane_h16_busy(void *ctx, bool busy);
+ static void ane_h16_idle_arm(struct ane_h16_device *h);
+ static void ane_h16_sleep_trace(struct ane_h16_device *h, const char *when);
+@@ -309,45 +310,81 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
+ 	return status & BIT(2) ? 0 : -ETIMEDOUT;
+ }
+ 
+-/* Reverse of acquisition: perf floor, DARTs, then base, td, mpm, cpu, sys. */
++/*
++ * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
++ * power off base, td, mpm and cpu while the DARTs and sys stay powered so any
++ * in-flight DMA still has live translations, then suspend the DARTs and drop
++ * sys last.
++ */
+ static void ane_h16_power_down(struct ane_h16_device *h, const char *why)
+ {
+ 	unsigned int i;
+ 
+-	ane_h16_busy(h, false);
++	ane_h16_release_floors(h);
+ 	ane_h16_irq_wait_set(h, false);
++	if (h->engine_on && !h->boot.soc->sleep_warm && h->boot.build) {
++		h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
++				     h->boot.build->cpu_control, 0);
++		(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
++					  h->boot.build->cpu_control);
++		h->boot.transport_ops->write_barrier(h->boot.ctx);
++		usleep_range(50, 100);
++	}
++	for (i = h->powered; i-- > 1; )
++		pm_runtime_put_sync(h->power[i]);
+ 	for (i = ARRAY_SIZE(h->dart); i-- > 0; )
+ 		pm_runtime_put_sync(h->dart[i]);
+-	for (i = h->powered; i-- > 0; )
+-		pm_runtime_put_sync(h->power[i]);
++	if (h->powered)
++		pm_runtime_put_sync(h->power[0]);
+ 	h->engine_on = false;
+ 	dev_info(h->dev, "H16 ANE: powered down (%s)\n", why);
+ }
+ 
+-/* The five domains in order, then the DARTs (their resume restores SID0). */
++/*
++ * Raise sys and confirm it settled with BUSY clear before restoring the DARTs,
++ * then raise cpu, mpm, td and base and confirm each settled before engine MMIO.
++ */
+ static int ane_h16_power_up(struct ane_h16_device *h)
+ {
+-	unsigned int i, j;
++	unsigned int i = 0, j = 0;
+ 	int ret;
+ 
+-	for (i = 0; i < h->powered; i++) {
+-		ret = pm_runtime_resume_and_get(h->power[i]);
+-		if (ret < 0)
+-			goto power;
++	if (!h->powered)
++		return -ENODEV;
++	ret = pm_runtime_resume_and_get(h->power[0]);
++	if (ret < 0)
++		return ret;
++	ret = apple_pmgr_ps_verify_state(h->power[0], true);
++	if (ret && ret != -EOPNOTSUPP) {
++		dev_err(h->dev, "H16 ANE: sys domain did not settle on (%d)\n", ret);
++		goto power0;
+ 	}
+ 	for (j = 0; j < ARRAY_SIZE(h->dart); j++) {
+ 		ret = pm_runtime_resume_and_get(h->dart[j]);
+ 		if (ret < 0)
+ 			goto dart;
+ 	}
++	for (i = 1; i < h->powered; i++) {
++		ret = pm_runtime_resume_and_get(h->power[i]);
++		if (ret < 0)
++			goto power;
++		ret = apple_pmgr_ps_verify_state(h->power[i], true);
++		if (ret && ret != -EOPNOTSUPP) {
++			dev_err(h->dev, "H16 ANE: domain %u did not settle on (%d)\n", i, ret);
++			i++;
++			goto power;
++		}
++	}
+ 	h->engine_on = true;
+ 	return 0;
++power:
++	while (i-- > 1)
++		pm_runtime_put_sync(h->power[i]);
+ dart:
+ 	while (j--)
+ 		pm_runtime_put_sync(h->dart[j]);
+-power:
+-	while (i--)
+-		pm_runtime_put_sync(h->power[i]);
++power0:
++	pm_runtime_put_sync(h->power[0]);
+ 	return ret;
+ }
+ 
+@@ -497,7 +534,7 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
+ 			return ret ?: -EIO;
+ 		}
+ 	}
+-	if (verify) {
++	if (verify && (!h->genpd[0].added || h->genpd[0].offs == offs[0])) {
+ 		ret = ane_h16_sys_cycle(h);
+ 		if (ret) {
+ 			ret = ane_h16_power_up(h) ?: ret;
+@@ -1500,27 +1537,33 @@ static int ane_h16_attach_perf(struct ane_h16_device *h)
+ 	return 0;
+ }
+ 
++static void ane_h16_release_floors(struct ane_h16_device *h)
++{
++	apple_clpc_ane_set_active(h->clpc, false);
++	if (h->perf && h->perf_held) {
++		pm_runtime_mark_last_busy(h->perf);
++		pm_runtime_put_autosuspend(h->perf);
++		h->perf_held = false;
++	}
++}
++
+ static void ane_h16_busy(void *ctx, bool busy)
+ {
+ 	struct ane_h16_device *h = ctx;
+ 
+-	apple_clpc_ane_set_active(h->clpc, busy);
+-	/* Idle from the end of the last request on. */
+ 	if (!busy) {
++		ane_h16_release_floors(h);
++		/* Idle from the end of the last request on. */
+ 		WRITE_ONCE(h->idle_since, ktime_get_ns());
+ 		ane_h16_idle_arm(h);
++		return;
+ 	}
++	apple_clpc_ane_set_active(h->clpc, true);
+ 	if (!h->perf)
+ 		return;
+-	if (busy) {
+-		/* Best effort: without the floor the request still runs, slower. */
+-		if (!h->perf_held && pm_runtime_resume_and_get(h->perf) >= 0)
+-			h->perf_held = true;
+-	} else if (h->perf_held) {
+-		pm_runtime_mark_last_busy(h->perf);
+-		pm_runtime_put_autosuspend(h->perf);
+-		h->perf_held = false;
+-	}
++	/* Best effort: without the floor the request still runs, slower. */
++	if (!h->perf_held && pm_runtime_resume_and_get(h->perf) >= 0)
++		h->perf_held = true;
+ }
+ 
+ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *h);
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate-test.c b/drivers/pmdomain/apple/pmgr-pwrstate-test.c
+index a6316f001..5282f2ff1 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate-test.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate-test.c
+@@ -368,6 +368,26 @@ static void pmgr_ps_power_on_no_reset_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+ }
+ 
++/* Reaching off with BUSY set pulses PS reset only on T8140 (macos_lower). */
++static void pmgr_ps_power_off_busy_macos_lower_only_test(struct kunit *test)
++{
++	struct pmgr_ps_test_reg *r;
++	struct apple_pmgr_ps *ps;
++
++	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
++	r->latched = true;
++	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
++	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
++	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_BUSY);
++
++	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, true, &r);
++	ps->macos_lower = true;
++	r->latched = true;
++	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
++	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
++	KUNIT_EXPECT_FALSE(test, r->val & (APPLE_PMGR_BUSY | APPLE_PMGR_PS_RESET));
++}
++
+ /*
+  * Consumer-switched states: a state word at offset 0 whose actual state
+  * follows the target (the history bits are set by a power-gate and cleared
+@@ -781,6 +801,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
+ 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
+ 	KUNIT_CASE(pmgr_ps_power_on_latch_sticky_test),
+ 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
++	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
+ 	KUNIT_CASE(pmgr_ps_consumer_native_test),
+ 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
+ 	KUNIT_CASE(pmgr_ps_consumer_plain_test),
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate.c b/drivers/pmdomain/apple/pmgr-pwrstate.c
+index 06e68e390..03e53ff79 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate.c
+@@ -331,7 +331,12 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
+ 	 * and the sleep engine, which powers them up itself in a wake that keeps DRAM
+ 	 * up, stalls on a latched one until its watchdog resets the SoC. Only a PS
+ 	 * reset clears it, and the domain is off, so pulse one as on the power-on
+-	 * path (not in a system sleep transition, see apple_pmgr_ps_clear_latch()).
++	 * path.
++	 *
++	 * T8140 only. Other SoCs do not need it: on T8112 the gfx domain reaches
++	 * off with BUSY set before every system sleep and is fine left that way,
++	 * while a PS reset of a domain whose block is still busy can reset the
++	 * whole SoC (a hung ANE does on T8112).
+ 	 */
+ 	/*
+ 	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
+@@ -344,15 +349,19 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
+ 						APPLE_PMGR_BUSY_SETTLE_US);
+ 
+ 	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY) &&
+-	    !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) && (!ps->system_sleep || ps->macos_lower) &&
+-	    !ps->wait_parent && !ps->strict_state && !ps->externally_clocked) {
+-		/* macOS never needs this: say so when it does. */
+-		if (ps->macos_lower)
++	    !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) && !ps->wait_parent &&
++	    !ps->strict_state && !ps->externally_clocked) {
++		if (ps->macos_lower) {
++			/* macOS never needs this: say so when it does. */
+ 			dev_info_ratelimited(ps->dev,
+ 					     "PS %s: off with BUSY%s: %#x; cleared by a PS reset\n",
+ 					     genpd->name, ps->system_sleep ? " in a system sleep" : "",
+ 					     cur);
+-		apple_pmgr_ps_unlatch_off(ps, &cur);
++			apple_pmgr_ps_unlatch_off(ps, &cur);
++		} else {
++			dev_dbg(ps->dev, "PS %s: off with BUSY: %#x; left as it is\n",
++				genpd->name, cur);
++		}
+ 	}
+ 
+ report:

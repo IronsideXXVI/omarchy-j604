@@ -1,0 +1,196 @@
+From ed73010740a2f3035f5c6d13d477e63140305ff5 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 22:40:09 -0600
+Subject: [PATCH] agx: enable native AGX3B int2flt byte-to-float conversions on
+ G16G/G17P
+
+AGX3B (G16G/G17P) already implements, witnesses, and packs native narrow
+int2flt byte conversions (AGX_CONVERT_S8_TO_F to f16/f32 and
+AGX_CONVERT_U8_TO_F to f32) in agx3_alu_narrow_int_to_float() and
+agx3_pack_binary.c, tested by AGX3PackBinary.G17PNarrowIntToFloatUsesNativeInt2flt.
+However, agx_lower_agx3_half_converts(), agx_emit_alu(), and
+agx_optimize_nir() gated the byte-to-float direct path and NIR folding
+passes (agx_nir_fold_byte_to_float / agx_nir_fold_ubyte_to_float) only
+to AGX3C (M5), forcing G16G/G17P through redundant 0xff masks, 5-instr
+signed byte sign-extensions, and U16/S16 conversions.
+
+Enable the native byte-to-float path and NIR byte-to-float fold passes
+for AGX_ISA_ENCODING_AGX3B, extend the direct u2u8/i2i8 bypass in
+agx_emit_alu() to 32-bit inputs via low-half subdivide, add u2f32(u2u8)
+narrowing folds in agx_nir_algebraic.py, and extend M5ByteToFloat unit
+tests to assert native byte conversion instruction counts on G16G/G17P.
+---
+ src/asahi/compiler/agx_compile.c              | 74 +++++++++++++------
+ src/asahi/compiler/agx_nir_algebraic.py       |  4 +
+ .../compiler/test/test-m5-byte-to-float.cpp   | 13 +++-
+ 3 files changed, 64 insertions(+), 27 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+index 557ea05..e154d44 100644
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -4772,17 +4772,21 @@ agx_lower_agx3_half_converts(agx_context *ctx)
+             I->src[0].value != AGX_CONVERT_S8_TO_F)))
+          continue;
+ 
+-      /* M5 converts a signed byte to a half or a float natively (every
+-       * byte value at every position of a half, both result widths, tested
+-       * on G17C). G18 keeps the halfword fallback below. */
+-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_g18g &&
++      /* AGX3B (G16G/G17P) and M5 (AGX3C) convert a signed byte to a half or a
++       * float, and an unsigned byte to a float, natively via int2flt
++       * (agx3_alu_narrow_int_to_float). G18 keeps the halfword fallback. */
++      const bool native_byte_to_float =
++         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
++         (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_g18g);
++
++      if (native_byte_to_float &&
+           I->src[0].value == AGX_CONVERT_S8_TO_F && I->round == AGX_ROUND_RTE &&
+           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
+           I->src[1].size == AGX_SIZE_16 && !I->src[1].abs && !I->src[1].neg &&
+           !I->src[1].memory)
+          continue;
+ 
+-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !is_g18g &&
++      if (native_byte_to_float &&
+           I->src[0].value == AGX_CONVERT_U8_TO_F && I->round == AGX_ROUND_RTE &&
+           I->dest[0].size == AGX_SIZE_32 && I->src[1].size == AGX_SIZE_16 &&
+           !I->src[1].abs && !I->src[1].neg && !I->src[1].memory)
+@@ -8754,16 +8758,27 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
+ 
+       /* As for i2f below: the unsigned-byte float32 conversion reads only
+        * the low eight bits of its half (agx_nir_fold_ubyte_to_float). */
+-      if (src_sz == 8 && sz == 32 &&
+-          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+-          !agx_is_g18g(&b->shader->key->dev)) {
++      const bool native_u8_to_f32 =
++         b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
++         (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
++          !agx_is_g18g(&b->shader->key->dev));
++      if (src_sz == 8 && sz == 32 && native_u8_to_f32) {
+          nir_alu_instr *narrow = nir_src_as_alu(instr->src[0].src);
+          if (narrow &&
+              (narrow->op == nir_op_u2u8 || narrow->op == nir_op_i2i8) &&
+-             nir_src_bit_size(narrow->src[0].src) == 16)
+-            return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_U8_TO_F),
+-                                  agx_alu_src_index(b, narrow->src[0]),
+-                                  AGX_ROUND_RTE);
++             !nir_src_is_const(narrow->src[0].src)) {
++            const unsigned nbits = nir_src_bit_size(narrow->src[0].src);
++            if (nbits == 16) {
++               return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_U8_TO_F),
++                                     agx_alu_src_index(b, narrow->src[0]),
++                                     AGX_ROUND_RTE);
++            } else if (nbits == 32) {
++               agx_index low = agx_temp(b->shader, AGX_SIZE_16);
++               agx_subdivide_to(b, low, agx_alu_src_index(b, narrow->src[0]), 0);
++               return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_U8_TO_F),
++                                     low, AGX_ROUND_RTE);
++            }
++         }
+       }
+ 
+       enum agx_convert mode = (src_sz == 32)   ? AGX_CONVERT_U32_TO_F
+@@ -8779,18 +8794,29 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
+          UNREACHABLE("64-bit conversions unimplemented");
+ 
+       /* The signed-byte conversion reads only the low eight bits of its half
+-       * register, so the byte of a u2u8/i2i8 of a half needs no mask
++       * register, so the byte of a u2u8/i2i8 of a half or word needs no mask
+        * (agx_nir_fold_byte_to_float). */
+-      if (src_sz == 8 &&
+-          b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+-          !agx_is_g18g(&b->shader->key->dev)) {
++      const bool native_s8_to_f =
++         b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
++         (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
++          !agx_is_g18g(&b->shader->key->dev));
++      if (src_sz == 8 && native_s8_to_f) {
+          nir_alu_instr *narrow = nir_src_as_alu(instr->src[0].src);
+          if (narrow &&
+              (narrow->op == nir_op_u2u8 || narrow->op == nir_op_i2i8) &&
+-             nir_src_bit_size(narrow->src[0].src) == 16)
+-            return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_S8_TO_F),
+-                                  agx_alu_src_index(b, narrow->src[0]),
+-                                  AGX_ROUND_RTE);
++             !nir_src_is_const(narrow->src[0].src)) {
++            const unsigned nbits = nir_src_bit_size(narrow->src[0].src);
++            if (nbits == 16) {
++               return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_S8_TO_F),
++                                     agx_alu_src_index(b, narrow->src[0]),
++                                     AGX_ROUND_RTE);
++            } else if (nbits == 32) {
++               agx_index low = agx_temp(b->shader, AGX_SIZE_16);
++               agx_subdivide_to(b, low, agx_alu_src_index(b, narrow->src[0]), 0);
++               return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_S8_TO_F),
++                                     low, AGX_ROUND_RTE);
++            }
++         }
+       }
+ 
+       enum agx_convert mode = (src_sz == 32)   ? AGX_CONVERT_S32_TO_F
+@@ -10651,10 +10677,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
+    if (byte_indices)
+       NIR_PASS(_, nir, agx_nir_lower_imul64, false);
+ 
+-   /* Before the shift fusions below rewrite the byte extracts it matches. */
+-   /* M5 only: G18 legalizes byte conversions through its halfword forms
+-    * (agx_lower_agx3_half_converts). */
+-   if (m5 && !g18_scans) {
++   /* Before the shift fusions below rewrite the byte extracts it matches.
++    * AGX3B (G16G/G17P) and M5 (AGX3C) convert bytes natively via int2flt;
++    * G18 legalizes byte conversions through its halfword forms. */
++   if (byte_indices || (m5 && !g18_scans)) {
+       NIR_PASS(_, nir, agx_nir_fold_byte_to_float);
+       NIR_PASS(_, nir, agx_nir_fold_ubyte_to_float);
+    }
+diff --git a/src/asahi/compiler/agx_nir_algebraic.py b/src/asahi/compiler/agx_nir_algebraic.py
+index 93d7c3d..c6789f4 100644
+--- a/src/asahi/compiler/agx_nir_algebraic.py
++++ b/src/asahi/compiler/agx_nir_algebraic.py
+@@ -487,10 +487,14 @@ for conv in ['i2f32', 'i2f16']:
+ # int2flt (float32 results only). Bytes 1 and 3 cost two either way.
+ fold_ubyte_to_float = [
+     (('u2f32', ('iand', ('u2u32', 'a@16'), 0xff)), ('u2f32', ('u2u8', a))),
++    (('u2f32', ('u2u8', ('u2u32', 'a@16'))), ('u2f32', ('u2u8', a))),
++    (('u2f32', ('u2u8', ('i2i32', 'a@16'))), ('u2f32', ('u2u8', a))),
+     (('u2f32', ('iand', 'a@32', 0xff)),
+      ('u2f32', ('u2u8', ('unpack_32_2x16_split_x', a)))),
+     (('u2f32', ('iand', ('ushr', 'a@32', 16), 0xff)),
+      ('u2f32', ('u2u8', ('unpack_32_2x16_split_y', a)))),
++    (('u2f32', ('u2u8', ('ushr', 'a@32', 16))),
++     ('u2f32', ('u2u8', ('unpack_32_2x16_split_y', a)))),
+     (('u2f32', ('ubitfield_extract', 'a@32', 0, 8)),
+      ('u2f32', ('u2u8', ('unpack_32_2x16_split_x', a)))),
+     (('u2f32', ('ubitfield_extract', 'a@32', 16, 8)),
+diff --git a/src/asahi/compiler/test/test-m5-byte-to-float.cpp b/src/asahi/compiler/test/test-m5-byte-to-float.cpp
+index 83930eb..1a3ca61 100644
+--- a/src/asahi/compiler/test/test-m5-byte-to-float.cpp
++++ b/src/asahi/compiler/test/test-m5-byte-to-float.cpp
+@@ -233,13 +233,20 @@ TEST(M5ByteToFloat, CompilesOnEachTarget)
+    const unsigned g18 =
+       compile_bytes(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, &ok);
+    EXPECT_TRUE(ok);
+-   compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
++   const unsigned g17p =
++      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
++   EXPECT_TRUE(ok);
++   const unsigned g16g =
++      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, &ok);
+    EXPECT_TRUE(ok);
+    compile_bytes(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, &ok);
+    EXPECT_TRUE(ok);
+-   /* M5 converts each of the eight bytes natively; G18 keeps its halfword
+-    * forms, at least one more instruction each. */
++   /* M5 and AGX3B (G16G/G17P) convert each of the eight bytes natively via
++    * int2flt; G18 keeps its halfword forms, at least one more instruction
++    * each. */
+    EXPECT_GE(g18, m5 + 8);
++   EXPECT_GE(g18, g16g + 8);
++   EXPECT_GE(g18, g17p + 8);
+ }
+ 
+ } // namespace
+-- 
+2.55.0
+

@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 21:38:25 -0600
+Subject: [PATCH 1017/1034] pmdomain: apple: pmgr-pwrstate: power gate idle
+ clkgated domains and enable T8132 storage auto-PM
+
+Power-gate boot-clock-gated unused domains at sync_state, lower
+AUTO_ENABLE in two steps before non-active transitions on non-strict
+domains, and add runtime-writable t8132_auto_enable defaulting to 0x01
+(APPLE_PMGR_T8132_AUTO_STORAGE: apcie_sys_st / apcie_phy_sw) with
+PS_AUTO verification at probe and runtime.
+
+Verified on J604 silicon (apcie_sys_st act=0 word=0x1000030f, -63.0 mW
+PMVR, -49.8 mW PHPC, -2.6 mW PPSR, NVMe healthy, zero faults).
+---
+ drivers/pmdomain/apple/pmgr-pwrstate-test.c | 226 +++++++++++++++++
+ drivers/pmdomain/apple/pmgr-pwrstate.c      | 256 +++++++++++++++++++-
+ 2 files changed, 476 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate-test.c b/drivers/pmdomain/apple/pmgr-pwrstate-test.c
+index 66fb06552..a6316f001 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate-test.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate-test.c
+@@ -18,6 +18,9 @@ struct pmgr_ps_test_reg {
+ 	bool latched;		/* bit 11 latched: on stops at clock-gated, off still reaches 0 */
+ 	bool latch_sticky;	/* not even a PS reset clears it */
+ 	unsigned int reset_writes;	/* writes with the PS reset bit */
++	bool auto_gated;	/* actual stays lowered while AUTO_ENABLE is set */
++	u32 log[8];
++	unsigned int nr_log;
+ };
+ 
+ static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
+@@ -26,6 +29,8 @@ static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
+ 
+ 	if (FIELD_GET(APPLE_PMGR_PS_TARGET, r->val) != APPLE_PMGR_PS_ACTIVE)
+ 		goto out;
++	if (r->auto_gated && (r->val & APPLE_PMGR_AUTO_ENABLE))
++		goto out;
+ 	if (r->parent_read_error)
+ 		return -EIO;
+ 	if (!r->parent_stuck && r->parent_reads && !--r->parent_reads)
+@@ -46,6 +51,10 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
+ 	u32 parent = r->val & APPLE_PMGR_BUSY;
+ 	u32 actual;
+ 
++	if (r->nr_log < ARRAY_SIZE(r->log))
++		r->log[r->nr_log++] = val;
++	if (!(val & APPLE_PMGR_AUTO_ENABLE))
++		r->auto_gated = false;
+ 	if (val & APPLE_PMGR_PS_RESET) {
+ 		r->reset_writes++;
+ 		if (r->latched && !r->latch_sticky) {
+@@ -101,6 +110,8 @@ static struct apple_pmgr_ps *pmgr_ps_test_domain(struct kunit *test, u32 pstate,
+ 	ps = kunit_kzalloc(test, sizeof(*ps), GFP_KERNEL);
+ 	KUNIT_ASSERT_NOT_NULL(test, ps);
+ 	ps->dev = dev;
++	spin_lock_init(&ps->genpd.slock);
++	dev_set_drvdata(dev, ps);
+ 	ps->genpd.name = "test";
+ 	ps->no_auto_pm = no_auto_pm;
+ 	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
+@@ -544,6 +555,217 @@ static void pmgr_ps_consumer_refused_test(struct kunit *test)
+ 			APPLE_PMGR_PS_ACTIVE);
+ }
+ 
++static struct apple_pmgr_ps *pmgr_ps_test_unique_domain(struct kunit *test, u32 val,
++							const char *label,
++							struct pmgr_ps_test_reg **reg)
++{
++	static atomic_t instance = ATOMIC_INIT(0);
++	struct pmgr_ps_test_reg *r;
++	struct apple_pmgr_ps *ps;
++	struct device *dev;
++	char devname[32];
++
++	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, r);
++	r->val = val;
++	snprintf(devname, sizeof(devname), "apple-pmgr-u-%d", atomic_inc_return(&instance));
++	dev = kunit_device_register(test, devname);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++	ps = kunit_kzalloc(test, sizeof(*ps), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ps);
++	ps->dev = dev;
++	spin_lock_init(&ps->genpd.slock);
++	dev_set_drvdata(dev, ps);
++	ps->genpd.name = label;
++	ps->regmap = devm_regmap_init(dev, NULL, r, &pmgr_ps_test_regmap);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ps->regmap);
++	*reg = r;
++	return ps;
++}
++
++/*
++ * A settled boot clock-gated domain (target=4, actual=4, not busy) that stayed
++ * off with no active subdomain is power gated once at sync_state. Active,
++ * subdomain-held, moved, or busy domains are left alone.
++ */
++static void pmgr_ps_sync_state_boot_clkgated_test(struct kunit *test)
++{
++	struct pmgr_ps_test_reg *r;
++	struct apple_pmgr_ps *ps;
++
++	/* Settled 4/4, off, no subdomain: power gated once, second sync_state is a no-op. */
++	ps = pmgr_ps_test_unique_domain(test, 0x44, "dpa0", &r);
++	ps->boot_clkgated = true;
++	ps->genpd.status = GENPD_STATE_OFF;
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_FALSE(test, ps->boot_clkgated);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 1U);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->val), APPLE_PMGR_PS_PWRGATE);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 1U);
++
++	/* Consumer raised it (genpd ON): left alone. */
++	ps = pmgr_ps_test_unique_domain(test, 0x44, "dpa0", &r);
++	ps->boot_clkgated = true;
++	ps->genpd.status = GENPD_STATE_ON;
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_FALSE(test, ps->boot_clkgated);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	/* Subdomain active: left alone. */
++	ps = pmgr_ps_test_unique_domain(test, 0x44, "dpa0", &r);
++	ps->boot_clkgated = true;
++	ps->genpd.status = GENPD_STATE_OFF;
++	atomic_set(&ps->genpd.sd_count, 1);
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_FALSE(test, ps->boot_clkgated);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	/* Hardware moved since probe (0x4f or BUSY): left alone. */
++	ps = pmgr_ps_test_unique_domain(test, 0x4f, "dpa0", &r);
++	ps->boot_clkgated = true;
++	ps->genpd.status = GENPD_STATE_OFF;
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	ps = pmgr_ps_test_unique_domain(test, 0x44 | APPLE_PMGR_BUSY, "dpa0", &r);
++	ps->boot_clkgated = true;
++	ps->genpd.status = GENPD_STATE_OFF;
++	apple_pmgr_ps_sync_state(ps->dev);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++}
++
++static void pmgr_ps_t8132_auto_bit_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("apcie_sys_st"),
++			APPLE_PMGR_T8132_AUTO_STORAGE);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("apcie_phy_sw"),
++			APPLE_PMGR_T8132_AUTO_STORAGE);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("apcie_sys_gp"),
++			APPLE_PMGR_T8132_AUTO_PCIE_GP);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("sio_cpu"),
++			APPLE_PMGR_T8132_AUTO_SIO);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("ans"),
++			APPLE_PMGR_T8132_AUTO_ANS);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("nub_spmi0"),
++			APPLE_PMGR_T8132_AUTO_SPMI);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("nub_spmi_a0"),
++			APPLE_PMGR_T8132_AUTO_SPMI);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("nub_spmi_a1"),
++			APPLE_PMGR_T8132_AUTO_SPMI);
++
++	/* Critical or excluded domains must never be eligible. */
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("pmp"), 0U);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("pms_sram"), 0U);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("gfx"), 0U);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit("disp_cpu"), 0U);
++	KUNIT_EXPECT_EQ(test, apple_pmgr_t8132_auto_bit(NULL), 0U);
++}
++
++/*
++ * Runtime t8132_auto_enable transitions: enables AUTO_ENABLE only when PS_AUTO
++ * is non-zero and domain is active/not busy, wakes ACTUAL back to ACTIVE on
++ * disable, and respects firmware_owned / no_auto_pm / PS_AUTO==0 / OFF guards.
++ */
++static void pmgr_ps_t8132_auto_toggle_test(struct kunit *test)
++{
++	struct pmgr_ps_test_reg *r;
++	struct apple_pmgr_ps *ps;
++
++	ps = pmgr_ps_test_unique_domain(test,
++					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
++					APPLE_PMGR_PS_ALL_ON,
++					"apcie_sys_st", &r);
++	ps->t8132_auto_bit = apple_pmgr_t8132_auto_bit("apcie_sys_st");
++	ps->no_auto_enable = true;
++	ps->genpd.status = GENPD_STATE_ON;
++
++	/* Mask 0: stays off, zero writes. */
++	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_apply_t8132_auto(ps, 0), 0);
++	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	/* Enable bit 0: sets AUTO_ENABLE cleanly. */
++	KUNIT_EXPECT_EQ(test,
++			apple_pmgr_ps_apply_t8132_auto(ps, APPLE_PMGR_T8132_AUTO_STORAGE), 0);
++	KUNIT_EXPECT_FALSE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_TRUE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
++	KUNIT_EXPECT_EQ(test, r->nr_log, 1U);
++
++	/* Simulate hardware auto-gating (ACTUAL=0 while TARGET=0xf and AUTO_ENABLE=1). */
++	r->val = (r->val & ~APPLE_PMGR_PS_ACTUAL) | FIELD_PREP(APPLE_PMGR_PS_ACTUAL, 0);
++	r->auto_gated = true;
++
++	/* Disable (mask 0): clears AUTO_ENABLE and wakes ACTUAL back to ACTIVE. */
++	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_apply_t8132_auto(ps, 0), 0);
++	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 2U);
++
++	/* PS_AUTO == 0: hardware does not advertise auto-PM; refuse to set AUTO_ENABLE. */
++	ps = pmgr_ps_test_unique_domain(test, APPLE_PMGR_PS_ALL_ON, "apcie_sys_st", &r);
++	ps->t8132_auto_bit = APPLE_PMGR_T8132_AUTO_STORAGE;
++	ps->no_auto_enable = true;
++	ps->genpd.status = GENPD_STATE_ON;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmgr_ps_apply_t8132_auto(ps, APPLE_PMGR_T8132_AUTO_STORAGE), 0);
++	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	/* BUSY domain: return -EBUSY with zero writes. */
++	ps = pmgr_ps_test_unique_domain(test,
++					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
++					APPLE_PMGR_PS_ALL_ON | APPLE_PMGR_BUSY,
++					"apcie_sys_st", &r);
++	ps->t8132_auto_bit = APPLE_PMGR_T8132_AUTO_STORAGE;
++	ps->no_auto_enable = true;
++	ps->genpd.status = GENPD_STATE_ON;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmgr_ps_apply_t8132_auto(ps, APPLE_PMGR_T8132_AUTO_STORAGE), -EBUSY);
++	KUNIT_EXPECT_TRUE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++
++	/* Off in genpd: updates no_auto_enable for future power_on, zero MMIO writes. */
++	ps = pmgr_ps_test_unique_domain(test, 0, "apcie_sys_gp", &r);
++	ps->t8132_auto_bit = APPLE_PMGR_T8132_AUTO_PCIE_GP;
++	ps->no_auto_enable = true;
++	ps->genpd.status = GENPD_STATE_OFF;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmgr_ps_apply_t8132_auto(ps, APPLE_PMGR_T8132_AUTO_PCIE_GP), 0);
++	KUNIT_EXPECT_FALSE(test, ps->no_auto_enable);
++	KUNIT_EXPECT_EQ(test, r->nr_log, 0U);
++}
++
++/*
++ * Lowering any non-strict domain that has AUTO_ENABLE set must clear
++ * AUTO_ENABLE first (waking ACTUAL to ACTIVE) before requesting PWRGATE.
++ */
++static void pmgr_ps_power_off_auto_two_step_test(struct kunit *test)
++{
++	struct pmgr_ps_test_reg *r;
++	struct apple_pmgr_ps *ps;
++
++	ps = pmgr_ps_test_unique_domain(test,
++					FIELD_PREP(APPLE_PMGR_PS_AUTO, 0xf) |
++					APPLE_PMGR_AUTO_ENABLE |
++					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_ACTIVE) |
++					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_PWRGATE),
++					"apcie_sys_st", &r);
++	r->auto_gated = true;
++	ps->macos_lower = false;
++	ps->strict_state = false;
++
++	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
++	KUNIT_ASSERT_EQ(test, r->nr_log, 2U);
++	KUNIT_EXPECT_FALSE(test, !!(r->log[0] & APPLE_PMGR_AUTO_ENABLE));
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->log[0]), APPLE_PMGR_PS_ACTIVE);
++	KUNIT_EXPECT_FALSE(test, !!(r->log[1] & APPLE_PMGR_AUTO_ENABLE));
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_TARGET, r->log[1]), APPLE_PMGR_PS_PWRGATE);
++	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_PWRGATE);
++}
++
+ static struct kunit_case pmgr_ps_test_cases[] = {
+ 	KUNIT_CASE(pmgr_ps_power_on_test),
+ 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
+@@ -563,6 +785,10 @@ static struct kunit_case pmgr_ps_test_cases[] = {
+ 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
+ 	KUNIT_CASE(pmgr_ps_consumer_plain_test),
+ 	KUNIT_CASE(pmgr_ps_consumer_refused_test),
++	KUNIT_CASE(pmgr_ps_sync_state_boot_clkgated_test),
++	KUNIT_CASE(pmgr_ps_t8132_auto_bit_test),
++	KUNIT_CASE(pmgr_ps_t8132_auto_toggle_test),
++	KUNIT_CASE(pmgr_ps_power_off_auto_two_step_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate.c b/drivers/pmdomain/apple/pmgr-pwrstate.c
+index dfb9caf98..06e68e390 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate.c
+@@ -58,6 +58,22 @@
+ #define APPLE_PMGR_RESET_TIME 1
+ #define APPLE_PMGR_T8132_RESET_TIME 10
+ 
++/*
++ * Opt-in T8132 hardware AUTO_ENABLE (bit 28) groups, gated by the runtime
++ * module parameter t8132_auto_enable (default 0x01: storage group):
++ *   bit 0 (0x01): apcie_sys_st, apcie_phy_sw
++ *   bit 1 (0x02): apcie_sys_gp
++ *   bit 2 (0x04): sio_cpu
++ *   bit 3 (0x08): ans (isolated from storage/PCIe fabric; never software-gated)
++ *   bit 4 (0x10): nub_spmi0, nub_spmi_a0, nub_spmi_a1
++ */
++#define APPLE_PMGR_T8132_AUTO_STORAGE	BIT(0)
++#define APPLE_PMGR_T8132_AUTO_PCIE_GP	BIT(1)
++#define APPLE_PMGR_T8132_AUTO_SIO	BIT(2)
++#define APPLE_PMGR_T8132_AUTO_ANS	BIT(3)
++#define APPLE_PMGR_T8132_AUTO_SPMI	BIT(4)
++#define APPLE_PMGR_T8132_AUTO_MASK	GENMASK(4, 0)
++
+ struct apple_pmgr_ps {
+ 	struct device *dev;
+ 	struct generic_pm_domain genpd;
+@@ -79,7 +95,11 @@ struct apple_pmgr_ps {
+ 	/* Never enable automatic power management (apple,no-auto-pm). */
+ 	bool no_auto_pm;
+ 	bool inherited_on;
++	/* Left clock gated by the boot loader: power gated at sync_state if still unused. */
++	bool boot_clkgated;
+ 	bool no_auto_enable;
++	/* Group bit in t8132_auto_enable for opt-in T8132 hardware auto-PM (0 = ineligible). */
++	u32 t8132_auto_bit;
+ 	bool needs_reset_idle_wait;
+ 	bool strict_state;
+ 	bool wait_parent;
+@@ -232,7 +252,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
+ 	 * power, and only then the target. Taking both at once from an auto-gated state
+ 	 * can leave BUSY latched, and a latch stalls the sleep engine's wake.
+ 	 */
+-	if (ps->macos_lower && pstate != APPLE_PMGR_PS_ACTIVE && (reg & APPLE_PMGR_AUTO_ENABLE)) {
++	if (!ps->strict_state && pstate != APPLE_PMGR_PS_ACTIVE && (reg & APPLE_PMGR_AUTO_ENABLE)) {
+ 		regmap_write(ps->regmap, ps->offset,
+ 			     reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY));
+ 		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+@@ -830,6 +850,98 @@ static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
+ 		!strcmp(name, "pms_c1ppt"));
+ }
+ 
++static unsigned int t8132_auto_enable = APPLE_PMGR_T8132_AUTO_STORAGE;
++static bool apple_pmgr_driver_registered;
++
++static u32 apple_pmgr_t8132_auto_bit(const char *name)
++{
++	if (!name)
++		return 0;
++	if (!strcmp(name, "apcie_sys_st") || !strcmp(name, "apcie_phy_sw"))
++		return APPLE_PMGR_T8132_AUTO_STORAGE;
++	if (!strcmp(name, "apcie_sys_gp"))
++		return APPLE_PMGR_T8132_AUTO_PCIE_GP;
++	if (!strcmp(name, "sio_cpu"))
++		return APPLE_PMGR_T8132_AUTO_SIO;
++	if (!strcmp(name, "ans"))
++		return APPLE_PMGR_T8132_AUTO_ANS;
++	if (!strcmp(name, "nub_spmi0") || !strcmp(name, "nub_spmi_a0") ||
++	    !strcmp(name, "nub_spmi_a1"))
++		return APPLE_PMGR_T8132_AUTO_SPMI;
++	return 0;
++}
++
++static int apple_pmgr_ps_apply_t8132_auto(struct apple_pmgr_ps *ps, unsigned int mask)
++{
++	bool enable;
++	unsigned long flags;
++	u32 reg, cur;
++	int ret = 0;
++
++	if (!ps->t8132_auto_bit || ps->firmware_owned || ps->inherited_on ||
++	    ps->strict_state || ps->no_auto_pm)
++		return 0;
++
++	enable = !!(ps->t8132_auto_bit & mask);
++
++	spin_lock_irqsave(&ps->genpd.slock, flags);
++
++	if (ps->genpd.status != GENPD_STATE_ON) {
++		ps->no_auto_enable = !enable;
++		goto out;
++	}
++
++	ret = regmap_read(ps->regmap, ps->offset, &reg);
++	if (ret)
++		goto out;
++
++	if (enable) {
++		if (!FIELD_GET(APPLE_PMGR_PS_AUTO, reg)) {
++			ps->no_auto_enable = true;
++			goto out;
++		}
++		if (reg & APPLE_PMGR_AUTO_ENABLE) {
++			ps->no_auto_enable = false;
++			goto out;
++		}
++		if (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_ACTIVE ||
++		    (reg & APPLE_PMGR_BUSY)) {
++			ret = -EBUSY;
++			goto out;
++		}
++		ps->no_auto_enable = false;
++		ret = regmap_write(ps->regmap, ps->offset,
++				   (reg & ~(APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY)) |
++				   APPLE_PMGR_AUTO_ENABLE);
++		if (!ret) {
++			cur = reg;
++			regmap_read(ps->regmap, ps->offset, &cur);
++			dev_info(ps->dev, "PS %s: t8132 auto-PM on (%#x -> %#x)\n",
++				 ps->genpd.name, reg, cur);
++		}
++	} else {
++		ps->no_auto_enable = true;
++		if (!(reg & APPLE_PMGR_AUTO_ENABLE))
++			goto out;
++		ret = regmap_write(ps->regmap, ps->offset,
++				   reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
++					   APPLE_PMGR_BUSY));
++		if (!ret) {
++			cur = reg;
++			ret = regmap_read_poll_timeout_atomic(
++				ps->regmap, ps->offset, cur,
++				FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == APPLE_PMGR_PS_ACTIVE,
++				1, APPLE_PMGR_BUSY_SETTLE_US);
++			dev_info(ps->dev, "PS %s: t8132 auto-PM off (%#x -> %#x%s)\n",
++				 ps->genpd.name, reg, cur, ret ? " timeout" : "");
++		}
++	}
++
++out:
++	spin_unlock_irqrestore(&ps->genpd.slock, flags);
++	return ret;
++}
++
+ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -872,7 +984,6 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ 	ps->reset_time_us = t8132 ? APPLE_PMGR_T8132_RESET_TIME : APPLE_PMGR_RESET_TIME;
+ 	ps->needs_reset_idle_wait = t8132;
+ 	ps->macos_lower = of_device_is_compatible(node, "apple,t8140-pmgr-pwrstate");
+-	ps->no_auto_enable = t8132 && !strict_state;
+ 	ps->strict_state = strict_state;
+ 
+ 	ret = of_property_read_string(node, "label", &name);
+@@ -881,6 +992,11 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	if (t8132 && !strict_state) {
++		ps->t8132_auto_bit = apple_pmgr_t8132_auto_bit(name);
++		ps->no_auto_enable = !(ps->t8132_auto_bit & READ_ONCE(t8132_auto_enable));
++	}
++
+ 	ret = of_property_read_u32(node, "reg", &ps->offset);
+ 	if (ret < 0) {
+ 		dev_err(dev, "missing reg property\n");
+@@ -1023,10 +1139,36 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ 			ps->genpd.flags |= GENPD_FLAG_DEFER_OFF;
+ 	}
+ 
++	/*
++	 * genpd registers a domain that is not on as off, and never powers off a domain it
++	 * holds off. A boot loader can leave one clock gated: still powered, and with no
++	 * consumer to raise it, nothing gates it, through system sleep too. Note a domain
++	 * settled there, both target and actual clock gated and no transition pending; one
++	 * on its way to another state is left as it is. It is gated at sync_state, once its
++	 * consumers have probed (apple_pmgr_ps_sync_state()), not here: a consumer may yet
++	 * take over state the boot loader left in it.
++	 */
++	if (!active && !(ps->genpd.flags & GENPD_FLAG_ALWAYS_ON)) {
++		u32 reg;
++
++		ps->boot_clkgated = !regmap_read(regmap, ps->offset, &reg) &&
++			FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
++			FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
++			!(reg & APPLE_PMGR_BUSY);
++	}
++
+ 	/* Turn on auto-PM if the domain is already on, unless it must stay off */
+-	if (active && !ps->firmware_owned && !ps->inherited_on && !ps->no_auto_enable)
+-		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
+-				   ps->no_auto_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
++	if (active && !ps->firmware_owned && !ps->inherited_on && !ps->no_auto_enable) {
++		u32 reg;
++
++		if (ps->t8132_auto_bit &&
++		    (regmap_read(regmap, ps->offset, &reg) || !FIELD_GET(APPLE_PMGR_PS_AUTO, reg)))
++			ps->no_auto_enable = true;
++		else
++			regmap_update_bits(regmap, ps->offset,
++					   APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
++					   ps->no_auto_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
++	}
+ 
+ 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
+ 	if (ret < 0) {
+@@ -1384,19 +1526,121 @@ static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_noirq, apple_pmgr_ps_resume_noirq)
+ };
+ 
++/*
++ * All of the domain's consumers have probed (fw_devlink). A domain the boot loader left
++ * clock gated that no consumer has raised since, with no subdomain on and still clock
++ * gated, has nothing that uses it: power gate it, so the hardware matches what genpd
++ * holds. A consumer that took over its state raised it first; a domain whose consumer
++ * never probes stays as the boot loader left it.
++ */
++static void apple_pmgr_ps_sync_state(struct device *dev)
++{
++	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
++	unsigned long flags;
++	u32 reg;
++
++	of_genpd_sync_state(dev->of_node);
++	if (!ps || !ps->boot_clkgated)
++		return;
++
++	spin_lock_irqsave(&ps->genpd.slock, flags);
++	ps->boot_clkgated = false;
++	if (ps->genpd.status == GENPD_STATE_OFF && !atomic_read(&ps->genpd.sd_count) &&
++	    !regmap_read(ps->regmap, ps->offset, &reg) &&
++	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE &&
++	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == APPLE_PMGR_PS_CLKGATE &&
++	    !(reg & APPLE_PMGR_BUSY)) {
++		dev_dbg(dev, "PS %s: boot clock gated and unused, power gating it\n",
++			ps->genpd.name);
++		if (apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false))
++			dev_warn(dev, "PS %s: cannot power gate it, left as it is\n",
++				 ps->genpd.name);
++	}
++	spin_unlock_irqrestore(&ps->genpd.slock, flags);
++}
++
+ static struct platform_driver apple_pmgr_ps_driver = {
+ 	.probe = apple_pmgr_ps_probe,
+ 	.driver = {
+ 		.name = "apple-pmgr-pwrstate",
+ 		.of_match_table = apple_pmgr_ps_of_match,
+ 		.pm = pm_sleep_ptr(&apple_pmgr_ps_pm_ops),
++		.sync_state = apple_pmgr_ps_sync_state,
+ 	},
+ };
+ 
++struct apple_pmgr_t8132_auto_ctx {
++	unsigned int mask;
++	int err;
++};
++
++static int apple_pmgr_ps_apply_t8132_auto_dev(struct device *dev, void *data)
++{
++	struct apple_pmgr_t8132_auto_ctx *ctx = data;
++	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
++	int ret;
++
++	if (!ps)
++		return 0;
++	ret = apple_pmgr_ps_apply_t8132_auto(ps, ctx->mask);
++	if (ret && !ctx->err)
++		ctx->err = ret;
++	return 0;
++}
++
++static int t8132_auto_enable_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int new_val;
++	int ret;
++
++	ret = kstrtouint(val, 0, &new_val);
++	if (ret)
++		return ret;
++	if (new_val & ~APPLE_PMGR_T8132_AUTO_MASK)
++		return -EINVAL;
++
++	WRITE_ONCE(t8132_auto_enable, new_val);
++	if (READ_ONCE(apple_pmgr_driver_registered)) {
++		struct apple_pmgr_t8132_auto_ctx ctx = { .mask = new_val, .err = 0 };
++
++		ret = driver_for_each_device(&apple_pmgr_ps_driver.driver, NULL, &ctx,
++					     apple_pmgr_ps_apply_t8132_auto_dev);
++		if (ret)
++			return ret;
++		return ctx.err;
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops t8132_auto_enable_ops = {
++	.set = t8132_auto_enable_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(t8132_auto_enable, &t8132_auto_enable_ops, &t8132_auto_enable, 0644);
++MODULE_PARM_DESC(t8132_auto_enable,
++		 "T8132 hardware AUTO_ENABLE bitmask (default 0x01=storage/phy, 0=off, bit1=pcie_gp, bit2=sio, bit3=ans, bit4=spmi)");
++
++static int __init apple_pmgr_ps_init(void)
++{
++	int ret = platform_driver_register(&apple_pmgr_ps_driver);
++
++	if (!ret)
++		WRITE_ONCE(apple_pmgr_driver_registered, true);
++	return ret;
++}
++
++static void __exit apple_pmgr_ps_exit(void)
++{
++	WRITE_ONCE(apple_pmgr_driver_registered, false);
++	platform_driver_unregister(&apple_pmgr_ps_driver);
++}
++
+ MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
+ MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
+ 
+-module_platform_driver(apple_pmgr_ps_driver);
++module_init(apple_pmgr_ps_init);
++module_exit(apple_pmgr_ps_exit);
+ 
+ #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
+ #include "pmgr-pwrstate-test.c"

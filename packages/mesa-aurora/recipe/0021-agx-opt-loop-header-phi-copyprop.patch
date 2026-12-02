@@ -1,0 +1,240 @@
+From 14335b6803b79ea0b96445ae9a53db82b2ba072a Mon Sep 17 00:00:00 2001
+From: IronsideXXVI <Ironside.Dylan26@gmail.com>
+Date: Mon, 30 Nov 2026 19:11:54 -0600
+Subject: [PATCH] agx: copy-propagate plain SSA moves into loop-header phis
+
+agx_optimizer_forward() performs a single forward sweep while building defs[], so back-edge operands of loop-header phis see defs[src] == NULL and skip copy propagation even when loop-exit phis after the loop propagate the same move.
+
+When a loop-carried value (such as a split cooperative-matrix accumulator) feeds both a loop-header phi and a loop-exit phi through a plain SSA mov, propagating only the exit phi leaves both the source and the copy live across the loop latch. Register allocation then duplicates the accumulator registers and emits redundant mov copies on every iteration.
+
+After the main forward sweep frees its initial defs table, rebuild live definitions at the final ctx->alloc size and chase plain SSA mov chains (same size and channels, non-64-bit, unmodified, non-self-referential) into loop-header phis. Add positive and negative unit tests in test-optimizer.cpp.
+---
+ src/asahi/compiler/agx_optimizer.c         |  67 ++++++++++
+ src/asahi/compiler/test/test-optimizer.cpp | 136 +++++++++++++++++++++
+ 2 files changed, 203 insertions(+)
+
+diff --git a/src/asahi/compiler/agx_optimizer.c b/src/asahi/compiler/agx_optimizer.c
+index f25a005..269fc41 100644
+--- a/src/asahi/compiler/agx_optimizer.c
++++ b/src/asahi/compiler/agx_optimizer.c
+@@ -1918,6 +1918,73 @@ agx_optimizer_forward(agx_context *ctx)
+    }
+ 
+    free(defs);
++
++   /* Back-edge operands of loop-header phis are defined later in the loop, so
++    * defs[src] was NULL during the single forward sweep above. Copy-propagate
++    * plain SSA moves into loop-header phis once all live definitions are known
++    * so a value (such as a split cooperative-matrix accumulator) and its copy
++    * do not interfere across the loop latch.
++    */
++   bool has_loop_header = false;
++   agx_foreach_block(ctx, block) {
++      if (block->loop_header) {
++         has_loop_header = true;
++         break;
++      }
++   }
++   if (!has_loop_header)
++      return;
++
++   const unsigned alloc = ctx->alloc;
++   agx_instr **live_defs = calloc(alloc, sizeof(*live_defs));
++   agx_foreach_instr_global(ctx, I) {
++      agx_foreach_ssa_dest(I, d) {
++         assert(I->dest[d].value < alloc);
++         live_defs[I->dest[d].value] = I;
++      }
++   }
++
++   agx_foreach_block(ctx, block) {
++      if (!block->loop_header)
++         continue;
++
++      agx_foreach_phi_in_block(block, phi) {
++         agx_foreach_ssa_src(phi, s) {
++            agx_index src = phi->src[s];
++            if (src.memory || src.abs || src.neg || src.value >= alloc)
++               continue;
++
++            agx_index cur = src;
++            for (unsigned steps = 0; steps < alloc; ++steps) {
++               agx_instr *def = live_defs[cur.value];
++               if (!def || def->op != AGX_OPCODE_MOV || def->saturate ||
++                   def->nr_dests != 1 || def->nr_srcs != 1 ||
++                   def->dest[0].memory)
++                  break;
++
++               agx_index next = def->src[0];
++               if (next.type != AGX_INDEX_NORMAL ||
++                   next.value >= alloc || next.size != src.size ||
++                   next.size == AGX_SIZE_64 ||
++                   agx_channels(next) != agx_channels(src) ||
++                   next.memory || next.abs || next.neg ||
++                   next.kill || next.cache || next.discard)
++                  break;
++
++               if (next.value == cur.value ||
++                   next.value == phi->dest[0].value)
++                  break;
++
++               cur = next;
++            }
++
++            if (cur.value != src.value)
++               agx_replace_src(phi, s, cur);
++         }
++      }
++   }
++
++   free(live_defs);
+ }
+ 
+ static void
+diff --git a/src/asahi/compiler/test/test-optimizer.cpp b/src/asahi/compiler/test/test-optimizer.cpp
+index b3786e4..6b3db6e 100644
+--- a/src/asahi/compiler/test/test-optimizer.cpp
++++ b/src/asahi/compiler/test/test-optimizer.cpp
+@@ -1785,3 +1785,139 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFfma)
+          << c.name;
+    }
+ }
++
++TEST_F(Optimizer, LoopHeaderPhiCopyprop)
++{
++   /* Plain 32-bit back-edge copy (e.g. split of matmad8_agx3 -> mov) must
++    * propagate into both the loop-header phi and the loop-exit phi so the dead
++    * copy is removed and cannot interfere across the loop latch.
++    */
++   agx_builder *b = agx_test_builder(mem_ctx);
++   b->shader->any_cf = true;
++
++   agx_block *entry = agx_start_block(b->shader);
++   agx_block *header = agx_test_block(b->shader);
++   agx_block *exit = agx_test_block(b->shader);
++   header->loop_header = true;
++   agx_block_add_successor(entry, header);
++   agx_block_add_successor(header, header);
++   agx_block_add_successor(header, exit);
++
++   b->cursor = agx_after_block(entry);
++   agx_index init = agx_fadd(b, wx, wy);
++
++   b->cursor = agx_after_block(header);
++   agx_index acc = agx_temp(b->shader, AGX_SIZE_32);
++   agx_instr *loop_phi = agx_phi_to(b, acc, 2);
++   agx_index updated = agx_fadd(b, acc, wz);
++   agx_index copy1 = agx_temp(b->shader, AGX_SIZE_32);
++   agx_mov_to(b, copy1, updated);
++   agx_index copy2 = agx_temp(b->shader, AGX_SIZE_32);
++   agx_mov_to(b, copy2, copy1);
++   loop_phi->src[0] = init;
++   loop_phi->src[1] = copy2;
++
++   b->cursor = agx_after_block(exit);
++   agx_index out = agx_temp(b->shader, AGX_SIZE_32);
++   agx_instr *exit_phi = agx_phi_to(b, out, 1);
++   exit_phi->src[0] = copy2;
++   agx_unit_test(b, out);
++
++   agx_optimize_and_dce(b->shader);
++
++   EXPECT_EQ(loop_phi->src[1].type, AGX_INDEX_NORMAL);
++   EXPECT_EQ(loop_phi->src[1].value, updated.value);
++   EXPECT_EQ(exit_phi->src[0].type, AGX_INDEX_NORMAL);
++   EXPECT_EQ(exit_phi->src[0].value, updated.value);
++
++   unsigned mov_count = 0;
++   agx_foreach_instr_global(b->shader, I) {
++      if (I->op == AGX_OPCODE_MOV)
++         mov_count++;
++   }
++   EXPECT_EQ(mov_count, 0u);
++}
++
++TEST_F(Optimizer, LoopHeaderPhiCopypropNegativeCases)
++{
++   enum NegKind {
++      NEG_WIDEN_16_TO_32,
++      NEG_ABS_MOD,
++      NEG_SATURATE,
++      NEG_UNIFORM,
++      NEG_IMMEDIATE,
++      NEG_SIZE_64,
++      NEG_SELF_LOOP,
++   };
++
++   for (NegKind kind : {NEG_WIDEN_16_TO_32, NEG_ABS_MOD, NEG_SATURATE,
++                        NEG_UNIFORM, NEG_IMMEDIATE, NEG_SIZE_64,
++                        NEG_SELF_LOOP}) {
++      agx_builder *b = agx_test_builder(mem_ctx);
++      b->shader->any_cf = true;
++
++      agx_block *entry = agx_start_block(b->shader);
++      agx_block *header = agx_test_block(b->shader);
++      agx_block *exit = agx_test_block(b->shader);
++      header->loop_header = true;
++      agx_block_add_successor(entry, header);
++      agx_block_add_successor(header, header);
++      agx_block_add_successor(header, exit);
++
++      const enum agx_size sz =
++         (kind == NEG_SIZE_64) ? AGX_SIZE_64 : AGX_SIZE_32;
++
++      b->cursor = agx_after_block(entry);
++      agx_index init = (kind == NEG_SIZE_64) ? agx_preload(b, dx)
++                                             : agx_fadd(b, wx, wy);
++
++      b->cursor = agx_after_block(header);
++      agx_index acc = agx_temp(b->shader, sz);
++      agx_instr *loop_phi = agx_phi_to(b, acc, 2);
++
++      agx_index copy = agx_temp(b->shader, sz);
++      agx_instr *mov = NULL;
++      switch (kind) {
++      case NEG_WIDEN_16_TO_32: {
++         agx_index narrow = agx_fadd(b, hx, hy);
++         mov = agx_mov_to(b, copy, narrow);
++         break;
++      }
++      case NEG_ABS_MOD: {
++         agx_index val = agx_fadd(b, acc, wz);
++         mov = agx_mov_to(b, copy, agx_abs(val));
++         break;
++      }
++      case NEG_SATURATE: {
++         agx_index val = agx_fadd(b, acc, wz);
++         mov = agx_mov_to(b, copy, val);
++         mov->saturate = true;
++         break;
++      }
++      case NEG_UNIFORM:
++         mov = agx_mov_to(b, copy, agx_uniform(0, AGX_SIZE_32));
++         break;
++      case NEG_IMMEDIATE:
++         mov = agx_mov_to(b, copy, agx_immediate(7));
++         break;
++      case NEG_SIZE_64: {
++         agx_index val = agx_preload(b, dz);
++         mov = agx_mov_to(b, copy, val);
++         break;
++      }
++      case NEG_SELF_LOOP:
++         mov = agx_mov_to(b, copy, acc);
++         break;
++      }
++      ASSERT_NE(mov, nullptr);
++      loop_phi->src[0] = init;
++      loop_phi->src[1] = copy;
++
++      b->cursor = agx_after_block(exit);
++      agx_unit_test(b, acc);
++
++      agx_optimizer_forward(b->shader);
++      EXPECT_EQ(loop_phi->src[1].type, AGX_INDEX_NORMAL) << kind;
++      EXPECT_EQ(loop_phi->src[1].value, copy.value) << kind;
++   }
++}
+-- 
+2.55.0
+

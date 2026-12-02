@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: IronsideXXVI <Ironside.Dylan26@gmail.com>
+Date: Sun, 29 Nov 2026 21:07:33 -0600
+Subject: [PATCH 1010/1034] thermal: apple-pmp: test the dark hold states
+
+Add five KUnit cases after dark_hold_gate, one per state of the dark
+sensor hold plus its bound:
+
+  dark_one_read    state 1: one -ENODATA read on a cool chip is not
+                   a fault (no cap, level 0); the same read taken as
+                   an error caps both clusters; -EIO, -ENODEV and
+                   -EAGAIN still fail at once
+  dark_bounded     state 2: the last good value is held for a time
+                   set by that value: 54 C 6.5 s, 40 C 8.25 s,
+                   20 C 10 s (cap); scaled hold off 2 s; every hold
+                   within 2 to 10 s
+  dark_full        state 3: full protection past the bound: GPU rail
+                   at 50 mW or 610 mW 2 s, 89.75 C fails at 2.05 s,
+                   90, 101 and 105.75 C fail at the first 50 ms read
+  dark_never_less  state 4: a last good value at or above 90 C, or a
+                   GPU rail that is not idle, gives the stock result
+                   at every dark time
+  dark_physics     the bound: 8 C/s from the last reading stays at or
+                   under the 106 C passive trip; holds never grow
+                   with temperature
+
+The fastest rise measured across an all-dark spell on J604 is
+2.9 C/s (9633 spells on 109 boots, no spell above 4 C/s).
+
+The state cases call a test-local mirror of the dark branch of
+__apple_pmp_sample (apple_pmp_test_dark_sample). They pin the
+intended states and numbers; they do not call that driver branch, so
+a change to it must be mirrored here.
+
+Tested: kunit.py run, apple-pmp-policy suite, 12 of 12 passed.
+---
+ drivers/thermal/apple-pmp-policy-test.c | 260 ++++++++++++++++++++++++
+ 1 file changed, 260 insertions(+)
+
+diff --git a/drivers/thermal/apple-pmp-policy-test.c b/drivers/thermal/apple-pmp-policy-test.c
+index 19c2fecb2..f54c1ebc5 100644
+--- a/drivers/thermal/apple-pmp-policy-test.c
++++ b/drivers/thermal/apple-pmp-policy-test.c
+@@ -152,6 +152,261 @@ static void apple_pmp_test_dark_hold_gate(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, apple_pmp_gated_gpu_idle(0, now + 1, 0, now));
+ }
+ 
++/*
++ * The dark-spell branch of __apple_pmp_sample() (apple-pmp-thermal.c), written on the
++ * same header helpers, so the cases below run the decision the driver takes on each raw
++ * sample. @ret is what apple_pmp_sample_all() returned; on a hold *value becomes the last
++ * good reading and 0 is returned. Keep it in step with the driver.
++ */
++struct apple_pmp_test_dark {
++	unsigned long long valid_ns;
++	long valid_mc;
++	bool scaled;
++	int rail_error;
++	unsigned long long rail_ns;
++	unsigned int gpu_mw;
++};
++
++static int apple_pmp_test_dark_sample(const struct apple_pmp_test_dark *d,
++				      unsigned long long now, int ret, long *value)
++{
++	unsigned long long dark_ns;
++
++	if (ret != -ENODATA || !d->valid_ns || d->valid_mc >= APPLE_PMP_GATED_HOLD_MC)
++		return ret;
++	dark_ns = now - d->valid_ns;
++	if (dark_ns < APPLE_PMP_GATED_HOLD_NS ||
++	    (d->scaled && dark_ns < apple_pmp_gated_hold_ns(d->valid_mc, true) &&
++	     apple_pmp_gated_gpu_idle(d->rail_error, d->rail_ns, d->gpu_mw, now))) {
++		*value = d->valid_mc;
++		return 0;
++	}
++	return ret;
++}
++
++/* Valid reads at @mc every 50 ms (the cool raw poll) until the guard is at level 0. */
++static void apple_pmp_test_settle(struct kunit *test, struct apple_pmp_cooling *s,
++				  unsigned long long *now, long mc)
++{
++	unsigned int i;
++
++	apple_pmp_cooling_init(s);
++	for (i = 0; i < 60; i++) {
++		*now += 50000000ULL;
++		apple_pmp_cooling_sample(s, *now, mc, 0);
++	}
++	KUNIT_ASSERT_FALSE(test, s->hard);
++	KUNIT_ASSERT_EQ(test, s->level, 0U);
++}
++
++/*
++ * One all-dark spell from the last good read at @t0: a dark read every 50 ms, the GPU
++ * rail read 100 ms before each one at @gpu_mw. Returns the dark time of the first read
++ * that reached the guard as an error (0 if none up to @limit_ns) and checks that the
++ * guard stayed at level 0 until then and went to full protection on it.
++ */
++static unsigned long long apple_pmp_test_spell(struct kunit *test, struct apple_pmp_cooling *s,
++					       unsigned long long t0, long last_mc, bool scaled,
++					       unsigned int gpu_mw, unsigned long long limit_ns)
++{
++	struct apple_pmp_test_dark d = {
++		.valid_ns = t0, .valid_mc = last_mc, .scaled = scaled, .gpu_mw = gpu_mw,
++	};
++	unsigned long long dark;
++
++	for (dark = 50000000ULL; dark <= limit_ns; dark += 50000000ULL) {
++		long value = 0;
++		int ret;
++
++		d.rail_ns = t0 + dark - 100000000ULL;
++		ret = apple_pmp_test_dark_sample(&d, t0 + dark, -ENODATA, &value);
++		apple_pmp_cooling_sample(s, t0 + dark, value, ret);
++		if (ret) {
++			KUNIT_EXPECT_TRUE(test, s->hard);
++			KUNIT_EXPECT_EQ(test, s->level, 8U);
++			/* Still failed later in the same spell: the hold does not come back. */
++			value = 0;
++			KUNIT_EXPECT_EQ(test, apple_pmp_test_dark_sample(&d, t0 + dark + 1000000000ULL,
++									 -ENODATA, &value), -ENODATA);
++			return dark;
++		}
++		KUNIT_EXPECT_FALSE(test, s->hard);
++		KUNIT_EXPECT_EQ(test, s->level, 0U);
++	}
++	return 0;
++}
++
++/* State 1: one failed read on a cool chip is not a fault. */
++static void apple_pmp_test_dark_one_read(struct kunit *test)
++{
++	struct apple_pmp_cooling s, stock;
++	struct apple_pmp_test_dark d = { .valid_mc = 40000, .gpu_mw = 10520 };
++	unsigned long long now = 0;
++	long value = 0;
++	int ret;
++
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	stock = s;
++	d.valid_ns = now;
++	d.rail_ns = now;
++	/* GPU busy and the scaled hold off: the fixed hold alone keeps the reading. */
++	ret = apple_pmp_test_dark_sample(&d, now + 50000000ULL, -ENODATA, &value);
++	KUNIT_EXPECT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ(test, value, 40000L);
++	apple_pmp_cooling_sample(&s, now + 50000000ULL, value, ret);
++	KUNIT_EXPECT_FALSE(test, s.hard);
++	KUNIT_EXPECT_EQ(test, s.level, 0U);
++	/* The same read taken as an error would cap both clusters at once. */
++	apple_pmp_cooling_sample(&stock, now + 50000000ULL, 0, -ENODATA);
++	KUNIT_EXPECT_TRUE(test, stock.hard);
++	KUNIT_EXPECT_EQ(test, stock.level, 8U);
++	/* Other errors still fail at once, even on a cool chip inside the hold. */
++	value = 0;
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_dark_sample(&d, now + 50000000ULL, -EIO, &value), -EIO);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_dark_sample(&d, now + 50000000ULL, -ENODEV, &value),
++			-ENODEV);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_dark_sample(&d, now + 50000000ULL, -EAGAIN, &value),
++			-EAGAIN);
++	KUNIT_EXPECT_EQ(test, value, 0L);
++}
++
++/* State 2: the last good value is held for a bounded time, set by that value. */
++static void apple_pmp_test_dark_bounded(struct kunit *test)
++{
++	const unsigned long long limit = APPLE_PMP_GATED_HOLD_MAX_NS + 1000000000ULL;
++	struct apple_pmp_cooling s;
++	unsigned long long now = 0;
++	long mc;
++
++	apple_pmp_test_settle(test, &s, &now, 54000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 54000, true, 0, limit),
++			6500000000ULL);
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 40000, true, 0, limit),
++			8250000000ULL);
++	/* Never past 10 s, however cold the last reading. */
++	apple_pmp_test_settle(test, &s, &now, 20000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 20000, true, 0, limit),
++			APPLE_PMP_GATED_HOLD_MAX_NS);
++	/* With the scaled hold off, the stock 2 s. */
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 40000, false, 0, limit),
++			APPLE_PMP_GATED_HOLD_NS);
++	for (mc = 0; mc < APPLE_PMP_GATED_HOLD_MC; mc += 250) {
++		unsigned long long hold = apple_pmp_gated_hold_ns(mc, true);
++
++		KUNIT_EXPECT_GE(test, hold, APPLE_PMP_GATED_HOLD_NS);
++		KUNIT_EXPECT_LE(test, hold, APPLE_PMP_GATED_HOLD_MAX_NS);
++	}
++}
++
++/*
++ * State 3: full protection once reads stay failed past the bound (state 2), at once
++ * past 2 s with a GPU that is not idle, about the stock 2 s with a last good value just
++ * under 90 C, and on the first dark read at or above 90 C. 101.0 and 105.75 C were
++ * measured as last good values before a -61 on 1.1653.
++ */
++static void apple_pmp_test_dark_full(struct kunit *test)
++{
++	static const long hot[] = { 90000, 101000, 105750 };
++	struct apple_pmp_cooling s;
++	unsigned long long now = 0;
++	unsigned int i;
++
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 40000, true,
++						   APPLE_PMP_GATED_GPU_IDLE_MW, 3000000000ULL),
++			APPLE_PMP_GATED_HOLD_NS);
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 40000, true, 610,
++						   3000000000ULL),
++			APPLE_PMP_GATED_HOLD_NS);
++	/* 89.75 C: hold 2.03 s, so the first 50 ms poll past it at 2.05 s fails. */
++	apple_pmp_test_settle(test, &s, &now, 89750);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 89750, true, 0, 3000000000ULL),
++			2050000000ULL);
++	for (i = 0; i < ARRAY_SIZE(hot); i++) {
++		apple_pmp_test_settle(test, &s, &now, hot[i]);
++		KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, hot[i], true, 0,
++							   3000000000ULL),
++				50000000ULL);
++	}
++}
++
++/*
++ * State 4: never less protection than the stock hold when hot. A last good value at or
++ * above 90 C, or a GPU rail that is not idle, gives the stock result at every dark time.
++ */
++static void apple_pmp_test_dark_never_less(struct kunit *test)
++{
++	static const long hot[] = { 90000, 95000, 101000, 105750, 106000, 110000, 115000 };
++	static const unsigned int gpu[] = { 0, APPLE_PMP_GATED_GPU_IDLE_MW, 610, 10520 };
++	const unsigned long long t0 = 100000000000ULL;
++	unsigned long long dark;
++	unsigned int i, g;
++	long mc;
++
++	for (i = 0; i < ARRAY_SIZE(hot); i++)
++		for (g = 0; g < ARRAY_SIZE(gpu); g++)
++			for (dark = 0; dark <= 12000000000ULL; dark += 50000000ULL) {
++				struct apple_pmp_test_dark d = {
++					.valid_ns = t0, .valid_mc = hot[i], .gpu_mw = gpu[g],
++					.rail_ns = t0 + dark,
++				};
++				long a = 0, b = 0;
++				int ra, rb;
++
++				ra = apple_pmp_test_dark_sample(&d, t0 + dark, -ENODATA, &a);
++				d.scaled = true;
++				rb = apple_pmp_test_dark_sample(&d, t0 + dark, -ENODATA, &b);
++				KUNIT_EXPECT_EQ(test, ra, -ENODATA);
++				KUNIT_EXPECT_EQ(test, rb, ra);
++				KUNIT_EXPECT_EQ(test, b, a);
++			}
++	for (mc = 0; mc < 120000; mc += 1000)
++		for (dark = 0; dark <= 12000000000ULL; dark += 250000000ULL) {
++			struct apple_pmp_test_dark d = {
++				.valid_ns = t0, .valid_mc = mc, .gpu_mw = 610, .rail_ns = t0 + dark,
++			};
++			long a = 0, b = 0;
++			int ra, rb;
++
++			ra = apple_pmp_test_dark_sample(&d, t0 + dark, -ENODATA, &a);
++			d.scaled = true;
++			rb = apple_pmp_test_dark_sample(&d, t0 + dark, -ENODATA, &b);
++			KUNIT_EXPECT_EQ(test, rb, ra);
++			KUNIT_EXPECT_EQ(test, b, a);
++		}
++}
++
++/*
++ * The bound and its physics. A hold may last as long as a die rise of 8 C/s from the last
++ * reading stays at or under the passive trip (106 C), the rise the stock 2 s hold already
++ * allows from 90 C. All records dark means every CPU cluster is power gated, and past
++ * 2 s the GPU rail must also read under 50 mW. The fastest rise across an all-dark spell
++ * on file is 2.9 C/s (9633 spells on 109 boots, last good value to the first valid one
++ * after it); a powered cluster under load rises up to 62 C/s, but a powered cluster
++ * publishes a valid record and so ends the spell.
++ */
++static void apple_pmp_test_dark_physics(struct kunit *test)
++{
++	unsigned long long prev = ~0ULL;
++	long mc;
++
++	KUNIT_EXPECT_EQ(test, APPLE_PMP_GATED_NS_PER_MC, 125000ULL);
++	KUNIT_EXPECT_EQ(test, (long)APPLE_PMP_GATED_HOLD_MC +
++			(long)(APPLE_PMP_GATED_HOLD_NS / APPLE_PMP_GATED_NS_PER_MC),
++			(long)APPLE_PMP_PASSIVE_MC);
++	for (mc = 0; mc < APPLE_PMP_GATED_HOLD_MC; mc += 250) {
++		unsigned long long hold = apple_pmp_gated_hold_ns(mc, true);
++
++		KUNIT_EXPECT_LE(test, mc + (long)(hold / APPLE_PMP_GATED_NS_PER_MC),
++				(long)APPLE_PMP_PASSIVE_MC);
++		KUNIT_EXPECT_LE(test, hold, prev);
++		prev = hold;
++	}
++}
++
+ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_fault_recovery),
+ 	KUNIT_CASE(apple_pmp_test_critical_confirmation),
+@@ -160,6 +415,11 @@ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_shared_power_arbitration),
+ 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
+ 	KUNIT_CASE(apple_pmp_test_dark_hold_gate),
++	KUNIT_CASE(apple_pmp_test_dark_one_read),
++	KUNIT_CASE(apple_pmp_test_dark_bounded),
++	KUNIT_CASE(apple_pmp_test_dark_full),
++	KUNIT_CASE(apple_pmp_test_dark_never_less),
++	KUNIT_CASE(apple_pmp_test_dark_physics),
+ 	{},
+ };
+ 

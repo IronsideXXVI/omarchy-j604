@@ -1,0 +1,1490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 23:20:10 -0600
+Subject: [PATCH 1015/1034] drm/asahi: g16: start-full render UMA pool with 5 s
+ idle shrink
+
+Back each G16G render unit private UMA pool with a permanent 8 MiB
+(2048-page) base plus six detachable 4 MiB (1024-page) pieces (32 MiB /
+8192 pages full at creation). After g16_uma_shrink_ms (default 5000 ms)
+of VM render quiescence with slot-33 displacement or GFX power-off,
+detach the six pieces to return 24 MiB per idle rendering context and
+re-grow proactively on heavy render churn.
+
+Verified on J604 silicon (-24.0 MiB per idle render context, zero
+firmware faults, zero 0x70 recovery).
+---
+ drivers/gpu/drm/asahi/g16/job.rs        |   4 +
+ drivers/gpu/drm/asahi/g16/mod.rs        |  93 +++++
+ drivers/gpu/drm/asahi/g16/params.rs     |  19 +
+ drivers/gpu/drm/asahi/g16/poll.rs       |  15 +-
+ drivers/gpu/drm/asahi/g16/pools.rs      | 518 +++++++++++++++++++++++-
+ drivers/gpu/drm/asahi/g16/resources.rs  | 141 ++++++-
+ drivers/gpu/drm/asahi/g16/sleep.rs      |  10 +
+ drivers/gpu/drm/asahi/g16/slots.rs      |   6 +
+ drivers/gpu/drm/asahi/g16/uma_shrink.rs | 360 ++++++++++++++++
+ drivers/gpu/drm/asahi/g16/vm.rs         |  11 +
+ 10 files changed, 1159 insertions(+), 18 deletions(-)
+ create mode 100644 drivers/gpu/drm/asahi/g16/uma_shrink.rs
+
+diff --git a/drivers/gpu/drm/asahi/g16/job.rs b/drivers/gpu/drm/asahi/g16/job.rs
+index 25c496d4b..fca880198 100644
+--- a/drivers/gpu/drm/asahi/g16/job.rs
++++ b/drivers/gpu/drm/asahi/g16/job.rs
+@@ -521,6 +521,10 @@ pub(crate) const fn new() -> Self {
+         }
+     }
+ 
++    pub(crate) fn is_empty(&self) -> bool {
++        self.head.is_none()
++    }
++
+     /// Queues the first completion of `job`; subsequent attempts have no effect.
+     pub(crate) fn push(&mut self, job: &Arc<Job>, result: Result) {
+         {
+diff --git a/drivers/gpu/drm/asahi/g16/mod.rs b/drivers/gpu/drm/asahi/g16/mod.rs
+index 2fb365a92..78bb3a9c4 100644
+--- a/drivers/gpu/drm/asahi/g16/mod.rs
++++ b/drivers/gpu/drm/asahi/g16/mod.rs
+@@ -203,6 +203,9 @@ fn unbind<'bound>(_pdev: &'bound platform::Device<Core<'_>>, this: Pin<&Self::Da
+ /// Work item ID of the poll work.
+ const POLL_WORK: u64 = 0;
+ 
++/// Work item ID of the idle render UMA pool shrink work (`g16_uma_shrink_ms`).
++const UMA_SHRINK_WORK: u64 = 1;
++
+ /// Device state shared with the RTKit callbacks and the poll work.
+ #[pin_data]
+ pub(crate) struct Shared {
+@@ -266,6 +269,8 @@ pub(crate) struct Shared {
+     pub(crate) orphan: Mutex<Option<KBox<boot::Orphan>>>,
+     #[pin]
+     pub(crate) poll: DelayedWork<Shared, POLL_WORK>,
++    #[pin]
++    pub(crate) uma_shrink: DelayedWork<Shared, UMA_SHRINK_WORK>,
+     // --- The completion/repoll hrtimer and the handle of its current expiry (dropping it
+     // cancels the expiry; see `Shared::rearm`). ---
+     #[pin]
+@@ -291,6 +296,7 @@ pub(crate) struct Shared {
+ 
+ impl_has_delayed_work! {
+     impl HasDelayedWork<Shared, POLL_WORK> for Shared { self.poll }
++    impl HasDelayedWork<Shared, UMA_SHRINK_WORK> for Shared { self.uma_shrink }
+ }
+ 
+ impl WorkItem<POLL_WORK> for Shared {
+@@ -304,6 +310,13 @@ fn run(this: Arc<Shared>) {
+     }
+ }
+ 
++impl WorkItem<UMA_SHRINK_WORK> for Shared {
++    type Pointer = Arc<Shared>;
++    fn run(this: Arc<Shared>) {
++        this.run_uma_shrink();
++    }
++}
++
+ impl Shared {
+     /// `g16_unit_trim`: the indices in `lo..hi` whose unit of VM `vm` may be freed now, from
+     /// the render units' state under the device lock (slots.rs); none while a system sleep
+@@ -321,6 +334,85 @@ pub(crate) fn unit_free_mask(&self, vm: u64, lo: usize, hi: usize) -> u32 {
+             .fold(0, |m, k| m | 1 << k)
+     }
+ 
++    /// `g16_uma_shrink_ms`: verifies the firmware-cache safety invariant before shrinking VM
++    /// `vm`'s render UMA descriptor and unmapping `[pool_va + 8 MiB, pool_va + 32 MiB)`:
++    /// all resident units `0..built` must satisfy `unit_free_ok`, AND either another VM has
++    /// displaced render unit 0 (UMA slot 33) or GPU idle core power-off has powered GFX off.
++    pub(crate) fn uma_shrink_safe(&self, vm: u64, built: usize) -> bool {
++        if self.sleeping.load(Ordering::Acquire) || self.crashed.load(Ordering::Acquire) {
++            return false;
++        }
++        let state = self.state.lock();
++        let Some(fw) = state.as_deref() else {
++            return false;
++        };
++        if fw.recovery.failed().is_some() {
++            return false;
++        }
++        let all_free = (0..built.min(32)).all(|k| fw.slots.unit_free_ok(vm, k));
++        let unit0_displaced = fw.slots.unit0_displaced(vm);
++        let idle_power_off = fw.init.idle_power_off != 0;
++        let gfx_powered_off =
++            boot::glue::power_domain_state(&self.dev).is_ok_and(|(_, w)| ((w >> 4) & 0xf) == 0);
++        pools::uma_shrink::fw_cache_safe(all_free, unit0_displaced, idle_power_off, gfx_powered_off)
++    }
++
++    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
++    /// (no-op if already pending, keeping the earlier expiry).
++    pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
++        if delay_ms == 0
++            || self.sleeping.load(Ordering::Acquire)
++            || self.crashed.load(Ordering::Acquire)
++            || self.orphaned.load(Ordering::Acquire)
++        {
++            return;
++        }
++        let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
++        let _ = kernel::workqueue::system_unbound()
++            .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
++    }
++
++    /// Runs on `system_unbound` outside `self.state`: snapshots open VMs and shrinks any
++    /// render VM whose pool has been idle for at least `g16_uma_shrink_ms`. Re-arms only if
++    /// an open VM still holds a full shrinkable pool that was not yet ready.
++    #[inline(never)]
++    fn run_uma_shrink(self: Arc<Self>) {
++        let shrink_ms = params::uma_shrink_ms();
++        if shrink_ms == 0
++            || self.sleeping.load(Ordering::Acquire)
++            || self.crashed.load(Ordering::Acquire)
++            || self.orphaned.load(Ordering::Acquire)
++        {
++            return;
++        }
++        let registry = {
++            let state = self.state.lock();
++            state.as_deref().map(|fw| fw.vms.clone())
++        };
++        let Some(registry) = registry else {
++            return;
++        };
++        let Ok(vms) = registry.snapshot() else {
++            return;
++        };
++        let now = engine::now_ns();
++        let mut next_ms: Option<u32> = None;
++        for vm in vms.iter() {
++            let Some(cache) = vm.resources.as_ref() else {
++                continue;
++            };
++            match cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
++                resources::UmaShrinkOutcome::Done | resources::UmaShrinkOutcome::Shrunk => {}
++                resources::UmaShrinkOutcome::RetryAfter(ms) => {
++                    next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
++                }
++            }
++        }
++        if let Some(delay_ms) = next_ms {
++            self.arm_uma_shrink(delay_ms);
++        }
++    }
++
+     /// Queues the poll work immediately. Callable from any context.
+     pub(crate) fn kick(self: &Arc<Self>) {
+         self.event_ticks.store(engine::counter_ticks(), Ordering::Relaxed);
+@@ -545,6 +637,7 @@ pub(crate) fn new(
+                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
+                 orphan <- new_mutex!(None, "g16::Shared::orphan"),
+                 poll <- new_delayed_work!("g16::Shared::poll"),
++                uma_shrink <- new_delayed_work!("g16::Shared::uma_shrink"),
+                 resnap <- HrTimer::new(),
+                 resnap_handle <- new_mutex!(None, "g16::Shared::resnap_handle"),
+                 state <- new_mutex!(None, "g16::Shared::state"),
+diff --git a/drivers/gpu/drm/asahi/g16/params.rs b/drivers/gpu/drm/asahi/g16/params.rs
+index 8ad5df6e4..f27e48d2e 100644
+--- a/drivers/gpu/drm/asahi/g16/params.rs
++++ b/drivers/gpu/drm/asahi/g16/params.rs
+@@ -2988,6 +2988,25 @@ pub(crate) fn uma_seed_pages() -> u32 {
+     "G16: 4 KiB pages seeded into each render unit's private UMA pool, whole 2 MiB rows, 512..8192 (default 8192 = 32 MiB; read when a unit builds its pool)"
+ );
+ 
++/// Storage of `g16_uma_shrink_ms` (runtime 0644, default 5000 ms).
++static UMA_SHRINK_MS: AtomicU32 = AtomicU32::new(5000);
++
++/// Idle delay in milliseconds before shrinking a quiescent full (8192-page / 32 MiB) render UMA
++/// pool down to 2048 pages (8 MiB), or 0 to disable Start-Full+Idle-Shrink (default 5000 ms;
++/// read when a render unit builds its pool and when scheduling idle shrink work).
++pub(crate) fn uma_shrink_ms() -> u32 {
++    UMA_SHRINK_MS.load(Ordering::Relaxed)
++}
++
++live_u32_param!(
++    UMA_SHRINK_MS_PARAM,
++    UMA_SHRINK_MS_PARMTYPE,
++    UMA_SHRINK_MS_PARM,
++    UMA_SHRINK_MS,
++    "g16_uma_shrink_ms",
++    "G16: idle delay in ms before shrinking a quiescent 32 MiB render UMA pool to 8 MiB (new VMs start full at 32 MiB; default 5000 ms; 0 disables; runtime 0644)"
++);
++
+ /// Storage of `g16_unit_one_pool` (runtime 0644, default 1; read when a unit is built).
+ static UNIT_ONE_POOL: AtomicU32 = AtomicU32::new(1);
+ 
+diff --git a/drivers/gpu/drm/asahi/g16/poll.rs b/drivers/gpu/drm/asahi/g16/poll.rs
+index d54c73dd9..945aa366b 100644
+--- a/drivers/gpu/drm/asahi/g16/poll.rs
++++ b/drivers/gpu/drm/asahi/g16/poll.rs
+@@ -474,6 +474,7 @@ pub(crate) fn run_poll(self: Arc<Self>) {
+         self.work_ticks.store(counter_ticks(), Ordering::Relaxed);
+         let signalling = kernel::dma_fence::SignallingGuard::new();
+         let mut done = Completions::new();
++        let mut went_idle = false;
+         {
+             let mut state = self.state.lock();
+             if let Some(firmware) = state.as_deref_mut() {
+@@ -512,6 +513,7 @@ pub(crate) fn run_poll(self: Arc<Self>) {
+                             }
+                         {
+                             IDLEPASS[4].fetch_add(1, Ordering::Relaxed);
++                            went_idle = true;
+                             self.lat_qos(false, true)
+                         } else {
+                             // A pass follows after the window: the bound may stay until then.
+@@ -523,7 +525,10 @@ pub(crate) fn run_poll(self: Arc<Self>) {
+                         }
+                     }
+                     // The last pass of this busy period: nothing comes back to drop it later.
+-                    Ok(false) => self.lat_qos(false, true),
++                    Ok(false) => {
++                        went_idle = true;
++                        self.lat_qos(false, true);
++                    }
+                     Err(error) => {
+                         self.lat_qos(false, true);
+                         firmware.fail_stop(error, &mut done);
+@@ -532,8 +537,15 @@ pub(crate) fn run_poll(self: Arc<Self>) {
+                 }
+             }
+         }
++        let had_done = !done.is_empty();
+         job::complete_all(done);
+         drop(signalling);
++        if had_done || went_idle {
++            let shrink_ms = params::uma_shrink_ms();
++            if shrink_ms != 0 {
++                self.arm_uma_shrink(shrink_ms);
++            }
++        }
+         self.notify_wedged();
+     }
+ 
+@@ -2427,6 +2439,7 @@ pub(crate) fn write_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         super::pools::write_size_stats(f)?;
+         super::pools::write_lazy_stats(f)?;
+         super::pools::write_uma_probe_stats(f)?;
++        super::pools::write_uma_shrink_stats(f)?;
+         tailcut_stats(f)?;
+         let forms = &super::engine::FS_FORMS;
+         writeln!(
+diff --git a/drivers/gpu/drm/asahi/g16/pools.rs b/drivers/gpu/drm/asahi/g16/pools.rs
+index 360ab4ffa..b0b3f2e14 100644
+--- a/drivers/gpu/drm/asahi/g16/pools.rs
++++ b/drivers/gpu/drm/asahi/g16/pools.rs
+@@ -19,9 +19,9 @@
+     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+ };
+ use kernel::{
+-    device,
++    device, new_mutex,
+     prelude::*,
+-    sync::{aref::ARef, Arc, SetOnce},
++    sync::{aref::ARef, Arc, Mutex, SetOnce},
+ };
+ 
+ /// `g16_pb_lazy`: most growth steps of one unit's PB heap; the last one maps the rest of it.
+@@ -35,6 +35,16 @@
+ #[path = "pb_grow.rs"]
+ pub(crate) mod pb_grow;
+ 
++#[path = "uma_shrink.rs"]
++pub(crate) mod uma_shrink;
++
++/// `g16_uma_shrink_ms`: [0] shrinkable pools built (started full at 8192 = 2048 + 6x1024),
++/// [1] successful idle shrinks (8192 -> 2048), [2] pieces detached (x4 MiB freed),
++/// [3] re-grow operations (2048 -> 8192), [4] pieces re-added, [5] failed alloc/io ops,
++/// [6] unsettled skips (in flight or ring not settled), [7] fw-cache-unsafe skips,
++/// [8] longest shrink/regrow op (ns), [9] last observed ring free count `(w24 - w20) & 0x3fff`.
++pub(crate) static UMA_SHRINK: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
++
+ /// `g16_pb_grow`: [0] render retirements read, [1] of them with a non-zero overflow word,
+ /// [2] the sum and [3] the largest of those words, [4] doublings asked in SUBMIT, [5] leased
+ /// managers not reused because a growth step passed their backing.
+@@ -158,6 +168,56 @@ struct Growth {
+     _objects: Objects,
+ }
+ 
++/// One detachable/re-growable 4 MiB render UMA piece and the heap-allocated object set that maps it.
++struct UmaPiece {
++    _pool: Arc<FwObject>,
++    _objects: KBox<Objects>,
++}
++
++/// Mutable backing state of a Start-Full + Idle-Shrink render UMA pool, guarded by `UmaPoolState::inner`.
++struct UmaPoolPieces {
++    backed: u32,
++    want: u32,
++    last_w24: u32,
++    last_completed: u64,
++    pieces: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES],
++}
++
++/// Heap-allocated shrinkable render UMA pool state (`2048`-page base + `6 x 1024`-page pieces).
++/// Boxed inside [`Allocator`] (`Option<Pin<KBox<UmaPoolState>>>`) so `Allocator` grows by only
++/// 8 bytes and shared-UMA or default (`g16_uma_shrink_ms=0`) units pay zero cost.
++#[pin_data]
++struct UmaPoolState {
++    pool_va: u64,
++    backed_fast: AtomicU32,
++    #[pin]
++    inner: Mutex<UmaPoolPieces>,
++}
++
++#[inline(never)]
++fn new_uma_pool_state(
++    pool_va: u64,
++    pieces: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES],
++) -> Result<Pin<KBox<UmaPoolState>>> {
++    KBox::pin_init(
++        pin_init!(UmaPoolState {
++            pool_va,
++            backed_fast: AtomicU32::new(uma_shrink::FULL_PAGES),
++            inner <- new_mutex!(
++                UmaPoolPieces {
++                    backed: uma_shrink::FULL_PAGES,
++                    want: uma_shrink::FULL_PAGES,
++                    last_w24: uma_shrink::FULL_PAGES,
++                    last_completed: 0,
++                    pieces,
++                },
++                "g16::uma_pool"
++            ),
++        }),
++        GFP_KERNEL,
++    )
++}
++
+ #[derive(Copy, Clone, Default)]
+ pub(crate) struct AllocatorRefs {
+     pub(crate) uma_mgr: [u64; 2],
+@@ -207,6 +267,9 @@ pub(crate) struct Allocator {
+     lazy: bool,
+     /// `g16_pb_lazy` growth steps, in order; dropped with the unit, after the leases.
+     grown: [SetOnce<KBox<Growth>>; GROW_STEPS],
++    /// `g16_uma_shrink_ms`: detachable `6 x 4 MiB` render UMA pieces above the permanent 8 MiB
++    /// base (`None` on shared-UMA units or when `g16_uma_shrink_ms == 0` at pool creation).
++    uma: Option<Pin<KBox<UmaPoolState>>>,
+ }
+ 
+ #[derive(Default)]
+@@ -289,6 +352,28 @@ fn uma_probe_field(f: &mut dyn fmt::Write, name: &str, v: u64) -> fmt::Result {
+     write!(f, " {} {}", name, v)
+ }
+ 
++/// The `g16_uma_shrink_ms` stats line. Every value is decimal.
++#[inline(never)]
++pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
++    const FIELDS: [(&str, usize); 10] = [
++        ("built", 0),
++        ("shrunk", 1),
++        ("detached", 2),
++        ("regrown", 3),
++        ("readded", 4),
++        ("fails", 5),
++        ("unsettled", 6),
++        ("unsafe_skip", 7),
++        ("max_ns", 8),
++        ("last_free", 9),
++    ];
++    write!(f, "uma_shrink: ms {}", super::params::uma_shrink_ms())?;
++    for &(name, idx) in &FIELDS {
++        uma_probe_field(f, name, UMA_SHRINK[idx].load(Ordering::Relaxed))?;
++    }
++    writeln!(f)
++}
++
+ /// The seed `buffer::uma_manager_image` writes into UMA descriptor word `w` when it is a
+ /// constant; `None` for the pointers and the slot, which `prepare_unit` checks itself.
+ fn uma_seed_word(w: usize) -> Option<u32> {
+@@ -449,7 +534,13 @@ fn write_records<const N: usize>(
+     Ok(())
+ }
+ impl Allocator {
+-    fn new(o: &mut Objects, k: u64, compact: bool) -> Result<Self> {
++    fn new(
++        o: &mut Objects,
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        k: u64,
++        compact: bool,
++    ) -> Result<Self> {
+         // A compact resident unit (g16_resident_compact, k >= 2) keeps the qualified pool and
+         // lists at +8 MiB of its window and a 16 MiB PB heap at +44 MiB.
+         let compact = compact && k >= 2;
+@@ -486,15 +577,28 @@ fn new(o: &mut Objects, k: u64, compact: bool) -> Result<Self> {
+             nc(at(client::render_descriptor(k), 0x2030000)),
+             false,
+         )?;
+-        // g16_uma_seed_pages: the pool is backed only as far as it is seeded.
++        // g16_uma_shrink_ms / g16_uma_seed_pages:
++        // When g16_uma_shrink_ms != 0 and g16_uma_seed_pages == 8192, start FULL at 8192 pages
++        // (32 MiB) backed as a permanent 2048-page (8 MiB) base plus 6 x 1024-page (4 MiB)
++        // detachable UmaPieces mapped contiguously at pool_va + 8..32 MiB. Render #1 runs with
++        // the full 32 MiB pool (zero 0x70 risk), and idle shrink detaches pieces[0..6] later.
+         let seed = super::params::uma_seed_pages();
+-        let pool = alloc(
+-            o,
+-            seed as usize * 0x1000,
+-            Class::Shared,
+-            nc(at(client::render_pool(k), 0)),
+-            false,
+-        )?;
++        let pool_va = at(client::render_pool(k), 0);
++        let shrinkable =
++            super::params::uma_shrink_ms() != 0 && seed == uma_shrink::FULL_PAGES;
++        let base_bytes = if shrinkable {
++            uma_shrink::BASE_BYTES
++        } else {
++            seed as usize * 0x1000
++        };
++        let pool = alloc(o, base_bytes, Class::Shared, nc(pool_va), false)?;
++        let uma = if shrinkable {
++            let pieces = Self::alloc_full_detachable_pieces(factory, vm, pool_va)?;
++            UMA_SHRINK[0].fetch_add(1, Ordering::Relaxed);
++            Some(new_uma_pool_state(pool_va, pieces)?)
++        } else {
++            None
++        };
+         let state = alloc(
+             o,
+             0x20000,
+@@ -571,6 +675,7 @@ fn new(o: &mut Objects, k: u64, compact: bool) -> Result<Self> {
+             heap_va,
+             lazy,
+             grown: [const { SetOnce::new() }; GROW_STEPS],
++            uma,
+         })
+     }
+     /// `g16_unit_one_pool`: unit `k` (built after the VM's first render) on `first`'s (unit
+@@ -642,6 +747,7 @@ fn new_shared(o: &mut Objects, k: u64, compact: bool, first: &Allocator) -> Resu
+             heap_va,
+             lazy,
+             grown: [const { SetOnce::new() }; GROW_STEPS],
++            uma: None,
+         })
+     }
+     fn refs(&self) -> Result<AllocatorRefs> {
+@@ -847,6 +953,376 @@ fn map_step(
+         }
+         Ok(())
+     }
++    /// True once this unit's PB heap has grown past its initial backing (`g16_pb_lazy`/`g16_pb_grow`).
++    pub(crate) fn pb_has_grown(&self) -> bool {
++        self.grown[0].as_ref().is_some()
++    }
++    /// True while this unit owns a shrinkable render UMA pool currently backed above `BASE_PAGES`.
++    pub(crate) fn uma_can_shrink(&self) -> bool {
++        self.uma
++            .as_deref()
++            .is_some_and(|u| u.backed_fast.load(Ordering::Acquire) > uma_shrink::BASE_PAGES)
++    }
++    /// True while this unit owns a shrinkable render UMA pool currently backed below `FULL_PAGES`.
++    pub(crate) fn uma_is_shrunk(&self) -> bool {
++        self.uma
++            .as_deref()
++            .is_some_and(|u| u.backed_fast.load(Ordering::Acquire) < uma_shrink::FULL_PAGES)
++    }
++    /// Allocates and maps one 4 MiB render UMA piece at client GVA `piece_va`.
++    /// Out of line and heap-initialized via `objects_into` so `Objects` never sits on the stack.
++    #[inline(never)]
++    fn new_uma_piece(
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        piece_va: u64,
++    ) -> Result<KBox<UmaPiece>> {
++        let mut objects = KBox::<Objects>::new_uninit(GFP_KERNEL)?;
++        factory.objects_into(vm, &mut objects);
++        // SAFETY: `objects_into` initialized every field of `objects`.
++        let mut objects = unsafe { objects.assume_init() };
++        let pool = alloc(
++            &mut objects,
++            uma_shrink::PIECE_BYTES,
++            Class::Shared,
++            Some((piece_va, pte::LEAF_NC)),
++            false,
++        )?;
++        objects.finish_private()?;
++        Ok(KBox::new(
++            UmaPiece {
++                _pool: pool,
++                _objects: objects,
++            },
++            GFP_KERNEL,
++        )?)
++    }
++    /// Allocates the initial `6 x 4 MiB` detachable pieces at `[pool_va + 8 MiB, pool_va + 32 MiB)`
++    /// for Start-Full (`8192`-page) shrinkable render UMA pools.
++    #[inline(never)]
++    fn alloc_full_detachable_pieces(
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        pool_va: u64,
++    ) -> Result<[Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES]> {
++        let mut pieces: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
++            [const { None }; uma_shrink::DETACH_PIECES];
++        for (i, slot) in pieces.iter_mut().enumerate() {
++            let piece_va = pool_va
++                + u64::from(uma_shrink::BASE_PAGES + (i as u32) * uma_shrink::PIECE_PAGES) * 0x1000;
++            *slot = Some(Self::new_uma_piece(factory, vm, piece_va)?);
++        }
++        Ok(pieces)
++    }
++    /// Rewrites `state[0..BASE_PAGES]` with linear base page addresses `[pool_va, pool_va + 8 MiB)`
++    /// in 64-byte stack chunks.
++    #[inline(never)]
++    fn reset_uma_state_base(&self, pool_va: u64) -> Result {
++        let mut chunk = [0u8; 64];
++        let mut page = 0u32;
++        while page < uma_shrink::BASE_PAGES {
++            for j in 0..8usize {
++                let addr = pool_va + u64::from(page + j as u32) * 0x1000;
++                chunk[j * 8..j * 8 + 8].copy_from_slice(&addr.to_le_bytes());
++            }
++            self.state.write(page as usize * 8, &chunk)?;
++            page += 8;
++        }
++        Ok(())
++    }
++    /// Writes 1024 4 KiB page addresses starting at `piece_va` into the circular `state` ring
++    /// at `(tail + j) & 0x3fff`, handling wrap across 16384 in 64-byte chunks.
++    #[inline(never)]
++    fn write_uma_state_ring(&self, tail: u32, piece_va: u64) -> Result {
++        let mut chunk = [0u8; 64];
++        let mut page_idx = 0u32;
++        for (start, len) in uma_shrink::append_ranges(tail, uma_shrink::PIECE_PAGES) {
++            let mut off = 0u32;
++            while off < len {
++                let n = (len - off).min(8);
++                for j in 0..n as usize {
++                    let addr = piece_va + u64::from(page_idx + j as u32) * 0x1000;
++                    chunk[j * 8..j * 8 + 8].copy_from_slice(&addr.to_le_bytes());
++                }
++                self.state
++                    .write((start + off) as usize * 8, &chunk[..n as usize * 8])?;
++                off += n;
++                page_idx += n;
++            }
++        }
++        Ok(())
++    }
++    /// `g16_uma_shrink_ms`: shrinks a quiescent, ring-settled, firmware-cache-safe full render
++    /// UMA pool from `8192` pages (32 MiB) down to `2048` pages (8 MiB), detaching and dropping
++    /// `pieces[0..6]` to return 24 MiB of kernel-resident memory per idle VM.
++    ///
++    /// Caller must hold the VM's `Cache::ready` mutex and have already verified firmware-cache
++    /// safety via `Shared::uma_shrink_safe`.
++    #[inline(never)]
++    pub(crate) fn uma_shrink_idle(&self, render_out: &AtomicU32) -> Result<bool> {
++        let Some(uma) = self.uma.as_deref() else {
++            return Ok(false);
++        };
++        if uma.backed_fast.load(Ordering::Acquire) <= uma_shrink::BASE_PAGES {
++            return Ok(false);
++        }
++        let start = super::engine::now_ns();
++        let mut detached: [Option<KBox<UmaPiece>>; uma_shrink::DETACH_PIECES] =
++            [const { None }; uma_shrink::DETACH_PIECES];
++        let mut freed_pieces = 0u64;
++        {
++            let mut inner = uma.inner.lock();
++            let backed = inner.backed;
++            if backed <= uma_shrink::BASE_PAGES {
++                return Ok(false);
++            }
++            super::regs::rmb();
++            let submitted = read64(&self.submitted, 0)?;
++            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
++            if !uma_shrink::is_quiescent(submitted, completed, render_out.load(Ordering::Acquire)) {
++                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++                return Ok(false);
++            }
++            let w20 = self.descriptor.r32(0x20)?;
++            let w24 = self.descriptor.r32(0x24)?;
++            let w2c = self.descriptor.r32(0x2c)?;
++            UMA_SHRINK[9].store(u64::from(uma_shrink::ring_free(w20, w24)), Ordering::Relaxed);
++            if !uma_shrink::can_shrink(w20, w24, w2c, backed) {
++                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++                return Ok(false);
++            }
++
++            // 1. Rewrite state[0..2048] with base pages and zero list[4..16].
++            self.reset_uma_state_base(uma.pool_va)?;
++            for row_idx in uma_shrink::BASE_ROWS..uma_shrink::FULL_ROWS {
++                self.list
++                    .w64(row_idx * buffer::uma_pools::POOL_TABLE_STRIDE, 0)?;
++            }
++            super::regs::wmb();
++
++            // 2. Reset descriptor head/tail/seed to 0 / 2048 / 2048.
++            self.descriptor.w32(0x20, 0)?;
++            self.descriptor.w32(0x24, uma_shrink::BASE_PAGES)?;
++            self.descriptor.w32(0x2c, uma_shrink::BASE_PAGES)?;
++            super::regs::wmb();
++
++            // 3. Record shrunk state atomically before releasing backing.
++            inner.backed = uma_shrink::BASE_PAGES;
++            inner.want = uma_shrink::BASE_PAGES;
++            inner.last_w24 = uma_shrink::BASE_PAGES;
++            inner.last_completed = completed;
++            uma.backed_fast
++                .store(uma_shrink::BASE_PAGES, Ordering::Release);
++
++            // 4. Take pieces[0..6] so their UAT unmaps & page drops run outside inner lock.
++            for (dst, src) in detached.iter_mut().zip(inner.pieces.iter_mut()) {
++                if let Some(piece) = src.take() {
++                    *dst = Some(piece);
++                    freed_pieces += 1;
++                }
++            }
++        }
++        drop(detached);
++        let ns = super::engine::now_ns().wrapping_sub(start);
++        UMA_SHRINK[1].fetch_add(1, Ordering::Relaxed);
++        UMA_SHRINK[2].fetch_add(freed_pieces, Ordering::Relaxed);
++        UMA_SHRINK[8].fetch_max(ns, Ordering::Relaxed);
++        Ok(true)
++    }
++    /// Appends one 4 MiB render UMA piece at `backed..backed+1024` during re-grow while the
++    /// shared descriptor is quiescent and its circular ring is settled.
++    #[inline(never)]
++    fn uma_regrow_one(
++        &self,
++        uma: &UmaPoolState,
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        render_out: &AtomicU32,
++    ) -> Result<bool> {
++        let backed = {
++            let inner = uma.inner.lock();
++            if inner.backed >= uma_shrink::FULL_PAGES {
++                return Ok(false);
++            }
++            super::regs::rmb();
++            let submitted = read64(&self.submitted, 0)?;
++            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
++            if !uma_shrink::is_quiescent(submitted, completed, render_out.load(Ordering::Acquire)) {
++                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++                return Ok(false);
++            }
++            let w20 = self.descriptor.r32(0x20)?;
++            let w24 = self.descriptor.r32(0x24)?;
++            let w2c = self.descriptor.r32(0x2c)?;
++            UMA_SHRINK[9].store(u64::from(uma_shrink::ring_free(w20, w24)), Ordering::Relaxed);
++            if !uma_shrink::can_append(w20, w24, w2c, inner.backed) {
++                UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++                return Ok(false);
++            }
++            inner.backed
++        };
++
++        let piece_idx = ((backed - uma_shrink::BASE_PAGES) / uma_shrink::PIECE_PAGES) as usize;
++        if piece_idx >= uma_shrink::DETACH_PIECES {
++            return Err(ENOSPC);
++        }
++        let piece_va = uma.pool_va + u64::from(backed) * 0x1000;
++        let piece = Self::new_uma_piece(factory, vm, piece_va)?;
++
++        // Re-verify quiescence and ring cursors under lock after GFP_KERNEL allocation.
++        let mut inner = uma.inner.lock();
++        if inner.backed != backed || inner.pieces[piece_idx].is_some() {
++            return Ok(false);
++        }
++        super::regs::rmb();
++        let submitted2 = read64(&self.submitted, 0)?;
++        let completed2 = read64(&self.descriptor, uma_manager::COMPLETED)?;
++        if !uma_shrink::is_quiescent(submitted2, completed2, render_out.load(Ordering::Acquire)) {
++            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++            return Ok(false);
++        }
++        let w20_2 = self.descriptor.r32(0x20)?;
++        let w24_2 = self.descriptor.r32(0x24)?;
++        let w2c_2 = self.descriptor.r32(0x2c)?;
++        if !uma_shrink::can_append(w20_2, w24_2, w2c_2, backed) {
++            UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++            return Ok(false);
++        }
++        inner.pieces[piece_idx] = Some(piece);
++
++        let base_row = (backed / uma_shrink::ROW_PAGES) as usize;
++        for r in 0..uma_shrink::PIECE_ROWS {
++            let row_idx = base_row + r;
++            let row_va = piece_va + (r as u64) * buffer::uma_pools::POOL_SIZE;
++            self.list.w64(
++                row_idx * buffer::uma_pools::POOL_TABLE_STRIDE,
++                buffer::uma_pools::row(row_va),
++            )?;
++        }
++        self.write_uma_state_ring(w24_2, piece_va)?;
++
++        super::regs::wmb();
++        let new_tail = uma_shrink::next_tail(w24_2, uma_shrink::PIECE_PAGES);
++        let new_backed = backed + uma_shrink::PIECE_PAGES;
++        self.descriptor.w32(0x24, new_tail)?;
++        self.descriptor.w32(0x2c, new_backed)?;
++        super::regs::wmb();
++
++        inner.backed = new_backed;
++        inner.last_w24 = new_tail;
++        inner.last_completed = completed2;
++        uma.backed_fast.store(new_backed, Ordering::Release);
++        UMA_SHRINK[4].fetch_add(1, Ordering::Relaxed);
++        Ok(true)
++    }
++    /// Fixed proactive re-grow for a shrunk render UMA pool in SUBMIT under the VM's resource
++    /// mutex (`demand >= 4` / `renders_in_batch >= 4` / extra units / PB growth / large TPC /
++    /// per-render ring churn `> backed / 2`).
++    #[inline(never)]
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn uma_regrow_step(
++        &self,
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        renders_in_batch: usize,
++        demand: usize,
++        unit_count: usize,
++        first_count: usize,
++        pb_grown: bool,
++        large_tpc: bool,
++        render_out: &AtomicU32,
++    ) -> Result {
++        let Some(uma) = self.uma.as_deref() else {
++            return Ok(());
++        };
++        if uma.backed_fast.load(Ordering::Acquire) >= uma_shrink::FULL_PAGES {
++            return Ok(());
++        }
++
++        let target = {
++            let mut inner = uma.inner.lock();
++            let backed = inner.backed;
++            if backed >= uma_shrink::FULL_PAGES {
++                return Ok(());
++            }
++            let mut want = uma_shrink::want_pages(
++                backed,
++                renders_in_batch,
++                demand,
++                unit_count,
++                first_count,
++                pb_grown,
++                large_tpc,
++                0,
++            );
++            if inner.want > want {
++                want = inner.want;
++            }
++
++            super::regs::rmb();
++            let submitted = read64(&self.submitted, 0)?;
++            let completed = read64(&self.descriptor, uma_manager::COMPLETED)?;
++            if !uma_shrink::is_quiescent(submitted, completed, render_out.load(Ordering::Acquire)) {
++                if want > backed {
++                    inner.want = inner.want.max(want);
++                    UMA_SHRINK[6].fetch_add(1, Ordering::Relaxed);
++                }
++                return Ok(());
++            }
++
++            let w24 = self.descriptor.r32(0x24)?;
++            let delta_w24 = if w24 < uma_shrink::RING_CAPACITY {
++                uma_shrink::ring_delta(inner.last_w24, w24)
++            } else {
++                0
++            };
++            let churn = uma_shrink::per_render_churn(delta_w24, completed, inner.last_completed);
++            let churn_want = uma_shrink::want_pages(
++                backed,
++                renders_in_batch,
++                demand,
++                unit_count,
++                first_count,
++                pb_grown,
++                large_tpc,
++                churn,
++            );
++            if churn_want > want {
++                want = churn_want;
++            }
++
++            // Always advance last_w24 and last_completed atomically on quiescent observation.
++            if w24 < uma_shrink::RING_CAPACITY {
++                inner.last_w24 = w24;
++            }
++            inner.last_completed = completed;
++
++            if want <= backed {
++                return Ok(());
++            }
++            inner.want = inner.want.max(want);
++            want.min(uma_shrink::FULL_PAGES)
++        };
++
++        let start = super::engine::now_ns();
++        let mut added = 0u32;
++        while uma.backed_fast.load(Ordering::Acquire) < target {
++            match self.uma_regrow_one(uma, factory, vm, render_out) {
++                Ok(true) => added += 1,
++                Ok(false) => break,
++                Err(e) => {
++                    UMA_SHRINK[5].fetch_add(1, Ordering::Relaxed);
++                    return Err(e);
++                }
++            }
++        }
++        if added > 0 {
++            let ns = super::engine::now_ns().wrapping_sub(start);
++            UMA_SHRINK[3].fetch_add(1, Ordering::Relaxed);
++            UMA_SHRINK[8].fetch_max(ns, Ordering::Relaxed);
++        }
++        Ok(())
++    }
+ }
+ impl PoolSet {
+     /// Unit `k`'s allocator, if this set holds it.
+@@ -854,8 +1330,14 @@ pub(crate) fn get(&self, k: usize) -> Option<&Allocator> {
+         self.units.get(k)
+     }
+     /// One allocator for unit `k`, built outside a set (`g16_resident_lazy`).
+-    pub(crate) fn build_unit(o: &mut Objects, k: usize, compact: bool) -> Result<Allocator> {
+-        Allocator::new(o, k as u64, compact)
++    pub(crate) fn build_unit(
++        o: &mut Objects,
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        k: usize,
++        compact: bool,
++    ) -> Result<Allocator> {
++        Allocator::new(o, factory, vm, k as u64, compact)
+     }
+     /// `g16_unit_one_pool`: unit `k`, built later on this set's unit 0 descriptor and pool.
+     pub(crate) fn build_shared(
+@@ -866,7 +1348,13 @@ pub(crate) fn build_shared(
+     ) -> Result<Allocator> {
+         Allocator::new_shared(o, k as u64, compact, self.units.first().ok_or(EINVAL)?)
+     }
+-    pub(crate) fn new(o: &mut Objects, count: usize, compact: bool) -> Result<Self> {
++    pub(crate) fn new(
++        o: &mut Objects,
++        factory: &super::object::Factory,
++        vm: &crate::mmu::Vm,
++        count: usize,
++        compact: bool,
++    ) -> Result<Self> {
+         let count = count.clamp(2, super::hw::sizes::RENDER_UNITS);
+         let mut units = KVec::with_capacity(count, GFP_KERNEL)?;
+         for k in 0..count as u64 {
+@@ -875,7 +1363,7 @@ pub(crate) fn new(o: &mut Objects, count: usize, compact: bool) -> Result<Self>
+                 Some(first) if k == 1 && super::params::unit1_one_pool() => {
+                     Allocator::new_shared(o, k, compact, first)?
+                 }
+-                _ => Allocator::new(o, k, compact)?,
++                _ => Allocator::new(o, factory, vm, k, compact)?,
+             };
+             units.push(unit, GFP_KERNEL)?;
+         }
+diff --git a/drivers/gpu/drm/asahi/g16/resources.rs b/drivers/gpu/drm/asahi/g16/resources.rs
+index 6c770a00a..96e508f29 100644
+--- a/drivers/gpu/drm/asahi/g16/resources.rs
++++ b/drivers/gpu/drm/asahi/g16/resources.rs
+@@ -263,7 +263,7 @@ fn new(
+                 GFP_KERNEL,
+             )?;
+         }
+-        let pools = PoolSet::new(&mut objects, units, compact)?;
++        let pools = PoolSet::new(&mut objects, factory, vm, units, compact)?;
+         objects.finish_private()?;
+         Ok(Arc::new(
+             Self(crate::cleanup::Deferred::new(RenderInner {
+@@ -298,7 +298,7 @@ fn extend(&self, factory: &Factory, vm: &mmu::Vm, k: usize) -> Result {
+         let alloc = if super::params::unit_one_pool() {
+             self.pools.build_shared(&mut objects, k, compact)?
+         } else {
+-            PoolSet::build_unit(&mut objects, k, compact)?
++            PoolSet::build_unit(&mut objects, factory, vm, k, compact)?
+         };
+         objects.finish_private()?;
+         let unit = KBox::new(
+@@ -472,6 +472,95 @@ fn grow_pb(&self, factory: &Factory, vm: &mmu::Vm) {
+             }
+         }
+     }
++    /// True when any resident unit owns a shrinkable render UMA pool currently above 8 MiB.
++    fn uma_can_shrink(&self) -> bool {
++        for k in 0..self.unit_count() {
++            if self.alloc_unit(k).is_ok_and(|u| u.uma_can_shrink()) {
++                return true;
++            }
++        }
++        false
++    }
++    /// True when any resident unit owns a shrunk render UMA pool currently below 32 MiB.
++    fn uma_is_shrunk(&self) -> bool {
++        for k in 0..self.unit_count() {
++            if self.alloc_unit(k).is_ok_and(|u| u.uma_is_shrunk()) {
++                return true;
++            }
++        }
++        false
++    }
++    /// `g16_uma_shrink_ms`: shrinks every shrinkable render UMA pool on this arena from 32 MiB
++    /// down to 8 MiB. Caller holds `Cache::ready` and verified `Shared::uma_shrink_safe`.
++    #[inline(never)]
++    fn shrink_uma(&self, render_out: &AtomicU32) -> bool {
++        let mut shrunk = false;
++        for k in 0..self.unit_count() {
++            if let Ok(unit) = self.alloc_unit(k) {
++                match unit.uma_shrink_idle(render_out) {
++                    Ok(true) => shrunk = true,
++                    Ok(false) => {}
++                    Err(_) => {
++                        super::pools::UMA_SHRINK[5].fetch_add(1, Ordering::Relaxed);
++                    }
++                }
++            }
++        }
++        shrunk
++    }
++    /// `g16_uma_shrink_ms`: re-grows any shrunk render UMA pool in SUBMIT under the VM's
++    /// resource lock when heavy workload triggers fire (demand >= 4, multi-unit, PB growth,
++    /// large TPC, or high per-render ring churn). Out of line so `Cache::prepare` keeps its frame.
++    #[inline(never)]
++    fn grow_uma(
++        &self,
++        factory: &Factory,
++        vm: &mmu::Vm,
++        renders_in_batch: usize,
++        render_out: &AtomicU32,
++    ) {
++        let units = self.unit_count();
++        let first = self.first_count();
++        let demand = render_out.load(Ordering::Acquire) as usize + renders_in_batch;
++        let large_tpc = self
++            .passes
++            .first()
++            .is_some_and(|p0| p0.large.as_ref().is_some());
++        let mut pb_grown = false;
++        for k in 0..units {
++            if let Ok(unit) = self.alloc_unit(k) {
++                if unit.pb_has_grown() {
++                    pb_grown = true;
++                    break;
++                }
++            }
++        }
++        for k in 0..units {
++            if let Ok(unit) = self.alloc_unit(k) {
++                let _ = unit.uma_regrow_step(
++                    factory,
++                    vm,
++                    renders_in_batch,
++                    demand,
++                    units,
++                    first,
++                    pb_grown,
++                    large_tpc,
++                    render_out,
++                );
++            }
++        }
++    }
++}
++
++/// Outcome of an idle render UMA shrink attempt for one VM.
++pub(crate) enum UmaShrinkOutcome {
++    /// No shrinkable full UMA pool remains on this VM (or VM is closed/faulted).
++    Done,
++    /// Shrink succeeded and returned detached 4 MiB pieces.
++    Shrunk,
++    /// VM still holds a full shrinkable pool that was not ready yet; retry after `ms`.
++    RetryAfter(u32),
+ }
+ 
+ #[derive(Default)]
+@@ -556,6 +645,51 @@ pub(crate) fn trim_closed(&self, vm: &VmState, shared: &super::Shared) {
+         }
+         CLOSE_TRIM_STATS[1].fetch_add(freed as u64, Ordering::Relaxed);
+     }
++    /// `g16_uma_shrink_ms`: checks if this VM has been render-idle for at least `shrink_ms` and
++    /// shrinks its Start-Full (8192-page / 32 MiB) render UMA pool down to 2048 pages (8 MiB)
++    /// when quiescent, ring-settled, and firmware-cache safe.
++    ///
++    /// Lock order: `self.ready` -> `shared.state` (identical to `prepare()` and `trim_closed()`).
++    #[inline(never)]
++    pub(crate) fn shrink_idle_uma(
++        &self,
++        vm: &VmState,
++        shared: &super::Shared,
++        now: u64,
++        shrink_ms: u32,
++    ) -> UmaShrinkOutcome {
++        if shrink_ms == 0 || vm.status.get() != 0 || vm.vm.is_closed() {
++            return UmaShrinkOutcome::Done;
++        }
++        let ready = self.ready.lock();
++        if vm.status.get() != 0 || vm.vm.is_closed() {
++            return UmaShrinkOutcome::Done;
++        }
++        let Some(arena) = ready.render.as_ref() else {
++            return UmaShrinkOutcome::Done;
++        };
++        if !arena.uma_can_shrink() {
++            return UmaShrinkOutcome::Done;
++        }
++        if self.render_out.load(Ordering::Acquire) != 0 || arena.building.load(Ordering::Acquire) {
++            return UmaShrinkOutcome::RetryAfter(shrink_ms);
++        }
++        let since = self.idle_since.load(Ordering::Acquire);
++        if !super::pools::uma_shrink::idle_long(since, now, shrink_ms) {
++            let rem = super::pools::uma_shrink::remaining_idle_ms(since, now, shrink_ms);
++            return UmaShrinkOutcome::RetryAfter(rem.max(50));
++        }
++        let built = arena.unit_count();
++        if !shared.uma_shrink_safe(vm.id, built) {
++            super::pools::UMA_SHRINK[7].fetch_add(1, Ordering::Relaxed);
++            return UmaShrinkOutcome::RetryAfter(shrink_ms.min(1000).max(100));
++        }
++        if arena.shrink_uma(&self.render_out) {
++            UmaShrinkOutcome::Shrunk
++        } else {
++            UmaShrinkOutcome::RetryAfter(shrink_ms.min(1000).max(100))
++        }
++    }
+     pub(crate) fn prepare(
+         &self,
+         vm: &Arc<VmState>,
+@@ -671,6 +805,9 @@ pub(crate) fn prepare(
+                 if super::params::pb_lazy().is_some() {
+                     arena.grow_pb(&self.factory, &vm.vm);
+                 }
++                if arena.uma_is_shrunk() {
++                    arena.grow_uma(&self.factory, &vm.vm, render_count, &self.render_out);
++                }
+             }
+             // A concurrent fault retains even newly constructed backing in this VM cache.
+             if vm.status.get() != 0 || vm.vm.is_closed() {
+diff --git a/drivers/gpu/drm/asahi/g16/sleep.rs b/drivers/gpu/drm/asahi/g16/sleep.rs
+index 5e290209a..a30aaa943 100644
+--- a/drivers/gpu/drm/asahi/g16/sleep.rs
++++ b/drivers/gpu/drm/asahi/g16/sleep.rs
+@@ -160,6 +160,16 @@ fn join_workers(self: &Arc<Self>) {
+             // SAFETY: See above.
+             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+         }
++        // SAFETY: Same contract for the idle UMA shrink delayed work of this Shared.
++        let shrink_cancelled = unsafe {
++            let work = Work::raw_get(DelayedWork::raw_as_work(&self.uma_shrink));
++            let delayed = kernel::container_of!(work, bindings::delayed_work, work);
++            bindings::cancel_delayed_work_sync(delayed)
++        };
++        if shrink_cancelled {
++            // SAFETY: See above.
++            drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
++        }
+     }
+ 
+     /// Waits for what's been published to retire. The poll work keeps running meanwhile.
+diff --git a/drivers/gpu/drm/asahi/g16/slots.rs b/drivers/gpu/drm/asahi/g16/slots.rs
+index 29b2ad6ca..3d225f2aa 100644
+--- a/drivers/gpu/drm/asahi/g16/slots.rs
++++ b/drivers/gpu/drm/asahi/g16/slots.rs
+@@ -849,6 +849,12 @@ pub(crate) fn unit_free_ok(&self, vm: u64, k: usize) -> bool {
+         )
+     }
+ 
++    /// `g16_uma_shrink_ms`: true when VM `vm` is no longer the last owner of render unit 0
++    /// (UMA slot 33 has been displaced by another VM or released).
++    pub(crate) fn unit0_displaced(&self, vm: u64) -> bool {
++        !self.pass_owner[0].as_ref().is_some_and(|o| o.id == vm)
++    }
++
+     /// Read-only: every unit that still holds a last-owner lease, by VM id (and, for compute,
+     /// the leased compute arena's bytes in MiB). Under the device lock, like all stats.
+     pub(crate) fn write_leases(&self, f: &mut impl core::fmt::Write) -> core::fmt::Result {
+diff --git a/drivers/gpu/drm/asahi/g16/uma_shrink.rs b/drivers/gpu/drm/asahi/g16/uma_shrink.rs
+new file mode 100644
+index 000000000..74eef09f7
+--- /dev/null
++++ b/drivers/gpu/drm/asahi/g16/uma_shrink.rs
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++
++//! `g16_uma_shrink_ms`: Start-Full render UMA pool backing (`2048`-page permanent base +
++//! `6 x 1024`-page detachable pieces = `8192` pages / 32 MiB), idle shrink (`8192 -> 2048`),
++//! firmware-cache safety invariants, circular free-list re-grow math, and fixed proactive
++//! re-grow triggers (pure functions).
++//!
++//! Hardware layout (25G83 G16G):
++//! - `state` is a 16384-entry u64 circular ring buffer (`0x20000` bytes).
++//! - UMA descriptor `+0x1c` = 16384 (ring capacity), `+0x20` = consumer/head index (mod 16384),
++//!   `+0x24` = producer/tail index (mod 16384), `+0x2c` = total seeded page count,
++//!   `+0x54` = ASC completion count (advances by +2 per render alongside `submitted`).
++//! - Hardware DUPM + PTC reserves consume `3 * 96 + 1024 = 1312` pages (5.125 MiB).
++//! - Starting full at `8192` pages guarantees Render #1 of any newly opened heavy client never
++//!   hits recovery `0x70`. After `g16_uma_shrink_ms` of VM render idleness (with all units free
++//!   and either slot 33 displaced or GFX powered off), shrinking to `2048` pages returns 24 MiB
++//!   per idle rendering VM while staying safely above the 1312-page reserve floor.
++
++/// Permanent base backing for a shrinkable render UMA pool: 2048 x 4 KiB = 8 MiB (4 rows).
++pub(crate) const BASE_PAGES: u32 = 2048;
++
++/// Bytes in the permanent base backing (8 MiB).
++pub(crate) const BASE_BYTES: usize = BASE_PAGES as usize * 0x1000;
++
++/// Pages per 2 MiB `list` row (stride 64 bytes).
++pub(crate) const ROW_PAGES: u32 = 512;
++
++/// Number of 2 MiB `list` rows in the permanent 8 MiB base (`0..4`).
++pub(crate) const BASE_ROWS: usize = (BASE_PAGES / ROW_PAGES) as usize;
++
++/// Pages per detachable/re-growable UMA piece (4 MiB = 2 x 2 MiB `list` rows).
++pub(crate) const PIECE_PAGES: u32 = 1024;
++
++/// Bytes per detachable UMA piece (4 MiB).
++pub(crate) const PIECE_BYTES: usize = PIECE_PAGES as usize * 0x1000;
++
++/// Number of 2 MiB `list` rows covered by each 4 MiB piece.
++pub(crate) const PIECE_ROWS: usize = (PIECE_PAGES / ROW_PAGES) as usize;
++
++/// Full qualified render UMA pool size: 8192 x 4 KiB = 32 MiB (`2048` base + `6 x 1024` pieces).
++pub(crate) const FULL_PAGES: u32 = 8192;
++
++/// Total 2 MiB `list` rows in a full 32 MiB render UMA pool (`0..16`).
++pub(crate) const FULL_ROWS: usize = (FULL_PAGES / ROW_PAGES) as usize;
++
++/// Number of 4 MiB detachable pieces above the 8 MiB base (`(8192 - 2048) / 1024 = 6`).
++pub(crate) const DETACH_PIECES: usize = ((FULL_PAGES - BASE_PAGES) / PIECE_PAGES) as usize;
++
++/// Ring capacity of `state` (`0x20000 / 8`), matching descriptor `+0x1c`.
++pub(crate) const RING_CAPACITY: u32 = 16384;
++
++/// Bitmask for circular ring indices modulo [`RING_CAPACITY`].
++pub(crate) const RING_MASK: u32 = RING_CAPACITY - 1;
++
++/// Minimum hardware reserves: 3 engines x 96 PTC max + 1024 DUPM self reserve = 1312 pages.
++#[allow(dead_code)]
++pub(crate) const HW_RESERVE_PAGES: u32 = 3 * 96 + 1024;
++
++/// Number of free pages currently queued in the circular `state` ring: `(w24 - w20) & 0x3fff`.
++pub(crate) const fn ring_free(w20: u32, w24: u32) -> u32 {
++    w24.wrapping_sub(w20) & RING_MASK
++}
++
++/// Producer cursor advance between two quiescent `+0x24` observations, modulo [`RING_CAPACITY`].
++pub(crate) const fn ring_delta(prev_w24: u32, cur_w24: u32) -> u32 {
++    cur_w24.wrapping_sub(prev_w24) & RING_MASK
++}
++
++/// Whole-descriptor quiescence check across all units sharing a render UMA pool.
++pub(crate) const fn is_quiescent(submitted: u64, completed: u64, render_out: u32) -> bool {
++    submitted == completed && render_out == 0
++}
++
++/// Whether the VM has been render-idle for at least `ms` milliseconds.
++pub(crate) const fn idle_long(since: u64, now: u64, ms: u32) -> bool {
++    ms != 0 && since != 0 && now >= since && now - since >= ms as u64 * 1_000_000
++}
++
++/// Remaining milliseconds before `idle_long(since, now, ms)` becomes true (0 if already due).
++pub(crate) const fn remaining_idle_ms(since: u64, now: u64, ms: u32) -> u32 {
++    if ms == 0 || since == 0 {
++        return ms;
++    }
++    let need_ns = ms as u64 * 1_000_000;
++    let elapsed = now.saturating_sub(since);
++    if elapsed >= need_ns {
++        0
++    } else {
++        let rem_ns = need_ns - elapsed;
++        let rem_ms = rem_ns.div_ceil(1_000_000);
++        if rem_ms > u32::MAX as u64 {
++            u32::MAX
++        } else {
++            rem_ms as u32
++        }
++    }
++}
++
++/// Firmware-cache safety invariant required before shrinking a render UMA descriptor and
++/// unmapping `[pool_va + 8 MiB, pool_va + 32 MiB)`:
++/// - Every resident unit sharing unit 0's descriptor must satisfy `unit_free_ok` (no flight,
++///   no pending publication, not quarantined).
++/// - Either another VM has displaced UMA slot 33 (`unit0_displaced`), OR GPU idle core
++///   power-off (`g16_idle_power_off != 0`) has powered the GFX domain off so ASC will
++///   cold-reload descriptor `+0x20/+0x24/+0x2c` and `list` on next wake.
++pub(crate) const fn fw_cache_safe(
++    all_units_free: bool,
++    unit0_displaced: bool,
++    idle_power_off: bool,
++    gfx_powered_off: bool,
++) -> bool {
++    all_units_free && (unit0_displaced || (idle_power_off && gfx_powered_off))
++}
++
++/// Verifies that the circular `state` ring is settled and valid before shrinking `backed`
++/// back down to [`BASE_PAGES`].
++pub(crate) const fn can_shrink(w20: u32, w24: u32, w2c: u32, backed: u32) -> bool {
++    backed > BASE_PAGES
++        && backed <= FULL_PAGES
++        && backed % PIECE_PAGES == 0
++        && w20 < RING_CAPACITY
++        && w24 < RING_CAPACITY
++        && w2c == backed
++        && ring_free(w20, w24) == backed
++}
++
++/// Verifies that the circular `state` ring is settled and valid before appending a 4 MiB piece.
++pub(crate) const fn can_append(w20: u32, w24: u32, w2c: u32, backed: u32) -> bool {
++    backed >= BASE_PAGES
++        && backed < FULL_PAGES
++        && backed % PIECE_PAGES == 0
++        && w20 < RING_CAPACITY
++        && w24 < RING_CAPACITY
++        && w2c == backed
++        && ring_free(w20, w24) == backed
++}
++
++/// Splits an append of `count` entries starting at circular ring tail `tail` into at most two
++/// contiguous `(start_index, len)` slices within `0..RING_CAPACITY` (handling wrap at 16384).
++pub(crate) const fn append_ranges(tail: u32, count: u32) -> [(u32, u32); 2] {
++    let start = tail & RING_MASK;
++    let avail = RING_CAPACITY - start;
++    if count <= avail {
++        [(start, count), (0, 0)]
++    } else {
++        [(start, avail), (0, count - avail)]
++    }
++}
++
++/// Circular ring tail after appending `count` entries at `tail`.
++pub(crate) const fn next_tail(tail: u32, count: u32) -> u32 {
++    tail.wrapping_add(count) & RING_MASK
++}
++
++/// Average UMA page churn per completed render since `last_completed`.
++///
++/// Each render advances descriptor `+0x54` (`completed`) by +2. Dividing `delta_w24` by the
++/// number of retired renders prevents multi-frame pipelined bursts from falsely summing churn
++/// across consecutive idle frames.
++pub(crate) const fn per_render_churn(delta_w24: u32, completed: u64, last_completed: u64) -> u32 {
++    let renders = completed.saturating_sub(last_completed) / 2;
++    if renders == 0 {
++        0
++    } else {
++        (delta_w24 as u64 / renders) as u32
++    }
++}
++
++/// Fixed proactive re-grow policy for a shrunk render UMA pool.
++///
++/// - Normal single/double-buffered desktop compositor frames (`renders_in_batch <= 3`,
++///   `demand <= 3`, initial units, no PB growth, no large TPC/tilemap, per-render churn
++///   `<= backed / 2`): stay permanently at `backed` (`2048` pages = 8 MiB).
++/// - Heavy signals (`pb_grown || large_tpc || renders_in_batch >= 4 || demand >= 4
++///   || unit_count > first_count || render_churn > backed / 2`): re-grow directly to
++///   [`FULL_PAGES`] (8192 pages = 32 MiB) using circular-ring append.
++#[allow(clippy::too_many_arguments)]
++pub(crate) const fn want_pages(
++    backed: u32,
++    renders_in_batch: usize,
++    demand: usize,
++    unit_count: usize,
++    first_count: usize,
++    pb_grown: bool,
++    large_tpc: bool,
++    render_churn: u32,
++) -> u32 {
++    if backed >= FULL_PAGES {
++        return FULL_PAGES;
++    }
++    if pb_grown
++        || large_tpc
++        || renders_in_batch >= 4
++        || demand >= 4
++        || unit_count > first_count
++        || render_churn > backed / 2
++    {
++        return FULL_PAGES;
++    }
++    backed
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn geometry_constants_match_m4_hardware() {
++        assert_eq!(BASE_PAGES, 2048);
++        assert_eq!(BASE_BYTES, 8 * 1024 * 1024);
++        assert_eq!(BASE_ROWS, 4);
++        assert_eq!(PIECE_PAGES, 1024);
++        assert_eq!(PIECE_BYTES, 4 * 1024 * 1024);
++        assert_eq!(ROW_PAGES, 512);
++        assert_eq!(PIECE_ROWS, 2);
++        assert_eq!(FULL_PAGES, 8192);
++        assert_eq!(FULL_ROWS, 16);
++        assert_eq!(DETACH_PIECES, 6);
++        assert_eq!(
++            BASE_PAGES + DETACH_PIECES as u32 * PIECE_PAGES,
++            FULL_PAGES
++        );
++        assert_eq!(RING_CAPACITY, 16384);
++        assert_eq!(RING_MASK, 0x3fff);
++        assert_eq!(HW_RESERVE_PAGES, 1312);
++        assert!(BASE_PAGES > HW_RESERVE_PAGES);
++    }
++
++    #[test]
++    fn idle_timing_and_remaining_ms() {
++        assert!(!idle_long(0, 10_000_000_000, 5000));
++        assert!(!idle_long(1_000_000_000, 10_000_000_000, 0));
++        assert!(!idle_long(1_000_000_000, 5_999_999_999, 5000));
++        assert!(idle_long(1_000_000_000, 6_000_000_000, 5000));
++        assert_eq!(remaining_idle_ms(1_000_000_000, 3_500_000_000, 5000), 2500);
++        assert_eq!(remaining_idle_ms(1_000_000_000, 6_000_000_000, 5000), 0);
++        assert_eq!(remaining_idle_ms(0, 6_000_000_000, 5000), 5000);
++    }
++
++    #[test]
++    fn fw_cache_safety_enforces_units_free_and_displacement_or_power_off() {
++        assert!(!fw_cache_safe(false, true, true, true));
++        assert!(!fw_cache_safe(true, false, true, false));
++        assert!(!fw_cache_safe(true, false, false, true));
++        assert!(fw_cache_safe(true, true, false, false));
++        assert!(fw_cache_safe(true, false, true, true));
++        assert!(fw_cache_safe(true, true, true, true));
++    }
++
++    #[test]
++    fn can_shrink_and_can_append_enforce_ring_invariants() {
++        assert!(can_shrink(0, 8192, 8192, 8192));
++        assert!(can_shrink(12000, (12000 + 8192) & RING_MASK, 8192, 8192));
++        assert!(!can_shrink(0, 2048, 2048, 2048));
++        assert!(!can_shrink(0, 8191, 8192, 8192));
++        assert!(!can_shrink(0, 8192, 8000, 8192));
++        assert!(!can_shrink(16384, 8192, 8192, 8192));
++
++        assert!(can_append(0, 2048, 2048, 2048));
++        assert!(can_append(15872, 1536, 2048, 2048));
++        assert!(!can_append(0, 8192, 8192, 8192));
++        assert!(!can_append(0, 1024, 1024, 1024));
++        assert!(!can_append(10, 2057, 2048, 2048));
++    }
++
++    #[test]
++    fn per_render_churn_divides_by_retired_renders() {
++        // 4 pipelined frames (completed +8) with 1600 pages total churn = 400/render.
++        assert_eq!(per_render_churn(1600, 18, 10), 400);
++        // 1 heavy render (completed +2) with 1500 pages churn = 1500/render.
++        assert_eq!(per_render_churn(1500, 12, 10), 1500);
++        // Zero retired renders never divides by zero.
++        assert_eq!(per_render_churn(1500, 10, 10), 0);
++        assert_eq!(per_render_churn(1500, 11, 10), 0);
++    }
++
++    #[test]
++    fn want_pages_ignores_double_buffered_compositor_and_grows_on_heavy_work() {
++        // Double-buffered and triple-buffered desktop frames stay at 2048!
++        assert_eq!(want_pages(2048, 1, 1, 2, 2, false, false, 0), 2048);
++        assert_eq!(want_pages(2048, 1, 2, 2, 2, false, false, 400), 2048);
++        assert_eq!(want_pages(2048, 2, 2, 2, 2, false, false, 400), 2048);
++        assert_eq!(want_pages(2048, 1, 3, 2, 2, false, false, 1024), 2048);
++
++        // Heavy signals re-grow directly to FULL_PAGES (8192).
++        assert_eq!(want_pages(2048, 1, 4, 2, 2, false, false, 0), 8192);
++        assert_eq!(want_pages(2048, 4, 4, 2, 2, false, false, 0), 8192);
++        assert_eq!(want_pages(2048, 1, 1, 3, 2, false, false, 0), 8192);
++        assert_eq!(want_pages(2048, 1, 1, 2, 2, true, false, 0), 8192);
++        assert_eq!(want_pages(2048, 1, 1, 2, 2, false, true, 0), 8192);
++        assert_eq!(want_pages(2048, 1, 1, 2, 2, false, false, 1025), 8192);
++    }
++
++    #[test]
++    fn full_lifecycle_start_full_shrink_and_regrow_bijection() {
++        let pool_va: u64 = 0x70_1000_0000;
++        let mut ring = [0u64; RING_CAPACITY as usize];
++        let mut backed: u32 = FULL_PAGES;
++        for i in 0..backed {
++            ring[i as usize] = pool_va + u64::from(i) * 0x1000;
++        }
++        let mut w20: u32 = 0;
++        let mut w24: u32 = FULL_PAGES;
++        let mut w2c: u32 = FULL_PAGES;
++
++        // Simulate heavy Render #1 churn while full, wrapping past 16384.
++        for _ in 0..14000 {
++            let p = ring[w20 as usize];
++            w20 = (w20 + 1) & RING_MASK;
++            ring[w24 as usize] = p;
++            w24 = (w24 + 1) & RING_MASK;
++        }
++        assert!(can_shrink(w20, w24, w2c, backed));
++
++        // Idle shrink: rewrite state[0..2048], reset w20=0, w24=2048, w2c=2048.
++        for i in 0..BASE_PAGES {
++            ring[i as usize] = pool_va + u64::from(i) * 0x1000;
++        }
++        w20 = 0;
++        w24 = BASE_PAGES;
++        w2c = BASE_PAGES;
++        backed = BASE_PAGES;
++        assert_eq!(ring_free(w20, w24), BASE_PAGES);
++
++        // Simulate desktop churn at 2048 across wrap, then re-grow all 6 pieces back to 8192.
++        for step in 0..DETACH_PIECES {
++            for _ in 0..(15900 + step * 113) {
++                let p = ring[w20 as usize];
++                w20 = (w20 + 1) & RING_MASK;
++                ring[w24 as usize] = p;
++                w24 = (w24 + 1) & RING_MASK;
++            }
++            assert!(can_append(w20, w24, w2c, backed));
++            let piece_va = pool_va + u64::from(backed) * 0x1000;
++            let mut idx = 0u32;
++            for (start, len) in append_ranges(w24, PIECE_PAGES) {
++                for off in 0..len {
++                    ring[(start + off) as usize] = piece_va + u64::from(idx) * 0x1000;
++                    idx += 1;
++                }
++            }
++            assert_eq!(idx, PIECE_PAGES);
++            w24 = next_tail(w24, PIECE_PAGES);
++            backed += PIECE_PAGES;
++            w2c = backed;
++        }
++        assert_eq!(backed, FULL_PAGES);
++        assert_eq!(ring_free(w20, w24), FULL_PAGES);
++
++        // Verify exact bijection over all 8192 pages after shrink -> churn -> full re-grow.
++        let mut seen = [false; FULL_PAGES as usize];
++        for step in 0..FULL_PAGES {
++            let addr = ring[((w20 + step) & RING_MASK) as usize];
++            let idx = ((addr - pool_va) / 0x1000) as usize;
++            assert!(idx < FULL_PAGES as usize && !seen[idx]);
++            seen[idx] = true;
++        }
++        assert!(seen.iter().all(|&x| x));
++    }
++}
+diff --git a/drivers/gpu/drm/asahi/g16/vm.rs b/drivers/gpu/drm/asahi/g16/vm.rs
+index bd4f73dbd..6cf92bba0 100644
+--- a/drivers/gpu/drm/asahi/g16/vm.rs
++++ b/drivers/gpu/drm/asahi/g16/vm.rs
+@@ -349,6 +349,17 @@ pub(crate) fn find(&self, vm: &mmu::Vm) -> Result<Arc<VmState>> {
+             .ok_or(ENOENT)
+     }
+ 
++    /// Snapshot of currently open VMs for out-of-lock idle maintenance (`g16_uma_shrink_ms`).
++    /// Pre-allocates before taking the registry lock so no allocation occurs under `vms`.
++    pub(crate) fn snapshot(&self) -> Result<KVec<Arc<VmState>>> {
++        let mut out = KVec::with_capacity(hw::sizes::MAX_VMS as usize, GFP_KERNEL)?;
++        let vms = self.vms.lock();
++        for state in vms.iter() {
++            let _ = out.push_within_capacity(state.clone());
++        }
++        Ok(out)
++    }
++
+     /// Latches `error` on every VM whose client handle is open. The fail-stop path calls it under
+     /// the device lock.
+     pub(crate) fn fail_all(&self, error: Error) {

@@ -1,0 +1,1600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 23:15:57 -0600
+Subject: [PATCH 1034/1034] thermal: apple-pmp: sync upstream 100 ms unbound
+ slow poll, idle hold, and SMC key cache
+
+Backport upstream apple-pmp-thermal improvements (a154b131cb, 0241b21e64,
+b56b74618e, 6ffed106f4, 83913030d4, 97dedbcd6a, b7ffc9bb46) onto 1.1683
+while preserving the J604 GPU-idle (PP1b < 50 mW) and 4 C/s scaled dark-hold
+gates:
+
+1. Record a monotonic bind_gen per SMC probe in macsmc and validate the
+   three SMC power rail keys once per binding in apple_pmp_power_read_rails(),
+   keeping power_work at 500 ms on system_dfl_wq so GPU rail freshness stays
+   uncompromised while halving idle SMC mailbox IRQs (12/s -> 6/s).
+2. Move cool raw polling off the pinned CPU 8 hrtimer to an unbound
+   100 ms slow_poll_work on system_dfl_wq backed by a dedicated unbound
+   high-priority poll_wq, keeping the 5 ms hrtimer whenever cooling, fault,
+   recovery, or >= 95 C is active, and pausing both samplers across deep
+   sleep and s2idle under lifecycle_lock.
+3. Add apple-pmp-hold.h (50 ms CPU idle integration window, 250 permille
+   threshold, 15 s absolute idle cap, zone notify backoff, and kthread-only
+   fault-disable tracking) with apple_pmp_gated_hold_sample_capped() so
+   dark spells past 2 s still require both CPUs and GPU rail idle and stay
+   bounded by the 4 C/s slope (up to 15 s <= 46 C).
+4. Extend apple-pmp-policy KUnit tests to cover poll cadence, CPU idle
+   tracking, gated hold caps, GPU active fail-closed, zone notify, and
+   fault-disable origin.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/mfd/macsmc.c                    |   4 +
+ drivers/thermal/apple-pmp-hold.h        | 319 ++++++++++++++
+ drivers/thermal/apple-pmp-policy-test.c | 294 +++++++++++++
+ drivers/thermal/apple-pmp-thermal.c     | 527 ++++++++++++++----------
+ include/linux/mfd/macsmc.h              |   1 +
+ include/linux/soc/apple/pmp-cooling.h   |  25 ++
+ 6 files changed, 952 insertions(+), 218 deletions(-)
+ create mode 100644 drivers/thermal/apple-pmp-hold.h
+
+diff --git a/drivers/mfd/macsmc.c b/drivers/mfd/macsmc.c
+index 8cc70d77a..2a512562f 100644
+--- a/drivers/mfd/macsmc.c
++++ b/drivers/mfd/macsmc.c
+@@ -7,6 +7,7 @@
+ 
+ #include <kunit/static_stub.h>
+ 
++#include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -583,6 +584,8 @@ static const struct apple_smc_wake_reason apple_smc_t8132_wake_reasons[] = {
+ static int apple_smc_sleep_notice_late(void *data);
+ static void apple_smc_sleep_unregister(void *data);
+ 
++static atomic64_t apple_smc_bind_gen;
++
+ static int apple_smc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -600,6 +603,7 @@ static int apple_smc_probe(struct platform_device *pdev)
+ 	mutex_init(&smc->mutex);
+ 	spin_lock_init(&smc->lock);
+ 	smc->dev = &pdev->dev;
++	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
+ 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
+ 	if (IS_ERR(smc->sram_base))
+ 		return dev_err_probe(dev, PTR_ERR(smc->sram_base), "Failed to map SRAM region");
+diff --git a/drivers/thermal/apple-pmp-hold.h b/drivers/thermal/apple-pmp-hold.h
+new file mode 100644
+index 000000000..1bfe287a7
+--- /dev/null
++++ b/drivers/thermal/apple-pmp-hold.h
+@@ -0,0 +1,319 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++#ifndef APPLE_PMP_HOLD_H
++#define APPLE_PMP_HOLD_H
++
++#include <linux/errno.h>
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/soc/apple/pmp-cooling.h>
++#include <linux/types.h>
++
++/*
++ * Minimum window over which CPU idle counters are integrated before declaring
++ * the package idle. Chosen as half the 100 ms slow poll cadence (matching the
++ * 50 ms minimum slope window in apple_pmp_cooling_sample()) so every slow poll
++ * advances the window despite timer jitter, while brief wakeups during 5 ms
++ * fast polling are amortized instead of looking like sustained load.
++ */
++#define APPLE_PMP_IDLE_WINDOW_NS	50000000ULL
++/*
++ * Summed busy permille across all online CPUs below which the package is
++ * considered idle (250 permille = 25% of one core across the whole SoC).
++ * Heuristic chosen well below a single-core sustained workload (1000 permille)
++ * so any real CPU load immediately starts the 2 s APPLE_PMP_GATED_HOLD_NS
++ * fail-closed clock, while still allowing background timer/IRQ jitter across
++ * all cores (~2.5% per core on a 10-core T8132) to count as idle.
++ */
++#define APPLE_PMP_IDLE_BUSY_PERMILLE	250U
++/*
++ * Absolute fail-closed cap on time without a real PMP SRAM temperature sample,
++ * even while CPUs appear idle (~4x the longest observed 3.8 s benign idle
++ * all-dark stretch at 100 ms polling on T8132). Bounds non-CPU workloads
++ * (GPU, ANE, media engines with gated CPU clusters) so thermal fault detection
++ * can never be suppressed indefinitely.
++ */
++#define APPLE_PMP_GATED_IDLE_CAP_NS	15000000000ULL
++
++struct apple_pmp_gated_hold {
++	u64 valid_ns;
++	u64 real_valid_ns;
++	long valid_mc;
++};
++
++static inline void apple_pmp_gated_hold_reset(struct apple_pmp_gated_hold *h)
++{
++	h->valid_ns = 0;
++	h->real_valid_ns = 0;
++	h->valid_mc = 0;
++}
++
++/*
++ * Across system sleep (deep sleep or s2idle) the samplers are paused, so the
++ * busy-hold clock restarts at the wake: the first post-wake dark reads get the
++ * normal APPLE_PMP_GATED_HOLD_NS. The absolute cap is not renewed. Only a real
++ * sensor read does that, and ktime_get_ns() does not count suspended time, so
++ * the sleep itself does not spend it. .complete also runs after an aborted
++ * suspend; repeated resumes without a sample must not stretch the cap.
++ */
++static inline void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h,
++					       u64 now)
++{
++	if (h->valid_ns && h->real_valid_ns &&
++	    h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
++		h->valid_ns = now;
++}
++
++/*
++ * Convert accumulated busy and wall time across @cpus online CPUs into summed
++ * single-core permille (1000 = one fully busy core across the SoC) with a
++ * single division so per-CPU truncation cannot hide spread-out load.
++ */
++static inline unsigned int
++apple_pmp_cpus_busy_permille(u64 busy, u64 wall, unsigned int cpus)
++{
++	u64 scale;
++
++	if (!cpus || !wall)
++		return 1000;
++	if (busy >= wall)
++		return cpus * 1000;
++	scale = (u64)cpus * 1000ULL;
++	if (busy > U64_MAX / scale)
++		return cpus * 1000;
++	return (unsigned int)div64_u64(busy * scale, wall);
++}
++
++struct apple_pmp_cpu_sample {
++	u64 idle;
++	u64 wall;
++};
++
++struct apple_pmp_idle_tracker {
++	u64 window_ns;
++	bool cpus_idle;
++};
++
++struct apple_pmp_idle_acc {
++	u64 busy;
++	u64 wall;
++	unsigned int seen;
++	bool valid;
++};
++
++static inline void
++apple_pmp_idle_tracker_reset(struct apple_pmp_idle_tracker *t)
++{
++	t->window_ns = 0;
++	t->cpus_idle = false;
++}
++
++static inline bool
++apple_pmp_idle_window_due(const struct apple_pmp_idle_tracker *t, u64 now)
++{
++	return !(t->window_ns && now >= t->window_ns &&
++		 now - t->window_ns < APPLE_PMP_IDLE_WINDOW_NS);
++}
++
++static inline void apple_pmp_idle_begin(struct apple_pmp_idle_acc *acc,
++					bool primed)
++{
++	acc->busy = 0;
++	acc->wall = 0;
++	acc->seen = 0;
++	acc->valid = primed;
++}
++
++static inline void apple_pmp_idle_add_cpu(struct apple_pmp_idle_acc *acc,
++					  struct apple_pmp_cpu_sample *prev,
++					  bool online, u64 idle, u64 wall)
++{
++	u64 prev_wall, prev_idle, dw, di;
++
++	if (!online) {
++		prev->wall = 0;
++		return;
++	}
++	prev_wall = prev->wall;
++	prev_idle = prev->idle;
++	prev->wall = wall;
++	prev->idle = idle;
++	if (!acc->valid || !prev_wall || wall <= prev_wall) {
++		acc->valid = false;
++		return;
++	}
++	dw = wall - prev_wall;
++	if (idle <= prev_idle) {
++		acc->busy += dw;
++	} else {
++		di = idle - prev_idle;
++		if (di < dw)
++			acc->busy += dw - di;
++	}
++	acc->wall += dw;
++	acc->seen++;
++}
++
++static inline bool apple_pmp_idle_finish(struct apple_pmp_idle_tracker *t,
++					 const struct apple_pmp_idle_acc *acc,
++					 u64 now)
++{
++	t->window_ns = now;
++	t->cpus_idle = acc->valid && acc->seen > 0 &&
++		       apple_pmp_cpus_busy_permille(acc->busy, acc->wall,
++						    acc->seen) <
++		       APPLE_PMP_IDLE_BUSY_PERMILLE;
++	return t->cpus_idle;
++}
++
++/*
++ * Resolve a raw PMP hotspot sample against the power-gated sensor hold with an
++ * explicit real-sample age cap (@cap_ns, clamped to APPLE_PMP_GATED_IDLE_CAP_NS).
++ *
++ * PMP marks a cluster's die sensors invalid (-ENODATA) while the cluster is
++ * power-gated in WFI. While the last real valid reading was cool
++ * (< APPLE_PMP_GATED_HOLD_MC) and within @cap_ns:
++ * - When idle (CPUs idle and GPU rail idle), hold the last valid reading and
++ *   advance valid_ns so the APPLE_PMP_GATED_HOLD_NS timeout starts when CPU
++ *   work begins.
++ * - When busy (or idle state is unconfirmed), hold only for up to
++ *   APPLE_PMP_GATED_HOLD_NS.
++ *
++ * A warmer reading below passive throttling is held only across a single
++ * transient PMP SRAM refresh glitch (APPLE_PMP_TRANSIENT_HOLD_NS after the
++ * real sample). Any non-ENODATA fault, hotter reading, or expired hold/cap
++ * clears both valid_ns and real_valid_ns so fault recovery always requires a
++ * fresh valid sensor sample from PMP SRAM.
++ */
++static inline int apple_pmp_gated_hold_sample_capped(struct apple_pmp_gated_hold *h,
++						     u64 now, long *mc, int ret,
++						     bool idle, u64 cap_ns)
++{
++	u64 max_cap = cap_ns < APPLE_PMP_GATED_IDLE_CAP_NS ?
++		      cap_ns : APPLE_PMP_GATED_IDLE_CAP_NS;
++
++	if (!ret) {
++		h->valid_ns = now;
++		h->real_valid_ns = now;
++		h->valid_mc = *mc;
++		return 0;
++	}
++	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
++	    now >= h->real_valid_ns &&
++	    now - h->real_valid_ns < max_cap) {
++		/* A cool reading: ride out the dark sensors as described above. */
++		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
++			*mc = h->valid_mc;
++			if (idle && h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
++				h->valid_ns = now;
++			return 0;
++		}
++		/* A single PMP SRAM refresh glitch below passive throttling. */
++		if (h->valid_mc < APPLE_PMP_PASSIVE_MC &&
++		    now - h->real_valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS) {
++			*mc = h->valid_mc;
++			return 0;
++		}
++	}
++	h->valid_ns = 0;
++	h->real_valid_ns = 0;
++	return ret;
++}
++
++static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
++					      u64 now, long *mc, int ret,
++					      bool idle)
++{
++	return apple_pmp_gated_hold_sample_capped(h, now, mc, ret, idle,
++						  APPLE_PMP_GATED_IDLE_CAP_NS);
++}
++
++/*
++ * Whether a zone disable comes from the thermal core giving up on the sensor.
++ * thermal_zone_broken_disable() runs in the task whose temperature read just
++ * failed, inside that same update, and the core's updates that back off and
++ * give up run from workqueues. A disable written by user space comes from a
++ * user task. Only the core's disable may be undone automatically once the
++ * sensor reads again: a zone an operator disabled stays disabled.
++ */
++
++/*
++ * The failed reader to remember: kernel threads only, so a user task that
++ * reads a failing temp and then writes mode from the same thread is never
++ * taken for the core.
++ */
++static inline const void *apple_pmp_fault_reader(const void *task, bool kthread)
++{
++	return kthread ? task : NULL;
++}
++
++static inline bool apple_pmp_fault_disable(const void *failed_reader,
++					   const void *caller, int error)
++{
++	return failed_reader && failed_reader == caller &&
++	       error && error != -EAGAIN;
++}
++
++enum apple_pmp_zone_action {
++	APPLE_PMP_ZONE_NONE,
++	APPLE_PMP_ZONE_UPDATE,
++	APPLE_PMP_ZONE_REENABLE,
++};
++
++struct apple_pmp_zone_notify {
++	u64 governor_ns;
++	bool in_error;
++	bool reenable_pending;
++};
++
++static inline void
++apple_pmp_zone_notify_reset(struct apple_pmp_zone_notify *z)
++{
++	z->governor_ns = 0;
++	z->in_error = false;
++	z->reenable_pending = false;
++}
++
++/*
++ * Decide how apple_pmp_poll_work() should notify thermal_core:
++ * - On fault entry, notify once so thermal_core runs its own exponential
++ *   recheck backoff (~330 s before thermal_zone_broken_disable() on
++ *   non-EAGAIN faults; -EAGAIN rechecks every 250 ms without backing off)
++ *   instead of burning through all backoff steps at our 100 ms governor rate.
++ * - On recovery, if thermal_zone_broken_disable() disabled the zone during the
++ *   fault, re-enable it cleanly (keeping the 200 ms cool recovery ramp from
++ *   guard level 8) and push an immediate zone update on the next good poll.
++ * - Otherwise throttle normal updates to @interval_ns.
++ */
++static inline enum apple_pmp_zone_action
++apple_pmp_zone_notify_step(struct apple_pmp_zone_notify *z, u64 now, int ret,
++			   bool fault_disabled, u64 interval_ns)
++{
++	if (ret) {
++		z->reenable_pending = false;
++		if (!z->in_error) {
++			z->in_error = true;
++			z->governor_ns = now;
++			return APPLE_PMP_ZONE_UPDATE;
++		}
++		return APPLE_PMP_ZONE_NONE;
++	}
++	if (fault_disabled) {
++		if (!z->reenable_pending || now < z->governor_ns ||
++		    now - z->governor_ns >= interval_ns) {
++			z->in_error = true;
++			z->reenable_pending = true;
++			z->governor_ns = now;
++			return APPLE_PMP_ZONE_REENABLE;
++		}
++		return APPLE_PMP_ZONE_NONE;
++	}
++	z->reenable_pending = false;
++	if (z->in_error || now < z->governor_ns ||
++	    now - z->governor_ns >= interval_ns) {
++		z->in_error = false;
++		z->governor_ns = now;
++		return APPLE_PMP_ZONE_UPDATE;
++	}
++	return APPLE_PMP_ZONE_NONE;
++}
++#endif
+diff --git a/drivers/thermal/apple-pmp-policy-test.c b/drivers/thermal/apple-pmp-policy-test.c
+index 08715a92a..24f824469 100644
+--- a/drivers/thermal/apple-pmp-policy-test.c
++++ b/drivers/thermal/apple-pmp-policy-test.c
+@@ -3,6 +3,7 @@
+ #include <linux/soc/apple/pmp-cooling.h>
+ #include <linux/soc/apple/pmp-power-policy.h>
+ #include "apple-pmp-confirm.h"
++#include "apple-pmp-hold.h"
+ 
+ static void apple_pmp_test_fault_recovery(struct kunit *test)
+ {
+@@ -415,8 +416,297 @@ static void apple_pmp_test_dark_physics(struct kunit *test)
+ 	}
+ }
+ 
++static void apple_pmp_test_poll_cadence(struct kunit *test)
++{
++	struct apple_pmp_cooling state;
++	unsigned int i;
++
++	apple_pmp_cooling_init(&state);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&state, 50000, 0));
++	for (i = 1; i <= 10; i++)
++		apple_pmp_cooling_sample(&state, i * 20000000ULL, 50000, 0);
++	KUNIT_EXPECT_FALSE(test, state.hard);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&state, 50000, 0));
++	for (i = 0; i < 40 && state.level; i++)
++		apple_pmp_cooling_sample(&state, 400000000ULL + i * 100000000ULL,
++					 50000, 0);
++	KUNIT_EXPECT_EQ(test, state.level, 0U);
++	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&state, 50000, 0));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_cooling_fast(&state, APPLE_PMP_FAST_POLL_MC - 1, 0));
++	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&state, APPLE_PMP_FAST_POLL_MC, 0));
++	KUNIT_EXPECT_TRUE(test, apple_pmp_cooling_fast(&state, 50000, -EIO));
++}
++
++static void apple_pmp_test_gated_hold(struct kunit *test)
++{
++	struct apple_pmp_gated_hold hold;
++	long mc = 0;
++
++	apple_pmp_gated_hold_reset(&hold);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 1000000000ULL, &mc,
++						    -ENODATA, true),
++			-ENODATA);
++
++	mc = 45000;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 1000000000ULL, &mc,
++						    0, true),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 45000L);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 1000000000ULL);
++
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 10000000000ULL, &mc,
++						    -ENODATA, true),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 45000L);
++	KUNIT_EXPECT_EQ(test, hold.valid_ns, 10000000000ULL);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 1000000000ULL);
++
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold,
++						    10000000000ULL +
++						    APPLE_PMP_GATED_HOLD_NS - 1,
++						    &mc, -ENODATA, false),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 45000L);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold,
++						    10000000000ULL +
++						    APPLE_PMP_GATED_HOLD_NS,
++						    &mc, -ENODATA, false),
++			-ENODATA);
++	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
++
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 13000000000ULL, &mc,
++						    -ENODATA, true),
++			-ENODATA);
++
++	/* Absolute 15 s idle cap fails closed even while idle continuously. */
++	mc = 48000;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 20000000000ULL, &mc,
++						    0, true),
++			0);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold,
++						    20000000000ULL +
++						    APPLE_PMP_GATED_IDLE_CAP_NS - 1,
++						    &mc, -ENODATA, true),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 48000L);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold,
++						    20000000000ULL +
++						    APPLE_PMP_GATED_IDLE_CAP_NS,
++						    &mc, -ENODATA, true),
++			-ENODATA);
++
++	/*
++	 * GPU-gated capped hold: at 70 C scaled cap is 9 s; if GPU wakes past
++	 * 2 s (cap drops to 2 s), it fails closed immediately.
++	 */
++	mc = 70000;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 40000000000ULL,
++							   &mc, 0, true,
++							   9000000000ULL),
++			0);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 48900000000ULL,
++							   &mc, -ENODATA, true,
++							   9000000000ULL),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 70000L);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 49000000000ULL,
++							   &mc, -ENODATA, true,
++							   9000000000ULL),
++			-ENODATA);
++
++	mc = 45000;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 50000000000ULL,
++							   &mc, 0, true,
++							   APPLE_PMP_GATED_IDLE_CAP_NS),
++			0);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 55000000000ULL,
++							   &mc, -ENODATA, true,
++							   APPLE_PMP_GATED_IDLE_CAP_NS),
++			0);
++	/* GPU turns active at t+5.1s -> cap=2s, immediate fail-closed. */
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, 55100000000ULL,
++							   &mc, -ENODATA, false,
++							   APPLE_PMP_GATED_HOLD_NS),
++			-ENODATA);
++
++	/* Transient SRAM glitch at APPLE_PMP_GATED_HOLD_MC (90 C). */
++	mc = APPLE_PMP_GATED_HOLD_MC;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 60000000000ULL, &mc,
++						    0, true),
++			0);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
++						    APPLE_PMP_TRANSIENT_HOLD_NS,
++						    &mc, -ENODATA, true),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, (long)APPLE_PMP_GATED_HOLD_MC);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
++						    APPLE_PMP_TRANSIENT_HOLD_NS + 1,
++						    &mc, -ENODATA, true),
++			-ENODATA);
++
++	/* Resume restarts busy-hold clock without stretching real_valid_ns. */
++	mc = 52000;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 70000000000ULL, &mc,
++						    0, false),
++			0);
++	apple_pmp_gated_hold_resume(&hold, 71500000000ULL);
++	KUNIT_EXPECT_EQ(test, hold.valid_ns, 71500000000ULL);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
++	apple_pmp_gated_hold_resume(&hold, 84900000000ULL);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample(&hold, 70000000000ULL +
++						    APPLE_PMP_GATED_IDLE_CAP_NS,
++						    &mc, -ENODATA, true),
++			-ENODATA);
++}
++
++static void apple_pmp_test_cpu_idle_tracker(struct kunit *test)
++{
++	struct apple_pmp_idle_tracker tracker;
++	struct apple_pmp_cpu_sample cpus[10] = {};
++	struct apple_pmp_idle_acc acc;
++	unsigned int i;
++
++	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(0, 0, 10), 1000U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(100, 1000, 0), 1000U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(29000, 1000000, 10), 290U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(24000, 1000000, 10), 240U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(25000, 1000000, 10), 250U);
++
++	apple_pmp_idle_tracker_reset(&tracker);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_window_due(&tracker, 100000000ULL));
++
++	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
++	for (i = 0; i < ARRAY_SIZE(cpus); i++)
++		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 100000, 100000);
++	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 100000000ULL));
++
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_idle_window_due(&tracker,
++						     100000000ULL +
++						     APPLE_PMP_IDLE_WINDOW_NS - 1));
++	KUNIT_EXPECT_TRUE(test,
++			  apple_pmp_idle_window_due(&tracker,
++						    100000000ULL +
++						    APPLE_PMP_IDLE_WINDOW_NS));
++
++	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
++	for (i = 0; i < ARRAY_SIZE(cpus); i++)
++		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 197100, 200000);
++	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 200000000ULL));
++
++	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
++	for (i = 0; i < ARRAY_SIZE(cpus); i++)
++		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 294700, 300000);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_finish(&tracker, &acc, 300000000ULL));
++
++	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
++	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 369700, 400000);
++	for (i = 1; i < ARRAY_SIZE(cpus); i++)
++		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 394800, 400000);
++	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 400000000ULL));
++
++	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
++	apple_pmp_idle_add_cpu(&acc, &cpus[0], false, 0, 0);
++	for (i = 1; i < ARRAY_SIZE(cpus); i++)
++		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 494800, 500000);
++	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_finish(&tracker, &acc, 500000000ULL));
++	KUNIT_EXPECT_EQ(test, cpus[0].wall, 0ULL);
++}
++
++static void apple_pmp_test_zone_notify(struct kunit *test)
++{
++	struct apple_pmp_zone_notify notify;
++	const u64 interval = 100000000ULL;
++
++	apple_pmp_zone_notify_reset(&notify);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 100000000ULL, 0,
++							false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 150000000ULL, 0,
++							false, interval),
++			APPLE_PMP_ZONE_NONE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 200000000ULL, 0,
++							false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 205000000ULL,
++							-ENODATA, false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 210000000ULL,
++							-ENODATA, false, interval),
++			APPLE_PMP_ZONE_NONE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 505000000ULL, 0,
++							false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 600000000ULL,
++							-ENODATA, false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 705000000ULL, 0,
++							true, interval),
++			APPLE_PMP_ZONE_REENABLE);
++	KUNIT_EXPECT_EQ(test,
++			(int)apple_pmp_zone_notify_step(&notify, 825000000ULL, 0,
++							false, interval),
++			APPLE_PMP_ZONE_UPDATE);
++}
++
++static void apple_pmp_test_fault_disable_origin(struct kunit *test)
++{
++	int core_task = 0, user_task = 0;
++
++	KUNIT_EXPECT_TRUE(test, apple_pmp_fault_disable(&core_task, &core_task,
++							-ENODATA));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &user_task,
++							 -ENODATA));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(NULL, &user_task,
++							 -ENODATA));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task, 0));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task,
++							 -EAGAIN));
++	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&user_task, false), NULL);
++	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&core_task, true),
++			    (const void *)&core_task);
++}
++
+ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_fault_recovery),
++	KUNIT_CASE(apple_pmp_test_poll_cadence),
+ 	KUNIT_CASE(apple_pmp_test_critical_confirmation),
+ 	KUNIT_CASE(apple_pmp_test_power_validation),
+ 	KUNIT_CASE(apple_pmp_test_gpu_budget_freshness),
+@@ -428,6 +718,10 @@ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_dark_full),
+ 	KUNIT_CASE(apple_pmp_test_dark_never_less),
+ 	KUNIT_CASE(apple_pmp_test_dark_physics),
++	KUNIT_CASE(apple_pmp_test_gated_hold),
++	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
++	KUNIT_CASE(apple_pmp_test_zone_notify),
++	KUNIT_CASE(apple_pmp_test_fault_disable_origin),
+ 	{},
+ };
+ 
+diff --git a/drivers/thermal/apple-pmp-thermal.c b/drivers/thermal/apple-pmp-thermal.c
+index 1e7256fed..9e5d5364a 100644
+--- a/drivers/thermal/apple-pmp-thermal.c
++++ b/drivers/thermal/apple-pmp-thermal.c
+@@ -22,20 +22,23 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/percpu.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_qos.h>
+-#include <linux/smp.h>
++#include <linux/sched.h>
+ #include <linux/soc/apple/cpufreq-thermal.h>
+ #include <linux/soc/apple/pmp-temps.h>
+ #include <linux/soc/apple/pmp-telemetry.h>
+ #include <linux/soc/apple/pmp-cooling.h>
+ #include <linux/soc/apple/pmp-power-policy.h>
+ #include <linux/soc/apple/t8132.h>
++#include <linux/spinlock.h>
+ #include <linux/suspend.h>
+ #include <linux/thermal.h>
+ #include <linux/workqueue.h>
+ 
+ #include "apple-pmp-confirm.h"
++#include "apple-pmp-hold.h"
+ 
+ /* Fast raw protection and ordinary governor regulation have separate clocks.
+  * No sysfs read advances either controller. Thresholds remain a development
+@@ -43,34 +46,10 @@
+  */
+ #define APPLE_PMP_HYST_MC		2000
+ #define APPLE_PMP_POLL_MS		5
+-/*
+- * Far below the passive trip the raw poll runs ten times slower. At idle
+- * the 5 ms poll was 200 timer wakeups a second on a P core, each one a
+- * busy tick. A sensor error, a guard step or a sample at or above
+- * APPLE_PMP_POLL_COOL_MC returns it to 5 ms at the next expiry, so a
+- * rise is seen at 5 ms at most two slow periods after it began, with
+- * 21 C left to the passive trip. Both periods are tick multiples at
+- * HZ 1000, 500, 200 and 100, so the tick phase below holds across them.
+- */
+-#define APPLE_PMP_POLL_COOL_MS		50
+-#define APPLE_PMP_POLL_COOL_MC		85000
+-#define APPLE_PMP_GOVERNOR_NS	100000000ULL
+-
+-/*
+- * The raw poll runs on one fixed CPU, and its period starts on a scheduler
+- * tick boundary. When TICK_NSEC divides the period (HZ 1000, 500, 200 or
+- * 100) the poll keeps that phase against the tick for good. Idle exit
+- * restarts a stopped tick at the next tick boundary. If the poll's work is
+- * still running then, every period becomes a busy tick: it takes the CPU out
+- * of the nohz idle set and kicks the idle load balancer (an IPI to the first
+- * idle CPU), and the CPU joins the set again when it next idles. Starting on
+- * a boundary gives the work most of a tick to finish first. Without a fixed
+- * CPU and phase, both depend on when the deferred setup happened to run.
+- * CPU 8 is a P core (cluster 0 below). On the J604 a poll on a P core went
+- * with a low P-cluster rail and a poll on an E core with a high one, as the
+- * poll keeps schedutil re-evaluating the shared P policy at idle.
+- */
+-#define APPLE_PMP_POLL_CPU		8
++/* Inside the cooling slope window (50-250 ms); used while cool and idle. */
++#define APPLE_PMP_SLOW_POLL_MS		100
++#define APPLE_PMP_GOVERNOR_NS		100000000ULL
++#define APPLE_PMP_POWER_POLL_MS		500
+ 
+ /*
+  * Boards whose sensor topology and operating policy are qualified: the PMP
+@@ -104,37 +83,47 @@ static struct {
+ 	struct thermal_zone_device *zone;
+ 	struct apple_pmp_cluster clusters[2];
+ 	struct mutex lock; /* Serializes sensor reads, mode changes and guard updates. */
++	struct mutex lifecycle_lock; /* Serializes setup, cleanup, prepare and complete. */
++	spinlock_t poll_lock; /* Serializes poll_armed, fast_timer_armed and scheduling. */
++	struct workqueue_struct *poll_wq;
+ 	struct apple_pmp_cooling cooling;
+ 	struct apple_pmp_power_policy power;
+ 	struct delayed_work setup_work;
+ 	struct delayed_work power_work;
++	struct delayed_work slow_poll_work;
+ 	struct device *power_hwmon;
+ 	unsigned int rail_mw[3];
+ 	u64 rail_ns; /* when rail_mw was last read without an error */
++	u64 validated_smc_gen;
+ 	int power_error;
+ 	u64 gpu_epoch;
+ 	bool power_polling;
+ 	unsigned int guard_level;
+ 	bool enabled;
++	bool fault_disabled;
++	const void *failed_reader;
+ 	long cached_mc;
+ 	int cached_error;
+-	/* The last reading from a sensor that was valid, and when. */
+-	u64 valid_ns;
+-	long valid_mc;
+-	u64 governor_ns;
++	struct apple_pmp_gated_hold hold;
++	struct apple_pmp_idle_tracker idle;
++	struct apple_pmp_zone_notify zone_notify;
+ 	unsigned long long sample_count, governor_count, dark_held_count, dark_gated_count;
+ 	struct apple_pmp_confirmation critical;
+ 	bool shutdown_requested;
+ 	struct hrtimer poll_timer;
+ 	struct work_struct poll_work;
+ 	bool polling;
+-	bool poll_cool; /* the raw poll runs at APPLE_PMP_POLL_COOL_MS */
++	bool poll_armed;
++	bool fast_timer_armed;
++	bool fast_poll;
+ 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
+ 	bool critical_dumped;
+ 	bool ready;
+ 	bool sleep_paused;
+ } pmp_thermal = {
+ 	.lock = __MUTEX_INITIALIZER(pmp_thermal.lock),
++	.lifecycle_lock = __MUTEX_INITIALIZER(pmp_thermal.lifecycle_lock),
++	.poll_lock = __SPIN_LOCK_UNLOCKED(pmp_thermal.poll_lock),
+ };
+ 
+ /* Read-only cadence diagnostics: reading temperatures must not advance these. */
+@@ -146,18 +135,14 @@ module_param_named(dark_held_count, pmp_thermal.dark_held_count, ullong, 0444);
+ /* Samples past the fixed 2 s that the scaled hold would keep but the GPU gate did not. */
+ module_param_named(dark_gated_count, pmp_thermal.dark_gated_count, ullong, 0444);
+ 
+-/* Hold a cool die through a long all-dark spell while the GPU rail reads idle
+- * (pmp-cooling.h). Off restores the fixed 2 s hold at the next sample, so both can be
+- * measured on one boot.
++/* Hold a cool die through a long all-dark spell while CPUs and GPU are idle
++ * (pmp-cooling.h, apple-pmp-hold.h). Off restores the fixed 2 s hold at the
++ * next sample, so both can be measured on one boot.
+  */
+ static bool dark_hold_scaled = true;
+ module_param(dark_hold_scaled, bool, 0644);
+ MODULE_PARM_DESC(dark_hold_scaled, "Scale the all-dark hold of a cool die up to 15 s while the GPU is idle (default Y)");
+ 
+-static int poll_cpu = APPLE_PMP_POLL_CPU;
+-/* Serializes moving the raw poll against arming it at setup and stopping it. */
+-static DEFINE_MUTEX(apple_pmp_poll_lock);
+-
+ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
+ {
+ 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
+@@ -198,33 +183,48 @@ static int apple_pmp_power_read_rails(unsigned int mw[3])
+ 	dev = &pdev->dev;
+ 	/* A device reference alone does not pin its driver's private data.
+ 	 * Serialize every transaction with supplier unbind and fetch drvdata
+-	 * only while the bound supplier is locked. Do not cache the SMC pointer.
++	 * only while the bound supplier is locked. Do not cache the SMC pointer;
++	 * validated_smc_gen records only the monotonic bind_gen whose key
++	 * metadata has been verified.
+ 	 */
+ 	device_lock(dev);
+ 	smc = dev_get_drvdata(dev);
+-	if (!dev->driver || !smc)
++	if (!dev->driver || !smc) {
++		pmp_thermal.validated_smc_gen = 0;
+ 		goto out;
++	}
++	if (!smc->bind_gen || smc->bind_gen != pmp_thermal.validated_smc_gen) {
++		pmp_thermal.validated_smc_gen = 0;
++		for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
++			struct apple_smc_key_info info;
++
++			ret = apple_smc_get_key_info(smc,
++						     apple_pmp_power_keys[i],
++						     &info);
++			if (ret)
++				goto out;
++			if (info.size != 4 ||
++			    info.type_code != _SMC_KEY("flt ") ||
++			    !(info.flags & APPLE_SMC_READABLE)) {
++				ret = -EINVAL;
++				goto out;
++			}
++		}
++		pmp_thermal.validated_smc_gen = smc->bind_gen;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(apple_pmp_power_keys); i++) {
+-		struct apple_smc_key_info info;
+ 		__le32 bits;
+ 		int bytes;
+ 
+-		ret = apple_smc_get_key_info(smc, apple_pmp_power_keys[i], &info);
+-		if (ret)
+-			goto out;
+-		if (info.size != 4 || info.type_code != _SMC_KEY("flt ") ||
+-		    !(info.flags & APPLE_SMC_READABLE)) {
+-			ret = -EINVAL;
+-			goto out;
+-		}
+ 		bytes = apple_smc_read(smc, apple_pmp_power_keys[i], &bits,
+ 				       sizeof(bits));
+-
+ 		if (bytes != sizeof(bits)) {
++			pmp_thermal.validated_smc_gen = 0;
+ 			ret = bytes < 0 ? bytes : -EIO;
+ 			goto out;
+ 		}
+ 		if (!apple_pmp_power_decode(le32_to_cpu(bits), &mw[i])) {
++			pmp_thermal.validated_smc_gen = 0;
+ 			ret = -ERANGE;
+ 			goto out;
+ 		}
+@@ -247,21 +247,27 @@ static void apple_pmp_power_work(struct work_struct *work)
+ 	 * for a read started in its own epoch, even if detach/attach was brief.
+ 	 */
+ 	u64 epoch = apple_pmp_gpu_epoch(pmp_thermal.sensors);
++	bool dark = false;
+ 	u64 now;
+ 	int ret = apple_pmp_power_read_rails(mw);
+ 	/* The running reader cannot read zero on both CPU rails. A firmware
+ 	 * reset/all-zero image must not refill the energy bucket; an idle
+ 	 * system may still draw well under 0.1 W on all three rails.
+ 	 */
+-	if (!ret && !mw[0] && !mw[1])
++	if (!ret && !mw[0] && !mw[1]) {
++		pmp_thermal.validated_smc_gen = 0;
+ 		ret = -ENODATA;
++	}
+ 	/* Clock under the lock: a raw sample published while the SMC reads ran
+ 	 * must not make the unsigned age below wrap into a false -EAGAIN.
+ 	 */
+ 	mutex_lock(&pmp_thermal.lock);
+ 	now = ktime_get_ns();
+-	if (!ret && (!pmp_thermal.enabled || pmp_thermal.cached_error ||
+-		     now - pmp_thermal.cooling.last_ns > 500000000ULL))
++	if (!ret && pmp_thermal.enabled && pmp_thermal.cached_error == -ENODATA &&
++	    now - pmp_thermal.cooling.last_ns <= 500000000ULL)
++		dark = true;
++	else if (!ret && (!pmp_thermal.enabled || pmp_thermal.cached_error ||
++			  now - pmp_thermal.cooling.last_ns > 500000000ULL))
+ 		ret = -EAGAIN;
+ 	pmp_thermal.power_error = ret;
+ 	if (!ret) {
+@@ -275,10 +281,15 @@ static void apple_pmp_power_work(struct work_struct *work)
+ 	if (epoch)
+ 		active |= BIT(2);
+ 	apple_pmp_power_set_active(p, active);
+-	apple_pmp_power_sample(p, now, mw, pmp_thermal.cached_mc, ret);
+-	apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
+-			      pmp_thermal.board->rail_budget ? p->level[2] : 0,
+-			      active & BIT(2) ? p->last_ns : 0);
++	if (dark) {
++		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
++				      pmp_thermal.board->rail_budget ? 8 : 0, 0);
++	} else {
++		apple_pmp_power_sample(p, now, mw, pmp_thermal.cached_mc, ret);
++		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch,
++				      pmp_thermal.board->rail_budget ? p->level[2] : 0,
++				      active & BIT(2) ? p->last_ns : 0);
++	}
+ 	pr_debug("apple-pmp-thermal: power ns=%llu mc=%ld p_mw=%u e_mw=%u gpu_mw=%u total_mw=%d sustainable_mw=%d allowed_mw=%d credit_mj=%lld p_level=%u e_level=%u gpu_level=%u error=%d\n",
+ 		now, pmp_thermal.cached_mc, mw[0], mw[1], mw[2], p->total_mw,
+ 		p->sustainable_mw, p->allowed_mw, p->credit_mj,
+@@ -287,7 +298,8 @@ static void apple_pmp_power_work(struct work_struct *work)
+ 	if (ret && pmp_thermal.board->rail_budget)
+ 		pr_warn_ratelimited("apple-pmp-thermal: power telemetry error %d, retaining minimum CPU/GPU ceilings\n",
+ 				    ret);
+-	schedule_delayed_work(&pmp_thermal.power_work, msecs_to_jiffies(500));
++	queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
++			   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
+ }
+ 
+ static umode_t apple_pmp_power_visible(const void *data,
+@@ -334,7 +346,6 @@ static const struct hwmon_chip_info apple_pmp_power_chip = {
+ 	.ops = &apple_pmp_power_ops, .info = apple_pmp_power_info,
+ };
+ 
+-
+ /* Retain the actual samples used for the decision, including invalid or
+  * unavailable channels, for the critical log. A later read could miss the spike.
+  */
+@@ -428,20 +439,52 @@ static int apple_pmp_guard(unsigned int level)
+ 	return err;
+ }
+ 
+-static int __apple_pmp_sample(void);
++static DEFINE_PER_CPU(struct apple_pmp_cpu_sample, apple_pmp_cpu_samples);
++
++/*
++ * Integrate per-CPU idle accounting over at least APPLE_PMP_IDLE_WINDOW_NS so
++ * brief wakeups do not look like sustained load. Runs outside pmp_thermal.lock
++ * on the serialized poll_work thread so cpus_read_lock() never nests with it.
++ */
++static bool apple_pmp_cpus_idle(u64 now)
++{
++	struct apple_pmp_idle_acc acc;
++	unsigned int cpu;
++
++	if (!apple_pmp_idle_window_due(&pmp_thermal.idle, now))
++		return pmp_thermal.idle.cpus_idle;
++
++	apple_pmp_idle_begin(&acc, pmp_thermal.idle.window_ns != 0);
++	cpus_read_lock();
++	for_each_possible_cpu(cpu) {
++		u64 wall = 0, idle = 0;
++		bool online = cpu_online(cpu);
++
++		if (online)
++			idle = get_cpu_idle_time(cpu, &wall, 0);
++		apple_pmp_idle_add_cpu(&acc,
++				       per_cpu_ptr(&apple_pmp_cpu_samples, cpu),
++				       online, idle, wall);
++	}
++	cpus_read_unlock();
++
++	return apple_pmp_idle_finish(&pmp_thermal.idle, &acc, now);
++}
++
++static int __apple_pmp_sample(bool cpus_idle);
+ 
+ /* Boot crumb (boot-crumb.c): a stall in here is named after a reset. */
+-static int apple_pmp_sample(void)
++static int apple_pmp_sample(bool cpus_idle)
+ {
+ 	int ret;
+ 
+ 	apple_boot_crumb_enter(APPLE_CRUMB_PMP_THERMAL);
+-	ret = __apple_pmp_sample();
++	ret = __apple_pmp_sample(cpus_idle);
+ 	apple_boot_crumb_leave(APPLE_CRUMB_PMP_THERMAL);
+ 	return ret;
+ }
+ 
+-static int __apple_pmp_sample(void)
++static int __apple_pmp_sample(bool cpus_idle)
+ {
+ 	struct apple_pmp_snapshot snapshot;
+ 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
+@@ -450,39 +493,40 @@ static int __apple_pmp_sample(void)
+ 	unsigned int old_level, level, i;
+ 	int old_reason, channel = -1, ret, guard_ret;
+ 	const char *reason;
++	bool scaled = READ_ONCE(dark_hold_scaled);
++	bool gpu_idle, past_fixed = false;
++	long prev_valid_mc;
++	u64 dark_ns = 0, cap_ns = APPLE_PMP_GATED_HOLD_NS;
+ 
+ 	guard(mutex)(&pmp_thermal.lock);
+ 	old_level = pmp_thermal.guard_level;
+ 	old_reason = cooling->reason;
+ 	ret = apple_pmp_sample_all(&snapshot, &value);
+-	if (!ret) {
+-		pmp_thermal.valid_ns = snapshot.finished_ns;
+-		pmp_thermal.valid_mc = value;
+-	} else if (ret == -ENODATA && pmp_thermal.valid_ns &&
+-		   pmp_thermal.valid_mc < APPLE_PMP_GATED_HOLD_MC) {
+-		u64 dark_ns = snapshot.finished_ns - pmp_thermal.valid_ns;
+-
+-		if (dark_ns < APPLE_PMP_GATED_HOLD_NS) {
+-			value = pmp_thermal.valid_mc;
+-			ret = 0;
+-		} else if (READ_ONCE(dark_hold_scaled) &&
+-			   dark_ns < apple_pmp_gated_hold_ns(pmp_thermal.valid_mc, true)) {
+-			/*
+-			 * Not idle: the stock error path from here. The power worker then
+-			 * stops publishing rail reads until a record is valid, so the
+-			 * hold does not come back in this dark spell.
+-			 */
+-			if (apple_pmp_gated_gpu_idle(pmp_thermal.power_error,
+-						     pmp_thermal.rail_ns,
+-						     pmp_thermal.rail_mw[2],
+-						     snapshot.finished_ns)) {
+-				pmp_thermal.dark_held_count++;
+-				value = pmp_thermal.valid_mc;
+-				ret = 0;
+-			} else {
+-				pmp_thermal.dark_gated_count++;
+-			}
+-		}
++	gpu_idle = apple_pmp_gated_gpu_idle(pmp_thermal.power_error,
++					    pmp_thermal.rail_ns,
++					    pmp_thermal.rail_mw[2],
++					    snapshot.finished_ns);
++	prev_valid_mc = pmp_thermal.hold.valid_mc;
++	if (pmp_thermal.hold.real_valid_ns &&
++	    snapshot.finished_ns >= pmp_thermal.hold.real_valid_ns)
++		dark_ns = snapshot.finished_ns - pmp_thermal.hold.real_valid_ns;
++	if (ret == -ENODATA && pmp_thermal.hold.real_valid_ns &&
++	    prev_valid_mc < APPLE_PMP_GATED_HOLD_MC &&
++	    dark_ns >= APPLE_PMP_GATED_HOLD_NS)
++		past_fixed = true;
++	if (scaled && gpu_idle)
++		cap_ns = apple_pmp_gated_hold_ns(prev_valid_mc, true);
++	ret = apple_pmp_gated_hold_sample_capped(&pmp_thermal.hold,
++						 snapshot.finished_ns, &value,
++						 ret,
++						 cpus_idle && gpu_idle && scaled,
++						 cap_ns);
++	if (past_fixed) {
++		if (!ret)
++			pmp_thermal.dark_held_count++;
++		else if (ret == -ENODATA && scaled && cpus_idle && !gpu_idle &&
++			 dark_ns < apple_pmp_gated_hold_ns(prev_valid_mc, true))
++			pmp_thermal.dark_gated_count++;
+ 	}
+ 	was_confirmed = pmp_thermal.critical.confirmed;
+ 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
+@@ -501,6 +545,7 @@ static int __apple_pmp_sample(void)
+ 				DIV_ROUND_UP(state * 8, cdev->max_state));
+ 	}
+ 	level = apple_pmp_cooling_level(cooling);
++	WRITE_ONCE(pmp_thermal.fast_poll, apple_pmp_cooling_fast(cooling, value, ret));
+ 	/* Never release startup/fault protection with disabled or unbound cooling. */
+ 	if (!pmp_thermal.enabled)
+ 		level = 8;
+@@ -556,7 +601,7 @@ static int __apple_pmp_sample(void)
+ }
+ 
+ /* Thermal-core/sysfs reads observe the last raw sample without changing the
+- * sample count, QoS guard, or governor cadence. The fast worker owns sampling.
++ * sample count, QoS guard, or governor cadence. The poll worker owns sampling.
+  */
+ static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
+ {
+@@ -564,17 +609,12 @@ static int apple_pmp_get_temp(struct thermal_zone_device *zone, int *temp)
+ 	if (!pmp_thermal.cooling.last_ns ||
+ 	    ktime_get_ns() - pmp_thermal.cooling.last_ns > 500000000ULL)
+ 		return -EAGAIN;
+-	/*
+-	 * Every die record dark is the firmware's state of a powered-down
+-	 * cluster, not a broken zone. Any other error, repeated, makes the
+-	 * thermal core disable the zone and its critical trip for the rest of
+-	 * the boot; -EAGAIN makes it check again at its fixed delay. The guard
+-	 * fails closed on the same sample either way.
+-	 */
+-	if (pmp_thermal.cached_error == -ENODATA)
+-		return -EAGAIN;
+-	if (pmp_thermal.cached_error)
++	if (pmp_thermal.cached_error) {
++		pmp_thermal.failed_reader = apple_pmp_fault_reader(current,
++								   current->flags & PF_KTHREAD);
+ 		return pmp_thermal.cached_error;
++	}
++	pmp_thermal.failed_reader = NULL;
+ 	*temp = pmp_thermal.cached_mc;
+ 	return 0;
+ }
+@@ -599,107 +639,119 @@ static void apple_pmp_critical(struct thermal_zone_device *zone)
+ 	}
+ }
+ 
+-static void apple_pmp_poll_work(struct work_struct *work)
++static void apple_pmp_poll_ensure_fast(void)
+ {
+-	u64 now;
+-
+-	apple_pmp_sample();
+-	pmp_thermal.sample_count++;
+-	scoped_guard(mutex, &pmp_thermal.lock)
+-		WRITE_ONCE(pmp_thermal.poll_cool,
+-			   !pmp_thermal.cached_error && !pmp_thermal.guard_level &&
+-			   pmp_thermal.cached_mc < APPLE_PMP_POLL_COOL_MC);
+-	apple_pmp_critical(pmp_thermal.zone);
+-	now = ktime_get_ns();
+-	if (now - pmp_thermal.governor_ns >= APPLE_PMP_GOVERNOR_NS) {
+-		pmp_thermal.governor_ns = now;
+-		pmp_thermal.governor_count++;
+-		thermal_zone_device_update(pmp_thermal.zone, THERMAL_EVENT_UNSPECIFIED);
+-	}
++	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
++	if (!pmp_thermal.poll_armed || !READ_ONCE(pmp_thermal.fast_poll) ||
++	    pmp_thermal.fast_timer_armed)
++		return;
++	cancel_delayed_work(&pmp_thermal.slow_poll_work);
++	pmp_thermal.fast_timer_armed = true;
++	hrtimer_start(&pmp_thermal.poll_timer,
++		      ms_to_ktime(APPLE_PMP_POLL_MS),
++		      HRTIMER_MODE_REL);
+ }
+ 
+-static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
++static void apple_pmp_poll_stop(void)
+ {
+-	/* Sampling/QoS may sleep, so never perform either in timer context.
+-	 * One work item coalesces missed ticks; no burst of stale confirmations.
+-	 */
+-	queue_work(system_highpri_wq, &pmp_thermal.poll_work);
+-	hrtimer_forward_now(timer, ms_to_ktime(READ_ONCE(pmp_thermal.poll_cool) ?
+-					       APPLE_PMP_POLL_COOL_MS :
+-					       APPLE_PMP_POLL_MS));
+-	return HRTIMER_RESTART;
++	scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock)
++		pmp_thermal.poll_armed = false;
++	hrtimer_cancel(&pmp_thermal.poll_timer);
++	scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock)
++		pmp_thermal.fast_timer_armed = false;
++	cancel_delayed_work_sync(&pmp_thermal.slow_poll_work);
++	cancel_work_sync(&pmp_thermal.poll_work);
+ }
+ 
+-/* Arm the poll on this CPU, first expiring on a tick boundary. */
+-static void apple_pmp_poll_start(void *unused)
++static void apple_pmp_poll_work(struct work_struct *work)
+ {
+-	u64 expires = ktime_get_ns() + APPLE_PMP_POLL_MS * NSEC_PER_MSEC;
+-	u32 rem;
+-
+-	/* Tick boundaries are multiples of TICK_NSEC (tick_init_jiffy_update()). */
+-	div_u64_rem(expires, TICK_NSEC, &rem);
+-	if (rem)
+-		expires += TICK_NSEC - rem;
+-	hrtimer_start(&pmp_thermal.poll_timer, ns_to_ktime(expires),
+-		      HRTIMER_MODE_ABS_PINNED);
++	bool cpus_idle = apple_pmp_cpus_idle(ktime_get_ns());
++	enum apple_pmp_zone_action action;
++	bool fault_disabled;
++	int ret;
++
++	ret = apple_pmp_sample(cpus_idle);
++	pmp_thermal.sample_count++;
++	apple_pmp_critical(pmp_thermal.zone);
++	fault_disabled = READ_ONCE(pmp_thermal.fault_disabled);
++	action = apple_pmp_zone_notify_step(&pmp_thermal.zone_notify,
++					    ktime_get_ns(), ret,
++					    fault_disabled,
++					    APPLE_PMP_GOVERNOR_NS);
++	if (action == APPLE_PMP_ZONE_REENABLE) {
++		ret = thermal_zone_device_enable(pmp_thermal.zone);
++		if (!ret)
++			pr_info_ratelimited("apple-pmp-thermal: sensor sampling recovered; thermal zone re-enabled\n");
++		return;
++	}
++	if (action == APPLE_PMP_ZONE_UPDATE) {
++		pmp_thermal.governor_count++;
++		thermal_zone_device_update(pmp_thermal.zone,
++					   THERMAL_EVENT_UNSPECIFIED);
++	}
++	apple_pmp_poll_ensure_fast();
+ }
+ 
+-static void apple_pmp_poll_arm(void)
++static void apple_pmp_slow_poll_work(struct work_struct *work)
+ {
+-	int cpu = READ_ONCE(poll_cpu);
+-
+-	if (cpu >= 0 && cpu < nr_cpu_ids &&
+-	    !smp_call_function_single(cpu, apple_pmp_poll_start, NULL, true)) {
+-		pr_info("apple-pmp-thermal: raw poll on CPU %d, tick-aligned\n", cpu);
++	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
++	if (!pmp_thermal.poll_armed || pmp_thermal.fast_timer_armed)
++		return;
++	queue_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work);
++	if (READ_ONCE(pmp_thermal.fast_poll)) {
++		pmp_thermal.fast_timer_armed = true;
++		hrtimer_start(&pmp_thermal.poll_timer,
++			      ms_to_ktime(APPLE_PMP_POLL_MS),
++			      HRTIMER_MODE_REL);
+ 		return;
+ 	}
+-	/* Polling anywhere beats not polling. */
+-	pr_warn("apple-pmp-thermal: poll CPU %d is not online; raw poll on CPU %d\n",
+-		cpu, raw_smp_processor_id());
+-	apple_pmp_poll_start(NULL);
++	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
++			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
+ }
+ 
+-/*
+- * The best CPU for the raw poll depends on the cpufreq governor: under
+- * schedutil a P core kept the P-cluster rail lower, while under the
+- * performance governor every poll wakes the P cluster from its idle drop
+- * back to its top state. Let the poll move at runtime so both can be
+- * measured on one boot. The poll stops for at most one period and a tick.
+- */
+-static int apple_pmp_poll_cpu_set(const char *val, const struct kernel_param *kp)
++static enum hrtimer_restart apple_pmp_poll_timer(struct hrtimer *timer)
+ {
+-	int cpu, ret;
+-
+-	ret = kstrtoint(val, 0, &cpu);
+-	if (ret)
+-		return ret;
+-	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_online(cpu))
+-		return -EINVAL;
+-
+-	guard(mutex)(&apple_pmp_poll_lock);
+-	WRITE_ONCE(poll_cpu, cpu);
+-	if (!pmp_thermal.polling)
+-		return 0;
+-	hrtimer_cancel(&pmp_thermal.poll_timer);
+-	apple_pmp_poll_arm();
+-	return 0;
++	/* Sampling/QoS may sleep, so never perform either in timer context.
++	 * One work item coalesces missed ticks; no burst of stale confirmations.
++	 */
++	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
++	if (!pmp_thermal.poll_armed) {
++		pmp_thermal.fast_timer_armed = false;
++		return HRTIMER_NORESTART;
++	}
++	queue_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work);
++	if (READ_ONCE(pmp_thermal.fast_poll)) {
++		hrtimer_forward_now(timer, ms_to_ktime(APPLE_PMP_POLL_MS));
++		pmp_thermal.fast_timer_armed = true;
++		return HRTIMER_RESTART;
++	}
++	pmp_thermal.fast_timer_armed = false;
++	queue_delayed_work(system_dfl_wq, &pmp_thermal.slow_poll_work,
++			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
++	return HRTIMER_NORESTART;
+ }
+ 
+-static const struct kernel_param_ops apple_pmp_poll_cpu_ops = {
+-	.set = apple_pmp_poll_cpu_set,
+-	.get = param_get_int,
+-};
+-module_param_cb(poll_cpu, &apple_pmp_poll_cpu_ops, &poll_cpu, 0644);
+-MODULE_PARM_DESC(poll_cpu, "CPU that runs the 5 ms raw poll (default 8, a P core); writable at runtime");
+-
+ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
+ 				 enum thermal_device_mode mode)
+ {
++	int ret;
++
+ 	guard(mutex)(&pmp_thermal.lock);
+ 	pmp_thermal.enabled = mode == THERMAL_DEVICE_ENABLED;
++	if (mode == THERMAL_DEVICE_DISABLED)
++		WRITE_ONCE(pmp_thermal.fault_disabled,
++			   apple_pmp_fault_disable(pmp_thermal.failed_reader,
++						   current,
++						   pmp_thermal.cached_error));
++	else
++		WRITE_ONCE(pmp_thermal.fault_disabled, false);
++	pmp_thermal.failed_reader = NULL;
+ 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
+ 	apple_pmp_cooling_init(&pmp_thermal.cooling);
+-	return apple_pmp_guard(8);
++	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	ret = apple_pmp_guard(8);
++	apple_pmp_poll_ensure_fast();
++	return ret;
+ }
+ 
+ static bool apple_pmp_should_bind(struct thermal_zone_device *zone,
+@@ -800,12 +852,13 @@ static void apple_pmp_thermal_cleanup(void)
+ 		hwmon_device_unregister(pmp_thermal.power_hwmon);
+ 		pmp_thermal.power_hwmon = NULL;
+ 	}
+-	scoped_guard(mutex, &apple_pmp_poll_lock) {
+-		if (pmp_thermal.polling) {
+-			hrtimer_cancel(&pmp_thermal.poll_timer);
+-			cancel_work_sync(&pmp_thermal.poll_work);
+-			pmp_thermal.polling = false;
+-		}
++	if (pmp_thermal.polling) {
++		apple_pmp_poll_stop();
++		pmp_thermal.polling = false;
++	}
++	if (pmp_thermal.poll_wq) {
++		destroy_workqueue(pmp_thermal.poll_wq);
++		pmp_thermal.poll_wq = NULL;
+ 	}
+ 	/* Drain the publisher before the final invalidation. */
+ 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
+@@ -901,13 +954,17 @@ static int apple_pmp_thermal_setup(void)
+ 		pmp_thermal.power_hwmon = NULL;
+ 		goto fail;
+ 	}
+-	pmp_thermal.power_polling = true;
+-	schedule_delayed_work(&pmp_thermal.power_work, msecs_to_jiffies(500));
+-	scoped_guard(mutex, &apple_pmp_poll_lock) {
+-		pmp_thermal.polling = true;
+-		apple_pmp_poll_arm();
++	pmp_thermal.poll_wq = alloc_workqueue("apple-pmp-thermal",
++					      WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
++					      1);
++	if (!pmp_thermal.poll_wq) {
++		ret = -ENOMEM;
++		goto fail;
+ 	}
+-	/* Both guards start at the minimum frequency: hand over the cpufreq cap. */
++	/* Both guards start at the minimum frequency: hand over the cpufreq cap
++	 * before publishing live polling so a handoff failure never races with
++	 * PM suspend/resume.
++	 */
+ 	pmp_thermal.owner = true;
+ 	for (i = 0; i < ARRAY_SIZE(pmp_thermal.clusters); i++) {
+ 		ret = apple_soc_cpufreq_set_thermal_owner(pmp_thermal.clusters[i].policy,
+@@ -915,7 +972,21 @@ static int apple_pmp_thermal_setup(void)
+ 		if (ret)
+ 			goto fail;
+ 	}
+-	pr_info("apple-pmp-thermal: %s provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling/100 ms governor, %s\n",
++	pmp_thermal.power_polling = true;
++	pmp_thermal.polling = true;
++	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	if (!pmp_thermal.sleep_paused) {
++		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
++				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
++		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {
++			pmp_thermal.poll_armed = true;
++			pmp_thermal.fast_timer_armed = true;
++			hrtimer_start(&pmp_thermal.poll_timer,
++				      ms_to_ktime(APPLE_PMP_POLL_MS),
++				      HRTIMER_MODE_REL);
++		}
++	}
++	pr_info("apple-pmp-thermal: %s provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms below), 100 ms governor, %s\n",
+ 		pmp_thermal.board->name, pmp_thermal.board->rail_budget ?
+ 		"shared measured-rail power budget" : "no rail budget (fan under SMC control)");
+ 	pmp_thermal.ready = true;
+@@ -927,7 +998,10 @@ static int apple_pmp_thermal_setup(void)
+ 
+ static void apple_pmp_thermal_setup_work(struct work_struct *work)
+ {
+-	int ret = apple_pmp_thermal_setup();
++	int ret;
++
++	scoped_guard(mutex, &pmp_thermal.lifecycle_lock)
++		ret = apple_pmp_thermal_setup();
+ 
+ 	/* cpufreq policy creation is not a driver bind, so it need not retrigger
+ 	 * deferred platform probes. Retry only this startup dependency while
+@@ -960,38 +1034,41 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+ 	pmp_thermal.cached_error = -EAGAIN;
+ 	pmp_thermal.power_error = -EAGAIN;
+ 	pmp_thermal.rail_ns = 0;
+-	pmp_thermal.valid_ns = 0;
++	pmp_thermal.validated_smc_gen = 0;
++	pmp_thermal.failed_reader = NULL;
++	WRITE_ONCE(pmp_thermal.fault_disabled, false);
++	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
++	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
++	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
+ 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
+ 	pmp_thermal.shutdown_requested = false;
+ 	pmp_thermal.critical_dumped = false;
+-	pmp_thermal.governor_ns = 0;
+-	pmp_thermal.poll_cool = false;
++	WRITE_ONCE(pmp_thermal.fast_poll, true);
+ 	INIT_DELAYED_WORK(&pmp_thermal.setup_work, apple_pmp_thermal_setup_work);
+ 	INIT_DELAYED_WORK(&pmp_thermal.power_work, apple_pmp_power_work);
++	INIT_DELAYED_WORK(&pmp_thermal.slow_poll_work, apple_pmp_slow_poll_work);
+ 	INIT_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
+ 	hrtimer_setup(&pmp_thermal.poll_timer, apple_pmp_poll_timer,
+-		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED);
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	schedule_delayed_work(&pmp_thermal.setup_work, 0);
+ 	return 0;
+ }
+ 
+ /*
+- * A deep sleep stops the PMP: sampling on through it would read its sensors stopped and
+- * restrict the CPUs and the GPU for seconds after the wake. Nothing runs to heat the die
+- * from the first device callback to the last, so neither sampler runs in between.
++ * Deep sleep stops the PMP and s2idle parks all clusters in WFI: sampling on
++ * through either sleep would read stopped/dark sensors and restrict the CPUs
++ * and the GPU after wake. Nothing runs to heat the die from the first device
++ * callback to the last, so pause both samplers across every system sleep.
+  */
+ static int apple_pmp_thermal_prepare(struct device *dev)
+ {
+-	if (!pm_suspend_via_firmware())
+-		return 0;
+-	if (pmp_thermal.polling) {
+-		hrtimer_cancel(&pmp_thermal.poll_timer);
+-		cancel_work_sync(&pmp_thermal.poll_work);
+-	}
++	guard(mutex)(&pmp_thermal.lifecycle_lock);
++	if (pmp_thermal.polling)
++		apple_pmp_poll_stop();
+ 	if (pmp_thermal.power_polling)
+ 		cancel_delayed_work_sync(&pmp_thermal.power_work);
+-	/* The first samples after the wake run at 5 ms. */
+-	WRITE_ONCE(pmp_thermal.poll_cool, false);
++	/* The first samples after wake run at 5 ms. */
++	WRITE_ONCE(pmp_thermal.fast_poll, true);
+ 	pmp_thermal.sleep_paused = true;
+ 	return 0;
+ }
+@@ -999,29 +1076,42 @@ static int apple_pmp_thermal_prepare(struct device *dev)
+ static void apple_pmp_thermal_complete(struct device *dev)
+ {
+ 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
++	u64 now = ktime_get_ns();
+ 
++	guard(mutex)(&pmp_thermal.lifecycle_lock);
+ 	/*
+ 	 * CLOCK_MONOTONIC stops over a sleep, so a rail read from before it would look
+ 	 * fresh: the GPU gate of the dark hold stays shut until the rail is read again.
+ 	 */
+-	scoped_guard(mutex, &pmp_thermal.lock)
++	scoped_guard(mutex, &pmp_thermal.lock) {
+ 		pmp_thermal.rail_ns = 0;
++		apple_pmp_gated_hold_resume(&pmp_thermal.hold, now);
++	}
++	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
+ 	if (!pmp_thermal.sleep_paused)
+ 		return;
+ 	pmp_thermal.sleep_paused = false;
+ 	scoped_guard(mutex, &pmp_thermal.lock) {
+ 		/* The sleep is no telemetry gap, nor cool time to refill the bucket. */
+ 		if (p->last_ns)
+-			p->last_ns = ktime_get_ns();
++			p->last_ns = now;
+ 		if (p->active & BIT(2))
+ 			apple_pmp_gpu_publish(pmp_thermal.sensors, pmp_thermal.gpu_epoch,
+-					      p->level[2], p->last_ns);
++					      pmp_thermal.board->rail_budget ? p->level[2] : 0,
++					      p->last_ns);
+ 	}
+ 	if (pmp_thermal.power_polling)
+-		schedule_delayed_work(&pmp_thermal.power_work, msecs_to_jiffies(500));
+-	if (pmp_thermal.polling)
+-		hrtimer_start(&pmp_thermal.poll_timer, ms_to_ktime(APPLE_PMP_POLL_MS),
+-			      HRTIMER_MODE_REL);
++		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
++				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
++	if (pmp_thermal.polling) {
++		scoped_guard(spinlock_irqsave, &pmp_thermal.poll_lock) {
++			pmp_thermal.poll_armed = true;
++			pmp_thermal.fast_timer_armed = true;
++			hrtimer_start(&pmp_thermal.poll_timer,
++				      ms_to_ktime(APPLE_PMP_POLL_MS),
++				      HRTIMER_MODE_REL);
++		}
++	}
+ }
+ 
+ static const struct dev_pm_ops apple_pmp_thermal_pm_ops = {
+@@ -1032,6 +1122,7 @@ static const struct dev_pm_ops apple_pmp_thermal_pm_ops = {
+ static void apple_pmp_thermal_remove(struct platform_device *pdev)
+ {
+ 	cancel_delayed_work_sync(&pmp_thermal.setup_work);
++	guard(mutex)(&pmp_thermal.lifecycle_lock);
+ 	apple_pmp_thermal_cleanup();
+ }
+ 
+diff --git a/include/linux/mfd/macsmc.h b/include/linux/mfd/macsmc.h
+index 530809696..afa0aac12 100644
+--- a/include/linux/mfd/macsmc.h
++++ b/include/linux/mfd/macsmc.h
+@@ -105,6 +105,7 @@ struct apple_smc_wake_reason;
+  */
+ struct apple_smc {
+ 	struct device *dev;
++	u64 bind_gen;
+ 
+ 	u32 key_count;
+ 	smc_key first_key;
+diff --git a/include/linux/soc/apple/pmp-cooling.h b/include/linux/soc/apple/pmp-cooling.h
+index 4ea110f5b..e980afe45 100644
+--- a/include/linux/soc/apple/pmp-cooling.h
++++ b/include/linux/soc/apple/pmp-cooling.h
+@@ -27,6 +27,24 @@
+  */
+ #define APPLE_PMP_GATED_HOLD_NS 2000000000ULL
+ #define APPLE_PMP_GATED_HOLD_MC 90000
++#define APPLE_PMP_TRANSIENT_HOLD_NS 100000000ULL
++/* Below this hotspot, with no fault, recovery or cooling in force, nothing
++ * acts until prediction starts at 105 C, so the slow cadence is enough.
++ */
++#define APPLE_PMP_FAST_POLL_MC 95000
++
++static inline bool apple_pmp_hold_nodata(unsigned long long valid_ns,
++					 long valid_mc,
++					 unsigned long long now, bool idle)
++{
++	if (!valid_ns || now < valid_ns)
++		return false;
++	if (valid_mc < APPLE_PMP_GATED_HOLD_MC &&
++	    (idle || now - valid_ns < APPLE_PMP_GATED_HOLD_NS))
++		return true;
++	return valid_mc < APPLE_PMP_PASSIVE_MC &&
++	       now - valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS;
++}
+ /*
+  * On the J604, with the raw poll at 50 ms while cool, an idle desktop can stay dark
+  * past the fixed hold for 8 to 10 s when both CPU clusters power-gate. Each expiry is
+@@ -93,6 +111,13 @@ static inline unsigned int apple_pmp_cooling_level(const struct apple_pmp_coolin
+ 	return s->level;
+ }
+ 
++/* Sample at the fast cadence whenever a decision could depend on it. */
++static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
++					  long mc, int error)
++{
++	return error || s->hard || s->level || mc >= APPLE_PMP_FAST_POLL_MC;
++}
++
+ /* Retain a governor restriction in the release envelope. Otherwise a trip
+  * crossing could drop the governor from maximum cooling to zero in one tick,
+  * bypassing the backstop's gradual recovery entirely.

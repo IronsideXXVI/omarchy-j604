@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 22:21:29 -0600
+Subject: [PATCH 1014/1034] drm/apple: m4: untrap swap_pace, settle before
+ pace, highpri commit, early flip
+
+Enable the four Row 17 ProMotion fixes for T8132 internal panel
+presentation while keeping swap_target=0 (constant 120 Hz timing words):
+
+1. swap_pace_untrap (default Y): break the k=4 (30 Hz) bistable pace
+   trap when raw cadence recovers to <= 3.
+2. Settle pending internal flight before computing swap pace.
+3. apple_commit_highpri (default Y): queue non-blocking atomic commits
+   on system_highpri_wq.
+4. int_early_flip (default Y): signal page-flip completion early on D590
+   internal panel once the swap is accepted by DCP, lifting
+   double-buffered Wayland presentation from 60.5 fps to >102 fps with
+   zero faults.
+---
+ drivers/gpu/drm/apple/apple_drv.c |   8 +-
+ drivers/gpu/drm/apple/iomfb_m4.c  | 133 ++++++++++++++++++++++++++----
+ 2 files changed, 122 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index a269214ce..0e7d24382 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -729,6 +729,11 @@ static void apple_commit_work(struct work_struct *work)
+  * helper's unbounded wait. The driver keeps no self-refresh state, so the
+  * helper's self-refresh accounting is left out.
+  */
++static bool apple_commit_highpri = true;
++module_param(apple_commit_highpri, bool, 0644);
++MODULE_PARM_DESC(apple_commit_highpri,
++		 "Queue nonblocking atomic commits on system_highpri_wq so display presents are not delayed by normal-priority CPU load (default: on)");
++
+ static int apple_atomic_commit(struct drm_device *dev,
+ 			       struct drm_atomic_commit *state, bool nonblock)
+ {
+@@ -767,7 +772,8 @@ static int apple_atomic_commit(struct drm_device *dev,
+ 
+ 	drm_atomic_commit_get(state);
+ 	if (nonblock)
+-		queue_work(system_dfl_wq, &state->commit_work);
++		queue_work(READ_ONCE(apple_commit_highpri) ? system_highpri_wq : system_dfl_wq,
++			   &state->commit_work);
+ 	else
+ 		apple_commit_tail(state);
+ 
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index bd52dfe55..fde7e206d 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -412,6 +412,11 @@ module_param(int_async_flip, bool, 0644);
+ MODULE_PARM_DESC(int_async_flip,
+ 		 "J604: an internal-panel commit returns once the firmware accepted its swap (A407), and its flip event goes with the swap's completion (D590), stamped with the D590's arrival and the panel's refresh count (default: on; off: the commit waits for the D590 itself, as before; from the next frame)");
+ 
++static bool int_early_flip = true;
++module_param(int_early_flip, bool, 0644);
++MODULE_PARM_DESC(int_early_flip,
++		 "J604: with int_async_flip, send the internal-panel flip event once the firmware accepts the swap (A407) so a triple-buffered compositor can overlap the next frame's render with the firmware's tick wait, while keeping one swap in flight and retiring the previous framebuffer only on D590 (default: on; from the next frame)");
++
+ static unsigned int swap_target;
+ module_param(swap_target, uint, 0644);
+ MODULE_PARM_DESC(swap_target,
+@@ -452,6 +457,11 @@ module_param(swap_pace_lead_us, uint, 0644);
+ MODULE_PARM_DESC(swap_pace_lead_us,
+ 		 "J604: with swap_pace, the time from starting a swap to the first panel tick it can make, us (default 0 = the shortest start-to-completion time of recent swaps)");
+ 
++static bool swap_pace_untrap = true;
++module_param(swap_pace_untrap, bool, 0644);
++MODULE_PARM_DESC(swap_pace_untrap,
++		 "J604: with swap_pace, probe two unheld frames after four consecutive holds of a tick-3-capable frame onto tick 4 so a >60 fps stream cannot stay latched at 60 fps (default: on; off restores bistable gating)");
++
+ /*
+  * VRR on a T8132 external output (HDMI or USB-C DP alt mode), off by default. With it on, a sink
+  * whose EDID gives a refresh range is offered as vrr_capable, VRR_ENABLED is accepted, a change of
+@@ -1542,6 +1552,12 @@ struct dcp_m4_runtime {
+ 	u64 int_iv_ewma;
+ 	/* The last interval between internal-panel swap completions (0 after idle) */
+ 	u64 int_last_iv;
++	/* Anti-bistable probe state for swap_pace_untrap (dcp->lock) */
++	u8 pace_k3_held;
++	u8 pace_probe_left;
++	u8 pace_probe_fast;
++	u8 pace_probe_cool;
++	u64 pace_untraps;
+ 	/*
+ 	 * debugfs iomfb_m4_present: the last DCP_M4_PREC_N internal presents,
+ 	 * the one in flight, and the last two internal D590 payloads with the
+@@ -1585,6 +1601,7 @@ struct dcp_m4_runtime {
+ 		struct dcp_m4_frame frame;
+ 		unsigned long deadline;
+ 		bool open;
++		bool flip_sent;
+ 	} int_fl;
+ 	struct delayed_work int_fl_work;
+ 	bool int_async_req, int_async_used;
+@@ -1592,7 +1609,7 @@ struct dcp_m4_runtime {
+ 	struct dcp_m4_frame int_async_frame;
+ 	u64 seq_last;
+ 	ktime_t seq_last_kt;
+-	u64 int_async_flips, int_async_unshown, int_async_lost, int_async_settled;
++	u64 int_async_flips, int_async_unshown, int_async_lost, int_async_settled, int_async_early;
+ 	/*
+ 	 * The next internal swap is an XDR probe (iomfb_m4_swap()), how it was
+ 	 * given up if it was (dcp_m4_int_swap_give_up()), and the probes given
+@@ -2265,14 +2282,36 @@ static void dcp_m4_pace_learn(struct dcp_m4_runtime *r)
+ 		 * seeds it; video is then held from its third frame.
+ 		 */
+ 		u64 iv = done - r->int_prev_done;
+-		u64 idle = div_u64(arch_timer_get_cntfrq(), 20);
++		u64 freq = arch_timer_get_cntfrq();
++		u64 idle = div_u64(freq, 20);
+ 
+-		if (iv >= idle)
++		if (iv >= idle) {
+ 			WRITE_ONCE(r->int_iv_ewma, 0);
+-		else if (r->int_iv_ewma)
++			r->pace_k3_held = 0;
++			r->pace_probe_left = 0;
++			r->pace_probe_fast = 0;
++			r->pace_probe_cool = 0;
++		} else if (r->int_iv_ewma) {
+ 			WRITE_ONCE(r->int_iv_ewma, (r->int_iv_ewma * 7 + iv) / 8);
+-		else if (r->int_last_iv)
++		} else if (r->int_last_iv) {
+ 			WRITE_ONCE(r->int_iv_ewma, iv);
++		}
++		if (iv < idle && r->pace_probe_left) {
++			unsigned int min_us = READ_ONCE(swap_pace_min_us);
++			u64 min_cnt = div_u64(freq * min_us, USEC_PER_SEC);
++
++			r->pace_probe_left--;
++			if (min_us && iv < min_cnt)
++				r->pace_probe_fast++;
++			if (!r->pace_probe_left) {
++				if (r->pace_probe_fast >= 2) {
++					WRITE_ONCE(r->int_iv_ewma, iv);
++					r->pace_untraps++;
++				} else {
++					r->pace_probe_cool = 120;
++				}
++			}
++		}
+ 		WRITE_ONCE(r->int_last_iv, iv < idle ? iv : 0);
+ 	}
+ 	r->int_prev_done = done;
+@@ -2440,13 +2479,15 @@ static void dcp_m4_int_flight_finish(struct dcp_m4_runtime *r)
+ 	r->int_async_flips++;
+ 	if (r->prec_cur.reply_cnt && r->prec_cur.id == r->int_fl.swap.id) {
+ 		r->prec_cur.done_cnt = READ_ONCE(r->int_done_cnt);
+-		r->prec_cur.flip_cnt = __arch_counter_get_cntpct();
+-		r->prec_cur.flip_ns = ktime_get_ns();
++		if (!r->int_fl.flip_sent) {
++			r->prec_cur.flip_cnt = __arch_counter_get_cntpct();
++			r->prec_cur.flip_ns = ktime_get_ns();
++		}
+ 		r->prec[r->prec_count++ % DCP_M4_PREC_N] = r->prec_cur;
+ 		r->prec_cur.start_cnt = 0;
+ 		r->prec_cur.reply_cnt = 0;
+ 	}
+-	if (crtc)
++	if (crtc && !r->int_fl.flip_sent)
+ 		dcp_drm_crtc_vblank_at(crtc, dcp_m4_int_seq(r, t), t);
+ }
+ 
+@@ -2483,7 +2524,7 @@ static void dcp_m4_int_flight_lost(struct dcp_m4_runtime *r, int error)
+ 		dcp->extra_fb = r->int_fl.fb;
+ 	r->int_fl.fb = NULL;
+ 	dev_err(dcp->dev, "swap %u: no D590 after its A407: %d\n", r->int_fl.swap.id, error);
+-	if (crtc)
++	if (crtc && !r->int_fl.flip_sent)
+ 		dcp_drm_crtc_error(crtc, NULL, error);
+ 	dcp_m4_swap_fail(&r->int_fl.swap, error);
+ 	dcp_m4_transaction_fail(&dcp->transaction, error);
+@@ -3459,9 +3500,11 @@ static bool dcp_m4_live_fixed(struct dcp_m4_runtime *r)
+  * to a quarter tick in the lead still lands the frame on the grid. Returns
+  * the wait in us (less than one tick).
+  */
++#define DCP_M4_PACE_UNTRAP_N	4
++
+ static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
+ {
+-	u64 freq, half, margin, base, now, lead, k, start, last;
++	u64 freq, half, margin, base, now, lead, k_raw, k, start, last;
+ 	unsigned int lead_us, min_us;
+ 
+ 	r->int_gated = false;
+@@ -3470,11 +3513,15 @@ static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
+ 		return 0;
+ 	WRITE_ONCE(r->pace_e, 0);
+ 	r->pace_start = 0;
++	if (r->pace_probe_left)
++		return 0;
+ 	freq = arch_timer_get_cntfrq();
+ 	/* Frames faster than video (animation, scrolling) go as soon as possible. */
+ 	min_us = READ_ONCE(swap_pace_min_us);
+-	if (min_us && READ_ONCE(r->int_iv_ewma) < div_u64(freq * min_us, USEC_PER_SEC))
++	if (min_us && READ_ONCE(r->int_iv_ewma) < div_u64(freq * min_us, USEC_PER_SEC)) {
++		r->pace_k3_held = 0;
+ 		return 0;
++	}
+ 	r->int_gated = true;
+ 	half = div_u64(freq, 240);
+ 	margin = half / 4;
+@@ -3488,8 +3535,8 @@ static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
+ 	else
+ 		lead = READ_ONCE(r->int_lat_min) ?: div_u64(freq * 7, 20000);
+ 	/* The first grid tick base + k * half (k even) at least lead + margin ahead. */
+-	k = div64_u64(now + lead + margin - base + half - 1, half);
+-	k += k & 1;
++	k_raw = div64_u64(now + lead + margin - base + half - 1, half);
++	k = k_raw + (k_raw & 1);
+ 	/*
+ 	 * The panel lengthens its frame time by at most one tick a frame: with
+ 	 * no new frame one tick past the last interval between completions,
+@@ -3502,6 +3549,7 @@ static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
+ 	last = READ_ONCE(r->int_last_iv);
+ 	if (READ_ONCE(swap_pace_ramp) && last &&
+ 	    k > div64_u64(last + half / 2, half) + 1) {
++		r->pace_k3_held = 0;
+ 		r->pace_n[1]++;
+ 		return 0;
+ 	}
+@@ -3512,11 +3560,33 @@ static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
+ 	 */
+ 	start = base + (k - 1) * half - lead +
+ 		min_t(u64, div_u64(freq * READ_ONCE(swap_pace_margin_us), USEC_PER_SEC), margin);
+-	WRITE_ONCE(r->pace_e, base + k * half);
+ 	if (start <= now) {
++		r->pace_k3_held = 0;
++		WRITE_ONCE(r->pace_e, base + k * half);
+ 		r->pace_n[1]++;
+ 		return 0;
+ 	}
++	/*
++	 * Break the bistable 60 fps trap: if swap_pace repeatedly pushes a
++	 * tick-3-capable frame onto tick 4 (16.67 ms), its own hold keeps
++	 * int_iv_ewma above swap_pace_min_us. Probe two unheld frames: a fast
++	 * (>60 fps) client completes both below swap_pace_min_us and untraps,
++	 * while a 60 fps video shifts onto a 4-tick phase and enters cooldown.
++	 */
++	if (READ_ONCE(swap_pace_untrap) && k == 4 && k_raw <= 3 && !r->pace_probe_cool) {
++		if (++r->pace_k3_held >= DCP_M4_PACE_UNTRAP_N) {
++			r->pace_k3_held = 0;
++			r->pace_probe_left = 2;
++			r->pace_probe_fast = 0;
++			r->int_gated = false;
++			return 0;
++		}
++	} else {
++		r->pace_k3_held = 0;
++		if (r->pace_probe_cool)
++			r->pace_probe_cool--;
++	}
++	WRITE_ONCE(r->pace_e, base + k * half);
+ 	r->pace_n[0]++;
+ 	r->pace_start = start;
+ 	return div64_u64((start - now) * USEC_PER_SEC, freq) + 1;
+@@ -3598,8 +3668,16 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		dcp_m4_failed(dcp, -ENOMEM);
+ 		return -ENOMEM;
+ 	}
++	/*
++	 * Settle any open internal swap before swap_pace and int_start_cnt:
++	 * otherwise settling inside A406 would feed the new swap's start time
++	 * into the old swap's D590 pace learner and read stale completion state.
++	 */
++	ret = 0;
++	if (!ext && primary && frame && r->int_fl.open)
++		ret = dcp_m4_int_settle(r);
+ 	/* swap_pace: an internal panel frame waits for the 120 Hz grid. */
+-	if (!ext && primary && frame) {
++	if (!ret && !ext && primary && frame) {
+ 		unsigned long pace = dcp_m4_swap_pace_us(r);
+ 
+ 		if (pace) {
+@@ -3632,7 +3710,9 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		}
+ 	}
+ 	r->deadline = jiffies + msecs_to_jiffies(5000);
+-	ret = dcp_m4_runtime_call(r, 406, false, start, sizeof(start), started, sizeof(started));
++	if (!ret)
++		ret = dcp_m4_runtime_call(r, 406, false, start, sizeof(start),
++					  started, sizeof(started));
+ 	if (!ret)
+ 		ret = dcp_m4_swap_start_reply(started, sizeof(started), &id);
+ 	/*
+@@ -3716,11 +3796,27 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 			r->int_fl.frame = r->int_async_frame;
+ 			r->int_fl.deadline = jiffies + msecs_to_jiffies(5000);
+ 			r->int_fl.open = true;
++			r->int_fl.flip_sent = false;
+ 			r->int_async_used = true;
+ 			if (r->int_fl.swap.completed) {
+ 				r->int_fl.swap.completed = false;
+ 				return dcp_m4_int_flight_done(r);
+ 			}
++			if (READ_ONCE(int_early_flip)) {
++				struct apple_crtc *crtc = READ_ONCE(dcp->owner->crtc);
++
++				if (crtc) {
++					ktime_t t = ktime_get();
++
++					r->int_fl.flip_sent = true;
++					r->int_async_early++;
++					if (r->prec_cur.reply_cnt && r->prec_cur.id == id) {
++						r->prec_cur.flip_cnt = __arch_counter_get_cntpct();
++						r->prec_cur.flip_ns = ktime_to_ns(t);
++					}
++					dcp_drm_crtc_vblank_at(crtc, dcp_m4_int_seq(r, t), t);
++				}
++			}
+ 			queue_delayed_work(r->wq, &r->int_fl_work, msecs_to_jiffies(5000));
+ 			return 0;
+ 		}
+@@ -9554,13 +9650,14 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 	if (r) {
+ 		u64 f = arch_timer_get_cntfrq() ?: 1;
+ 
+-		seq_printf(s, "pace waits=%llu nowait=%llu hit=%llu early=%llu late1=%llu late2=%llu over_avg_us=%llu over_max_us=%llu lead_us=%llu iv_us=%llu\n",
++		seq_printf(s, "pace waits=%llu nowait=%llu hit=%llu early=%llu late1=%llu late2=%llu over_avg_us=%llu over_max_us=%llu lead_us=%llu iv_us=%llu untraps=%llu early_flips=%llu\n",
+ 			   r->pace_n[0], r->pace_n[1], r->pace_n[2], r->pace_n[3], r->pace_n[4],
+ 			   r->pace_n[5],
+ 			   div64_u64(r->pace_over_sum * USEC_PER_SEC, f * (r->pace_n[0] ?: 1)),
+ 			   div64_u64(r->pace_over_max * USEC_PER_SEC, f),
+ 			   div64_u64(READ_ONCE(r->int_lat_min) * USEC_PER_SEC, f),
+-			   div64_u64(READ_ONCE(r->int_iv_ewma) * USEC_PER_SEC, f));
++			   div64_u64(READ_ONCE(r->int_iv_ewma) * USEC_PER_SEC, f),
++			   r->pace_untraps, r->int_async_early);
+ 		seq_printf(s, "pace_over_hist lt100us=%llu lt250us=%llu lt500us=%llu lt1ms=%llu lt2ms=%llu ge2ms=%llu\n",
+ 			   r->pace_over_hist[0], r->pace_over_hist[1], r->pace_over_hist[2],
+ 			   r->pace_over_hist[3], r->pace_over_hist[4], r->pace_over_hist[5]);

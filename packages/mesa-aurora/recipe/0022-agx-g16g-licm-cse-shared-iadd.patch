@@ -1,0 +1,733 @@
+From f504ee5885f5af967a369573ba3baa47731e8735 Mon Sep 17 00:00:00 2001
+From: IronsideXXVI <Ironside.Dylan26@gmail.com>
+Date: Mon, 30 Nov 2026 19:45:05 -0600
+Subject: [PATCH] agx: canonicalize shared offsets and enable bounded CSE/LICM
+ on G16G
+
+Extend term_upper_bound() in agx_nir_lower_shared_bitsize.c to traverse
+imul/amul/iadd/iand/ior/ishl/ushr/ubitfield_extract so nested
+imadshl_agx lane-ID expressions stay tightly bounded and small constant
+element offsets fold into LDTG/STTG immediate byte offsets.
+
+Add agx_nir_opt_shared_index_reassoc() to canonicalize u2u16(iadd-tree)
+shared offsets into u2u16((sorted variable terms) + constant) even when
+the constant exceeds the 8-bit immediate byte offset, letting nir_opt_cse
+share the variable base sum across accesses with different constants.
+
+Enable agx_opt_cse_bounded on G16G main shaders alongside G17P and add
+agx_nir_opt_licm_occupancy() for G16G, which skips per-access constant
+shared-memory offsets and caps each loop to its existing occupancy
+register bucket so hoisting never crosses an occupancy cliff.
+---
+ src/asahi/compiler/agx_compile.c              |  16 +-
+ src/asahi/compiler/agx_nir.h                  |   2 +
+ .../compiler/agx_nir_lower_shared_bitsize.c   | 225 ++++++++++++++++--
+ src/asahi/compiler/agx_nir_opt_licm.c         | 163 +++++++++++--
+ .../test/test-shared-byte-offsets.cpp         | 157 ++++++++++++
+ 5 files changed, 526 insertions(+), 37 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+index 4b0e22d..557ea05 100644
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -13217,7 +13217,7 @@ agx_compile_function_nir_attempt(nir_shader *nir, nir_function_impl *impl,
+        * pressure within the shader's existing peak. */
+       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble &&
+           ctx->stage != MESA_SHADER_VERTEX) {
+-         if (key->dev.chip == AGX_CHIP_G17P)
++         if (key->dev.chip == AGX_CHIP_G17P || key->dev.chip == AGX_CHIP_G16G)
+             AGX_PASS(ctx, agx_opt_cse_bounded);
+          else
+             AGX_PASS(ctx, agx_opt_cse_pressure);
+@@ -16438,10 +16438,24 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+ 
+    if (is_agx3) {
+       NIR_PASS(_, nir, agx_nir_opt_shared_byte_offsets);
++      NIR_PASS(_, nir, agx_nir_opt_shared_index_reassoc);
+       NIR_PASS(_, nir, nir_opt_cse);
+       NIR_PASS(_, nir, nir_opt_dce);
+    }
+ 
++   if (key->dev.chip == AGX_CHIP_G16G) {
++      unsigned regs = ROUND_DOWN_TO(AGX3B_NUM_REGS, 8);
++      if (mesa_shader_stage_is_compute(nir->info.stage)) {
++         const unsigned threads = nir->info.workgroup_size_variable
++            ? 1024
++            : nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
++                 nir->info.workgroup_size[2];
++         regs = MIN2(regs, agx_max_registers_for_occupancy(threads));
++      }
++
++      NIR_PASS(_, nir, agx_nir_opt_licm_occupancy, regs - 8);
++   }
++
+    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+       NIR_PASS(_, nir, agx_nir_opt_canonical_minmax);
+       NIR_PASS(_, nir, nir_opt_dce);
+diff --git a/src/asahi/compiler/agx_nir.h b/src/asahi/compiler/agx_nir.h
+index 3dc9592..512aaf1 100644
+--- a/src/asahi/compiler/agx_nir.h
++++ b/src/asahi/compiler/agx_nir.h
+@@ -91,7 +91,9 @@ struct nir_def *agx_nir_quad_ddy(struct nir_builder *b, struct nir_def *v);
+  * still guarantees it for any AGX3 target. */
+ bool agx_nir_lower_shared_element_index(struct nir_shader *s);
+ bool agx_nir_opt_shared_byte_offsets(struct nir_shader *s);
++bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
+ bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget);
++bool agx_nir_opt_licm_occupancy(struct nir_shader *shader, unsigned budget);
+ bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
+ bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
+ bool agx_nir_lower_word_bounds(struct nir_shader *s);
+diff --git a/src/asahi/compiler/agx_nir_lower_shared_bitsize.c b/src/asahi/compiler/agx_nir_lower_shared_bitsize.c
+index a9ebf30..1da8fe0 100644
+--- a/src/asahi/compiler/agx_nir_lower_shared_bitsize.c
++++ b/src/asahi/compiler/agx_nir_lower_shared_bitsize.c
+@@ -255,27 +255,120 @@ gather_sum(nir_scalar s, unsigned depth, nir_scalar *terms, unsigned *count,
+    return true;
+ }
+ 
+-/* nir_unsigned_upper_bound() with the AGX address multiply-add understood:
+- * (src0 * src1) + (src2 << src3), bounded termwise. */
++/* nir_unsigned_upper_bound() with AGX address ops understood recursively so
++ * imadshl_agx nested under imul/ior/iand/iadd/shifts stays tightly bounded. */
+ static uint64_t
+ term_upper_bound(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
+                  unsigned depth)
+ {
+-   if (depth && nir_scalar_is_alu(s) &&
+-       nir_scalar_alu_op(s) == nir_op_imadshl_agx) {
+-      const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
+-      if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) > 31)
+-         return UINT32_MAX;
+-      const uint64_t x =
+-         term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+-      const uint64_t y =
+-         term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+-      const uint64_t z =
+-         term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 2), depth - 1);
+-      const unsigned k = nir_scalar_as_uint(amount);
+-      if ((x && y > UINT32_MAX / x) || z > (UINT32_MAX >> k))
+-         return UINT32_MAX;
+-      return MIN2(x * y + (z << k), UINT32_MAX);
++   if (nir_scalar_is_const(s))
++      return nir_scalar_as_uint(s);
++
++   if (depth && nir_scalar_is_alu(s)) {
++      switch (nir_scalar_alu_op(s)) {
++      case nir_op_imadshl_agx: {
++         const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
++         if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) > 31)
++            return UINT32_MAX;
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const uint64_t y =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1),
++                             depth - 1);
++         const uint64_t z =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 2),
++                             depth - 1);
++         const unsigned k = nir_scalar_as_uint(amount);
++         if ((x && y > UINT32_MAX / x) || z > (UINT32_MAX >> k))
++            return UINT32_MAX;
++         return MIN2(x * y + (z << k), UINT32_MAX);
++      }
++
++      case nir_op_imul:
++      case nir_op_amul: {
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const uint64_t y =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1),
++                             depth - 1);
++         if (x && y > UINT32_MAX / x)
++            return UINT32_MAX;
++         return MIN2(x * y, UINT32_MAX);
++      }
++
++      case nir_op_iadd: {
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const uint64_t y =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1),
++                             depth - 1);
++         if (x > UINT32_MAX - y)
++            return UINT32_MAX;
++         return x + y;
++      }
++
++      case nir_op_iand: {
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const uint64_t y =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1),
++                             depth - 1);
++         return MIN2(x, y);
++      }
++
++      case nir_op_ior: {
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const uint64_t y =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 1),
++                             depth - 1);
++         const unsigned bits = util_last_bit64(x | y);
++         if (bits >= 32)
++            return UINT32_MAX;
++         return bits ? ((UINT64_C(1) << bits) - 1) : 0;
++      }
++
++      case nir_op_ishl: {
++         const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
++         if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) > 31)
++            return UINT32_MAX;
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         const unsigned k = nir_scalar_as_uint(amount);
++         if (x > (UINT32_MAX >> k))
++            return UINT32_MAX;
++         return x << k;
++      }
++
++      case nir_op_ushr: {
++         const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
++         if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) > 31)
++            return UINT32_MAX;
++         const uint64_t x =
++            term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0),
++                             depth - 1);
++         return x >> nir_scalar_as_uint(amount);
++      }
++
++      case nir_op_ubitfield_extract: {
++         const nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
++         if (!nir_scalar_is_const(bits))
++            return UINT32_MAX;
++         const uint64_t width = nir_scalar_as_uint(bits);
++         if (width >= 32)
++            return UINT32_MAX;
++         return width ? ((UINT64_C(1) << width) - 1) : 0;
++      }
++
++      default:
++         break;
++      }
+    }
+    return nir_unsigned_upper_bound(shader, ranges, s);
+ }
+@@ -333,7 +426,7 @@ fold_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ 
+       uint64_t bound = 0;
+       for (unsigned t = 0; t < count; ++t)
+-         bound += term_upper_bound(b->shader, data, terms[t], 2);
++         bound += term_upper_bound(b->shader, data, terms[t], 5);
+       if (bound > UINT16_MAX - elements)
+          return false;
+ 
+@@ -388,3 +481,99 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
+    _mesa_hash_table_destroy(ranges, NULL);
+    return progress;
+ }
++
++static bool
++gather_sum_mod32(nir_scalar s, unsigned depth, nir_scalar *terms,
++                 unsigned *count, uint32_t *constant)
++{
++   if (nir_scalar_is_const(s)) {
++      *constant += (uint32_t)nir_scalar_as_uint(s);
++      return true;
++   }
++   if (depth && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
++      return gather_sum_mod32(nir_scalar_chase_alu_src(s, 0), depth - 1, terms,
++                              count, constant) &&
++             gather_sum_mod32(nir_scalar_chase_alu_src(s, 1), depth - 1, terms,
++                              count, constant);
++   }
++   if (*count == 4)
++      return false;
++   terms[(*count)++] = s;
++   return true;
++}
++
++static bool
++is_canonical_var_sum(nir_scalar s, const nir_scalar *terms, unsigned count)
++{
++   if (count == 1)
++      return s.def == terms[0].def && s.comp == terms[0].comp;
++
++   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
++      return false;
++
++   nir_scalar lhs = nir_scalar_chase_alu_src(s, 0);
++   nir_scalar rhs = nir_scalar_chase_alu_src(s, 1);
++   return rhs.def == terms[count - 1].def &&
++          rhs.comp == terms[count - 1].comp &&
++          is_canonical_var_sum(lhs, terms, count - 1);
++}
++
++/* Reassociate u2u16(iadd-tree) shared offsets into canonical
++ * u2u16((sorted variable terms) + constant) form even when the constant
++ * exceeds LDTG/STTG's 8-bit byte offset. Modular 32-bit addition truncated
++ * to 16 bits is unconditionally associative and commutative, so this lets
++ * nir_opt_cse share the variable base sum across accesses with different
++ * constant offsets. */
++static bool
++reassoc_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_shared &&
++       intr->intrinsic != nir_intrinsic_store_shared)
++      return false;
++
++   nir_src *offset = nir_get_io_offset_src(intr);
++   nir_scalar s = nir_scalar_resolved(offset->ssa, 0);
++   if (s.def->bit_size != 16 || !nir_scalar_is_alu(s) ||
++       nir_scalar_alu_op(s) != nir_op_u2u16)
++      return false;
++   s = nir_scalar_chase_alu_src(s, 0);
++   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s) ||
++       nir_scalar_alu_op(s) != nir_op_iadd)
++      return false;
++
++   nir_scalar terms[4];
++   unsigned count = 0;
++   uint32_t constant = 0;
++   if (!gather_sum_mod32(s, 3, terms, &count, &constant) || count < 2)
++      return false;
++
++   qsort(terms, count, sizeof(terms[0]), compare_scalars);
++
++   if (constant == 0) {
++      if (is_canonical_var_sum(s, terms, count))
++         return false;
++   } else {
++      nir_scalar lhs = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar rhs = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(rhs) &&
++          (uint32_t)nir_scalar_as_uint(rhs) == constant &&
++          is_canonical_var_sum(lhs, terms, count))
++         return false;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *variable = nir_mov_scalar(b, terms[0]);
++   for (unsigned t = 1; t < count; ++t)
++      variable = nir_iadd(b, variable, nir_mov_scalar(b, terms[t]));
++   if (constant != 0)
++      variable = nir_iadd_imm(b, variable, constant);
++   nir_src_rewrite(offset, nir_u2u16(b, variable));
++   return true;
++}
++
++bool
++agx_nir_opt_shared_index_reassoc(nir_shader *shader)
++{
++   return nir_shader_intrinsics_pass(shader, reassoc_shared_offset,
++                                     nir_metadata_control_flow, NULL);
++}
+diff --git a/src/asahi/compiler/agx_nir_opt_licm.c b/src/asahi/compiler/agx_nir_opt_licm.c
+index d1588fe..44a92f7 100644
+--- a/src/asahi/compiler/agx_nir_opt_licm.c
++++ b/src/asahi/compiler/agx_nir_opt_licm.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "util/sparse_bitset.h"
++#include "agx_compiler.h"
+ #include "agx_nir.h"
+ #include "compiler/nir/nir.h"
+ 
+@@ -203,9 +204,95 @@ use_stays_in_loop(struct licm_estimate *est, nir_src *use, nir_loop *loop)
+    return !user || !BITSET_TEST(est->invariant, user->index);
+ }
+ 
++static bool
++used_only_by_shared_offset(const nir_def *def)
++{
++   if (list_is_empty(&def->uses))
++      return false;
++
++   nir_foreach_use_including_if(use, def) {
++      if (nir_src_is_if(use))
++         return false;
++      nir_instr *user = nir_src_use_instr(use);
++      if (user->type != nir_instr_type_intrinsic)
++         return false;
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
++      if (intr->intrinsic != nir_intrinsic_load_shared &&
++          intr->intrinsic != nir_intrinsic_store_shared)
++         return false;
++      if (use != nir_get_io_offset_src(intr))
++         return false;
++   }
++   return true;
++}
++
++static bool
++is_shared_offset_narrow(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   return alu->op == nir_op_u2u16 && used_only_by_shared_offset(&alu->def);
++}
++
++/* Keep per-access constant shared-memory offsets rematerialized next to their
++ * load_shared/store_shared so hoisting shared bases (e.g. lane-ID decode and
++ * stride multiplies) does not carry dozens of distinct offsets live across the
++ * whole loop. */
++static bool
++licm_skip_shared_const_offset(nir_instr *instr, nir_loop *loop,
++                              bool block_dominates_exit)
++{
++   if (!block_dominates_exit)
++      return false;
++
++   if (is_shared_offset_narrow(instr))
++      return false;
++
++   if (instr->type == nir_instr_type_alu) {
++      const nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_iadd &&
++          (nir_src_is_const(alu->src[0].src) ||
++           nir_src_is_const(alu->src[1].src)) &&
++          !list_is_empty(&alu->def.uses)) {
++         bool only_shared_narrow = true;
++         nir_foreach_use_including_if(use, &alu->def) {
++            if (nir_src_is_if(use) ||
++                !is_shared_offset_narrow(nir_src_use_instr(use))) {
++               only_shared_narrow = false;
++               break;
++            }
++         }
++         if (only_shared_narrow)
++            return false;
++      }
++   }
++
++   return true;
++}
++
++static bool
++shader_has_terminate(nir_shader *shader)
++{
++   nir_foreach_function_impl(impl, shader) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++               if (op == nir_intrinsic_terminate ||
++                   op == nir_intrinsic_terminate_if)
++                  return true;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ /* Halves of hoisted results that instructions staying in the loop read */
+ static unsigned
+-loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
++loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop,
++                nir_opt_licm_filter_cb filter)
+ {
+    struct invariance inv = {est, loop};
+    nir_block *exit = nir_loop_successor_block(loop);
+@@ -214,12 +301,14 @@ loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
+    memset(est->invariant, 0, BITSET_BYTES(ssa_alloc));
+ 
+    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+-      if (!nir_block_dominates(block, exit))
++      bool dom = nir_block_dominates(block, exit);
++      if (!dom)
+          continue;
+ 
+       nir_foreach_instr(instr, block) {
+          nir_def *def = nir_instr_def(instr);
+-         if (def && instr_invariant(instr, &inv))
++         if (def && instr_invariant(instr, &inv) &&
++             (!filter || filter(instr, loop, dom)))
+             BITSET_SET(est->invariant, def->index);
+       }
+    }
+@@ -244,14 +333,17 @@ loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
+ 
+ static bool
+ loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
+-          struct exec_list *list, unsigned budget)
++          struct exec_list *list, unsigned budget,
++          nir_opt_licm_filter_cb filter, bool preserve_occupancy)
+ {
+    foreach_list_typed(nir_cf_node, node, node, list) {
+       switch (node->type) {
+       case nir_cf_node_if: {
+          nir_if *nif = nir_cf_node_as_if(node);
+-         if (!loops_fit(est, ssa_alloc, &nif->then_list, budget) ||
+-             !loops_fit(est, ssa_alloc, &nif->else_list, budget))
++         if (!loops_fit(est, ssa_alloc, &nif->then_list, budget, filter,
++                        preserve_occupancy) ||
++             !loops_fit(est, ssa_alloc, &nif->else_list, budget, filter,
++                        preserve_occupancy))
+             return false;
+          break;
+       }
+@@ -259,12 +351,24 @@ loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
+       case nir_cf_node_loop: {
+          nir_loop *loop = nir_cf_node_as_loop(node);
+          if (loop_hoists(loop)) {
+-            unsigned cost = loop_hoist_cost(est, ssa_alloc, loop);
+-            if (cost && loop_peak(est, loop) + cost > budget)
+-               return false;
++            unsigned cost = loop_hoist_cost(est, ssa_alloc, loop, filter);
++            if (cost) {
++               unsigned peak = loop_peak(est, loop);
++               unsigned eff_budget = budget;
++               if (preserve_occupancy) {
++                  unsigned occ_cap =
++                     peak <= 256
++                        ? agx_occupancy_for_register_count(peak).max_registers
++                        : budget;
++                  eff_budget = MIN2(eff_budget, occ_cap);
++               }
++               if (peak + cost > eff_budget)
++                  return false;
++            }
+          }
+ 
+-         if (!loops_fit(est, ssa_alloc, &loop->body, budget))
++         if (!loops_fit(est, ssa_alloc, &loop->body, budget, filter,
++                        preserve_occupancy))
+             return false;
+          break;
+       }
+@@ -277,13 +381,13 @@ loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
+    return true;
+ }
+ 
+-/*
+- * Run nir_opt_licm if no loop's estimated register demand would exceed budget
+- * halves with the invariants hoisted.
+- */
+-bool
+-agx_nir_opt_licm(nir_shader *shader, unsigned budget)
++static bool
++agx_nir_opt_licm_impl(nir_shader *shader, unsigned budget,
++                      nir_opt_licm_filter_cb filter, bool preserve_occupancy)
+ {
++   if (filter && shader_has_terminate(shader))
++      return false;
++
+    nir_foreach_function_impl(impl, shader) {
+       nir_metadata_require(impl, nir_metadata_block_index |
+                                     nir_metadata_dominance |
+@@ -302,12 +406,35 @@ agx_nir_opt_licm(nir_shader *shader, unsigned budget)
+             nir_foreach_def(instr, record_halves, &est);
+       }
+ 
+-      bool fits = loops_fit(&est, impl->ssa_alloc, &impl->body, budget);
++      bool fits = loops_fit(&est, impl->ssa_alloc, &impl->body, budget, filter,
++                            preserve_occupancy);
+       ralloc_free(mem_ctx);
+ 
+       if (!fits)
+          return false;
+    }
+ 
+-   return nir_opt_licm(shader, NULL);
++   return nir_opt_licm(shader, filter);
++}
++
++/*
++ * Run nir_opt_licm if no loop's estimated register demand would exceed budget
++ * halves with the invariants hoisted.
++ */
++bool
++agx_nir_opt_licm(nir_shader *shader, unsigned budget)
++{
++   return agx_nir_opt_licm_impl(shader, budget, NULL, false);
++}
++
++/*
++ * Occupancy-preserving LICM: skips per-access constant shared-memory offsets
++ * and caps each loop's hoist budget to stay within its existing occupancy
++ * bucket.
++ */
++bool
++agx_nir_opt_licm_occupancy(nir_shader *shader, unsigned budget)
++{
++   return agx_nir_opt_licm_impl(shader, budget, licm_skip_shared_const_offset,
++                                true);
+ }
+diff --git a/src/asahi/compiler/test/test-shared-byte-offsets.cpp b/src/asahi/compiler/test/test-shared-byte-offsets.cpp
+index f434e27..70763f0 100644
+--- a/src/asahi/compiler/test/test-shared-byte-offsets.cpp
++++ b/src/asahi/compiler/test/test-shared-byte-offsets.cpp
+@@ -175,3 +175,160 @@ TEST(SharedByteOffsets, NarrowedByteOffsetElementIndexFolds)
+    nir_validate_shader(b.shader, "shared-narrowed-element-index result");
+    ralloc_free(b.shader);
+ }
++
++/* Nested imadshl_agx beneath ior and imul (as produced by subgroup lane-id
++ * decoding in matrix-multiply kernels) must stay tightly bounded so small
++ * constant element offsets fold into LDTG's byte offset. */
++TEST(SharedByteOffsets, NestedImulIorImadshlBounds)
++{
++   nir_builder b = workgroup_shader("shared-imul-ior-imadshl");
++   nir_def *id = nir_load_local_invocation_id(&b);
++   nir_def *lane = nir_iand_imm(&b, nir_channel(&b, id, 0), 31);
++   nir_def *bit0 = nir_iand_imm(&b, lane, 1);
++   nir_def *sh = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
++                                 bit0, nir_imm_int(&b, 1));
++   nir_def *bit2 = nir_iand_imm(&b, nir_ushr_imm(&b, lane, 1), 4);
++   nir_def *row = nir_imul_imm(&b, nir_ior(&b, sh, bit2), 36);
++   nir_def *col = nir_iand_imm(&b, nir_channel(&b, id, 1), 7);
++   nir_def *index = nir_u2u16(&b, nir_iadd(&b, nir_iadd_imm(&b, row, 8), col));
++   nir_def *value = nir_load_shared(&b, 1, 16, index, .align_mul = 2);
++   nir_intrinsic_instr *intr = nir_def_as_intrinsic(value);
++
++   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b.shader));
++   EXPECT_EQ(nir_intrinsic_base(intr), 16u);
++   nir_validate_shader(b.shader, "shared-imul-ior-imadshl result");
++   ralloc_free(b.shader);
++}
++
++/* Large constant offsets (> 255 B) cannot fold into .base, but reassociating
++ * u2u16((const + a) + b) into u2u16((a + b) + const) lets nir_opt_cse share
++ * the variable base sum across accesses and is idempotent. */
++TEST(SharedByteOffsets, LargeConstantIndexReassoc)
++{
++   nir_builder b = workgroup_shader("shared-large-const-reassoc");
++   nir_def *id = nir_load_local_invocation_id(&b);
++   nir_def *row = nir_imul_imm(&b, nir_channel(&b, id, 0), 36);
++   nir_def *col = nir_channel(&b, id, 1);
++
++   nir_def *idx0 = nir_u2u16(&b, nir_iadd(&b, row, col));
++   nir_def *idx1 = nir_u2u16(&b, nir_iadd(&b, nir_iadd_imm(&b, row, 288), col));
++   nir_def *idx2 = nir_u2u16(&b, nir_iadd(&b, nir_iadd_imm(&b, row, 576), col));
++
++   nir_def *v0 = nir_load_shared(&b, 1, 16, idx0, .align_mul = 2);
++   nir_def *v1 = nir_load_shared(&b, 1, 16, idx1, .align_mul = 2);
++   nir_def *v2 = nir_load_shared(&b, 1, 16, idx2, .align_mul = 2);
++   nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, v0, v1), v2),
++                    nir_imm_int64(&b, 0), .align_mul = 2);
++
++   EXPECT_FALSE(agx_nir_opt_shared_byte_offsets(b.shader));
++   EXPECT_TRUE(agx_nir_opt_shared_index_reassoc(b.shader));
++   EXPECT_FALSE(agx_nir_opt_shared_index_reassoc(b.shader));
++   nir_opt_cse(b.shader);
++   nir_opt_dce(b.shader);
++
++   /* 3 shared index iadds (1 shared row+col + 2 const adds) + 2 result iadds. */
++   EXPECT_EQ(count_alu(b.shader, nir_op_iadd), 5u);
++   nir_validate_shader(b.shader, "shared-large-const-reassoc result");
++   ralloc_free(b.shader);
++}
++
++/* Occupancy-preserving LICM hoists loop-invariant base arithmetic out of a
++ * loop while keeping per-access u2u16(base + const) shared offsets in-loop. */
++TEST(SharedByteOffsets, LicmOccupancyHoistsBaseKeepsSharedOffset)
++{
++   nir_builder b = workgroup_shader("licm-occ-shared-offset");
++   nir_def *id = nir_load_local_invocation_id(&b);
++   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
++   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
++   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
++   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
++
++   nir_loop *loop = nir_push_loop(&b);
++   {
++      nir_def *i = nir_load_var(&b, iv);
++      nir_def *base = nir_imul_imm(&b, nir_channel(&b, id, 0), 36);
++      nir_def *off1 = nir_u2u16(&b, nir_iadd_imm(&b, base, 288));
++      nir_def *off2 = nir_u2u16(&b, nir_iadd_imm(&b, base, 576));
++      nir_def *v1 = nir_u2u32(&b, nir_load_shared(&b, 1, 16, off1, .align_mul = 2));
++      nir_def *v2 = nir_u2u32(&b, nir_load_shared(&b, 1, 16, off2, .align_mul = 2));
++      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), nir_iadd(&b, v1, v2)), 1);
++      nir_def *next = nir_iadd_imm(&b, i, 1);
++      nir_store_var(&b, iv, next, 1);
++      nir_push_if(&b, nir_uge(&b, next, n));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++   }
++   nir_pop_loop(&b, loop);
++   nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0), .align_mul = 4);
++
++   nir_lower_vars_to_ssa(b.shader);
++   EXPECT_TRUE(agx_nir_opt_licm_occupancy(b.shader, 184));
++   nir_validate_shader(b.shader, "licm-occ-shared-offset result");
++
++   /* imul was hoisted out of the loop; u2u16 shared offsets stayed inside. */
++   unsigned in_loop_imul = 0, in_loop_u2u16 = 0;
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_alu) {
++            nir_op op = nir_instr_as_alu(instr)->op;
++            in_loop_imul += (op == nir_op_imul);
++            in_loop_u2u16 += (op == nir_op_u2u16);
++         }
++      }
++   }
++   EXPECT_EQ(in_loop_imul, 0u);
++   EXPECT_EQ(in_loop_u2u16, 2u);
++   ralloc_free(b.shader);
++}
++
++/* Occupancy-preserving LICM refuses to hoist when adding hoisted live values
++ * would cross the loop's existing occupancy register bucket (104 halves). */
++TEST(SharedByteOffsets, LicmOccupancyRefusesBucketCrossing)
++{
++   nir_builder b = workgroup_shader("licm-occ-bucket-cap");
++   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_def *in_base = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
++
++   /* Keep 45 32-bit accumulators (= 90 halves) live across the loop so the
++    * loop peak stays <= 104 halves (1024-thread bucket), while hoisting 10
++    * distinct loop-invariant 32-bit values (+20 halves) would cross 104. */
++   const unsigned NACC = 45;
++   nir_variable *accs[45];
++   for (unsigned k = 0; k < NACC; ++k) {
++      accs[k] = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
++      nir_store_var(&b, accs[k], nir_imm_int(&b, k), 1);
++   }
++   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
++   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
++
++   nir_loop *loop = nir_push_loop(&b);
++   {
++      nir_def *i = nir_load_var(&b, iv);
++
++      for (unsigned k = 0; k < NACC; ++k) {
++         nir_def *v = nir_load_var(&b, accs[k]);
++         nir_def *inv =
++            k < 10 ? nir_imul_imm(&b, in_base, 3 + 2 * k) : nir_imm_int(&b, 1);
++         nir_store_var(&b, accs[k], nir_iadd(&b, v, inv), 1);
++      }
++      nir_def *next = nir_iadd_imm(&b, i, 1);
++      nir_store_var(&b, iv, next, 1);
++      nir_push_if(&b, nir_uge(&b, next, n));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++   }
++   nir_pop_loop(&b, loop);
++
++   nir_def *sum = nir_imm_int(&b, 0);
++   for (unsigned k = 0; k < NACC; ++k)
++      sum = nir_iadd(&b, sum, nir_load_var(&b, accs[k]));
++   nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
++
++   nir_lower_vars_to_ssa(b.shader);
++   /* Full budget (184) fits, but occupancy bucket (104) refuses hoisting. */
++   EXPECT_FALSE(agx_nir_opt_licm_occupancy(b.shader, 184));
++   EXPECT_TRUE(agx_nir_opt_licm(b.shader, 184));
++   nir_validate_shader(b.shader, "licm-occ-bucket-cap result");
++   ralloc_free(b.shader);
++}
+-- 
+2.55.0
+

@@ -1,0 +1,666 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 19:35:46 -0600
+Subject: [PATCH 1016/1034] drm/apple: arm64: dts: apple: park idle T8132 HDMI
+ PHY and ATC2 domains
+
+Drop apple,always-on from the T8132 J604 ATC2 power domains that hold
+the idle HDMI PHY awake, decouple hdmi_idle_release from dcpext_idle_ms,
+add runtime-writable module_param_cb handlers for hdmi_idle_release
+(default Y) and diagnostic hdmi_idle_pcon_off (default 0), and add KUnit
+coverage in dcp-m4-ext-idle-test.
+
+Verified twice on J604 silicon (-50.5 mW PMVR, zero faults).
+---
+ arch/arm64/boot/dts/apple/t8132-j604-lab.dtsi |   2 -
+ drivers/gpu/drm/apple/dcp-fabric.c            | 100 +++++++++++--
+ drivers/gpu/drm/apple/dcp-fabric.h            |   4 +-
+ drivers/gpu/drm/apple/dcp-internal.h          |   3 +
+ drivers/gpu/drm/apple/dcp-m4-ext-idle-test.c  | 109 +++++++++++++++
+ drivers/gpu/drm/apple/dcp-m4-ext-idle.h       |  80 +++++++++++
+ drivers/gpu/drm/apple/dcp.c                   | 131 ++++++++++++++++--
+ 7 files changed, 406 insertions(+), 23 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t8132-j604-lab.dtsi b/arch/arm64/boot/dts/apple/t8132-j604-lab.dtsi
+index caf6f20bc..844064838 100644
+--- a/arch/arm64/boot/dts/apple/t8132-j604-lab.dtsi
++++ b/arch/arm64/boot/dts/apple/t8132-j604-lab.dtsi
+@@ -642,7 +642,6 @@ &ps_atc1_cio_usb {
+ 
+ &ps_atc2_common {
+ 	status = "okay";
+-	apple,always-on;
+ };
+ 
+ &ps_atc2_pcie {
+@@ -882,7 +881,6 @@ &ps_atc1_usb {
+ 
+ &ps_atc2_usb_aon {
+ 	status = "okay";
+-	apple,always-on;
+ };
+ 
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-fabric.c b/drivers/gpu/drm/apple/dcp-fabric.c
+index e8f8180eb..a642aabd4 100644
+--- a/drivers/gpu/drm/apple/dcp-fabric.c
++++ b/drivers/gpu/drm/apple/dcp-fabric.c
+@@ -55,6 +55,7 @@ module_param(typec_follow_crtc, bool, 0444);
+ static int typec_hybrid_first = -1;
+ 
+ static void dcp_fabric_hybrid_policy_changed(void);
++static void dcp_fixed_hdmi_unpark_locked(struct apple_dcp *dcp);
+ 
+ static int dcp_typec_hybrid_first_set(const char *val, const struct kernel_param *kp)
+ {
+@@ -598,7 +599,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+ 			dev_err(dcp->dev, "Type-C crossbar control still held, route not taken\n");
+ 	}
+ 	if (ret) {
+-		if (dcp->fixed_xbar) {
++		if (dcp->fixed_xbar && !dcp->hdmi_parked) {
+ 			int restore_ret;
+ 
+ 			restore_ret = mux_control_select(dcp->fixed_xbar,
+@@ -816,6 +817,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
+ 		 */
+ 		if (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_yielded) &&
+ 		    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
++			if (dcp->hdmi_parked)
++				dcp_fixed_hdmi_unpark_locked(dcp);
+ 			dcp->phy = dcp->fixed_phy;
+ 			dcp->dptx_phy = dcp->fixed_dptx_phy;
+ 
+@@ -1191,6 +1194,8 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
+ 					      level > 0, jiffies,
+ 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+ 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
++	if (dcp->hdmi_parked && level > 0)
++		dcp_fixed_hdmi_unpark_locked(dcp);
+ 	if (!changed)
+ 		return;
+ 	dcp_hdmi_schedule(dcp);
+@@ -1247,21 +1252,57 @@ void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
+  * out of DP and back into it, and the crossbar output selected again if the
+  * HDMI route holds it. No HDMI link is up when this runs.
+  */
+-static void dcp_fixed_hdmi_unpark_locked(struct apple_dcp *dcp);
++static void dcp_hdmi_set_pcon_locked(struct apple_dcp *dcp, bool core_on,
++				     bool port_on)
++{
++	bool settle;
++
++	lockdep_assert_held(&dcp_typec_fabric_lock);
++	settle = dcp_hdmi_pcon_needs_settle(dcp->hdmi_dp2hdmi_off,
++					    dcp->hdmi_port_off,
++					    core_on, port_on);
++	if (port_on && dcp->hdmi_pwren && dcp->hdmi_port_off) {
++		gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
++		dcp->hdmi_port_off = false;
++	}
++	if (core_on && dcp->dp2hdmi_pwren && dcp->hdmi_dp2hdmi_off) {
++		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
++		dcp->hdmi_dp2hdmi_off = false;
++	}
++	if (!core_on && dcp->dp2hdmi_pwren && !dcp->hdmi_dp2hdmi_off) {
++		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
++		dcp->hdmi_dp2hdmi_off = true;
++	}
++	if (!port_on && dcp->hdmi_pwren && !dcp->hdmi_port_off) {
++		gpiod_set_value_cansleep(dcp->hdmi_pwren, 0);
++		dcp->hdmi_port_off = true;
++	}
++	if (settle)
++		msleep(100);
++}
+ 
+ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
+ {
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&dcp_typec_fabric_lock);
+-	if (!dcp->external_native || !dcp->fixed_phy || !dcp->hdmi_hpd)
++	if (!dcp_hdmi_park_supported(dcp->external_native, dcp_is_t8132_ext(dcp),
++				     !!dcp->fixed_phy, !!dcp->hdmi_hpd))
+ 		return;
+ 	dev_info(dcp->dev, "HDMI: setting up the output again (%s)\n", why);
+ 	if (dcp->hdmi_parked) {
++		bool settle = dcp_hdmi_pcon_needs_settle(dcp->hdmi_dp2hdmi_off,
++							 dcp->hdmi_port_off,
++							 true, true);
++
+ 		if (dcp->hdmi_pwren)
+ 			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
+ 		if (dcp->dp2hdmi_pwren)
+ 			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
++		dcp->hdmi_port_off = false;
++		dcp->hdmi_dp2hdmi_off = false;
++		if (settle)
++			msleep(100);
+ 		dcp_fixed_hdmi_unpark_locked(dcp);
+ 		return;
+ 	}
+@@ -1269,6 +1310,8 @@ static void dcp_fixed_hdmi_reinit_locked(struct apple_dcp *dcp, const char *why)
+ 		gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
+ 	if (dcp->dp2hdmi_pwren)
+ 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
++	dcp->hdmi_port_off = false;
++	dcp->hdmi_dp2hdmi_off = false;
+ 	if (dcp->typec_mux && dcp->phy_managed_by_typec) {
+ 		struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
+ 		struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
+@@ -1303,10 +1346,10 @@ void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why)
+ /*
+  * T8132 HDMI output, idle with nothing attached: its DP-only PHY and the
+  * crossbar output stay taken from probe on, which keeps their power domain
+- * up. With hdmi_idle_release, the idle power-down of the dcpext lets both go,
+- * as a Type-C route that borrows the pipeline does (dcp_typec_route_activate()),
+- * and the next HPD sample takes them again before it connects. The HPD line and
+- * the converter power stay as they are.
++ * up. With hdmi_idle_release, idle lets both go, as a Type-C route that
++ * borrows the pipeline does (dcp_typec_route_activate()), and the next HPD
++ * sample takes them again before it connects. Optional converter rail
++ * power-down during idle is controlled by hdmi_idle_pcon_off.
+  */
+ static void dcp_fixed_hdmi_unpark_locked(struct apple_dcp *dcp)
+ {
+@@ -1318,6 +1361,7 @@ static void dcp_fixed_hdmi_unpark_locked(struct apple_dcp *dcp)
+ 	if (!dcp->hdmi_parked)
+ 		return;
+ 	dcp->hdmi_parked = false;
++	dcp_hdmi_set_pcon_locked(dcp, true, true);
+ 	if (dcp->typec_mux && dcp->phy_managed_by_typec)
+ 		ret = typec_mux_set(dcp->typec_mux, &state);
+ 	if (ret)
+@@ -1325,18 +1369,25 @@ static void dcp_fixed_hdmi_unpark_locked(struct apple_dcp *dcp)
+ 	ret = dcp_fixed_output_select(dcp);
+ 	if (ret)
+ 		dev_warn(dcp->dev, "HDMI: crossbar output not taken again after idle: %d\n", ret);
++	dev_info(dcp->dev, "HDMI: PHY and crossbar output taken again after idle\n");
+ }
+ 
+-void dcp_fabric_hdmi_park(struct apple_dcp *dcp)
++void dcp_fabric_hdmi_park(struct apple_dcp *dcp, unsigned int pcon_off)
+ {
+ 	struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
+ 	int ret = 0;
+ 
+ 	guard(mutex)(&dcp_typec_fabric_lock);
+-	if (!dcp->external_native || !dcp->fixed_phy || !dcp->hdmi_hpd || dcp->hdmi_parked)
++	if (!dcp_hdmi_park_supported(dcp->external_native, dcp_is_t8132_ext(dcp),
++				     !!dcp->fixed_phy, !!dcp->hdmi_hpd))
+ 		return;
+ 	if (dcp->active_typec_route || gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+ 		return;
++	if (dcp->hdmi_parked) {
++		dcp_hdmi_set_pcon_locked(dcp, dcp_hdmi_pcon_core_level(pcon_off),
++					 dcp_hdmi_pcon_port_level(pcon_off));
++		return;
++	}
+ 	if (dcp->fixed_xbar && dcp->fixed_route_selected) {
+ 		scoped_guard(mutex, &dcp->tb_lock)
+ 			dcp->direct_xbar_up = NULL;
+@@ -1351,8 +1402,37 @@ void dcp_fabric_hdmi_park(struct apple_dcp *dcp)
+ 		ret = typec_mux_set(dcp->typec_mux, &state);
+ 	if (ret)
+ 		dev_warn(dcp->dev, "HDMI: PHY not let go: %d\n", ret);
++	dcp_hdmi_set_pcon_locked(dcp, dcp_hdmi_pcon_core_level(pcon_off),
++				 dcp_hdmi_pcon_port_level(pcon_off));
+ 	dcp->hdmi_parked = true;
+-	dev_info(dcp->dev, "HDMI: PHY and crossbar output let go while idle\n");
++	dev_info(dcp->dev, "HDMI: PHY and crossbar output let go while idle (pcon_off=%u)\n",
++		 pcon_off);
++}
++
++void dcp_fabric_hdmi_unpark(struct apple_dcp *dcp)
++{
++	guard(mutex)(&dcp_typec_fabric_lock);
++	if (!dcp->hdmi_parked)
++		return;
++	if (dcp->active_typec_route) {
++		dcp_hdmi_set_pcon_locked(dcp, true, true);
++		return;
++	}
++	dcp_fixed_hdmi_unpark_locked(dcp);
++}
++
++void dcp_fabric_hdmi_update_pcon(struct apple_dcp *dcp, unsigned int pcon_off)
++{
++	guard(mutex)(&dcp_typec_fabric_lock);
++	if (!dcp_hdmi_park_supported(dcp->external_native, dcp_is_t8132_ext(dcp),
++				     !!dcp->fixed_phy, !!dcp->hdmi_hpd))
++		return;
++	if (!dcp->hdmi_parked || dcp->active_typec_route)
++		return;
++	dcp_hdmi_set_pcon_locked(dcp, dcp_hdmi_pcon_core_level(pcon_off),
++				 dcp_hdmi_pcon_port_level(pcon_off));
++	dev_info(dcp->dev, "HDMI: idle converter power updated (pcon_off=%u)\n",
++		 pcon_off);
+ }
+ 
+ /* A Thunderbolt tunnel holds its pipeline; direct moves never steal it. */
+diff --git a/drivers/gpu/drm/apple/dcp-fabric.h b/drivers/gpu/drm/apple/dcp-fabric.h
+index 4bf76d41e..e2866a7c5 100644
+--- a/drivers/gpu/drm/apple/dcp-fabric.h
++++ b/drivers/gpu/drm/apple/dcp-fabric.h
+@@ -131,7 +131,9 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
+ irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
+ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
+ void dcp_fabric_hdmi_sample(struct apple_dcp *dcp);
+-void dcp_fabric_hdmi_park(struct apple_dcp *dcp);
++void dcp_fabric_hdmi_park(struct apple_dcp *dcp, unsigned int pcon_off);
++void dcp_fabric_hdmi_unpark(struct apple_dcp *dcp);
++void dcp_fabric_hdmi_update_pcon(struct apple_dcp *dcp, unsigned int pcon_off);
+ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
+ 
+ /* DPTX operations supplied by the DCP firmware layer. */
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index e4dd2eab3..3e58a1f12 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -924,6 +924,9 @@ struct apple_dcp {
+ 	bool fixed_route_selected;
+ 	/* T8132 HDMI: PHY and crossbar output let go while idle (hdmi_idle_release) */
+ 	bool hdmi_parked;
++	/* Converter power GPIOs lowered while parked (hdmi_idle_pcon_off) */
++	bool hdmi_dp2hdmi_off;
++	bool hdmi_port_off;
+ 	struct apple_connector *fixed_connector;
+ 	struct apple_connector *typec_connector;
+ 	int hdmi_hpd_irq;
+diff --git a/drivers/gpu/drm/apple/dcp-m4-ext-idle-test.c b/drivers/gpu/drm/apple/dcp-m4-ext-idle-test.c
+index f28d164e0..cb20f522a 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-ext-idle-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-ext-idle-test.c
+@@ -143,6 +143,110 @@ static void ext_idle_delay(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_delay_ms(~0U), DCP_M4_EXT_IDLE_MS_MAX);
+ }
+ 
++static void ext_idle_hdmi_park_supported(struct kunit *test)
++{
++	/* T6030 native external and T8132 adopted external both support HDMI park. */
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_park_supported(true, false, true, true));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_park_supported(false, true, true, true));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_park_supported(true, true, true, true));
++	/* Internal DCPs or ports lacking a fixed PHY or HPD GPIO never park. */
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_park_supported(false, false, true, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_park_supported(false, true, false, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_park_supported(false, true, true, false));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_park_supported(true, false, false, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_park_supported(true, false, true, false));
++}
++
++static void ext_idle_hdmi_schedule_ms(struct kunit *test)
++{
++	/* hdmi_idle_release schedules idle check even when dcpext_idle_ms is 0. */
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(0, true, false), 0U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(0, false, true), 0U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(0, true, true),
++			DCP_M4_EXT_IDLE_MS_DEFAULT);
++	/* Explicit dcpext_idle_ms takes precedence and clamps as usual. */
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(500, true, true),
++			DCP_M4_EXT_IDLE_MS_MIN);
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(12000, false, false),
++			12000U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_ext_idle_schedule_ms(999999, true, true),
++			DCP_M4_EXT_IDLE_MS_MAX);
++}
++
++static void ext_idle_hdmi_ready_and_transient(struct kunit *test)
++{
++	struct dcp_m4_ext_idle_in in = idle();
++
++	/* Independent of dcpext_idle_ms (enabled=false) and dcpext gating state. */
++	in.enabled = false;
++	in.capable = false;
++	in.dart_on = true;
++	KUNIT_EXPECT_TRUE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_transient(&in));
++
++	/* Attached or active states block parking without requesting a recheck. */
++	in = (struct dcp_m4_ext_idle_in) { .hpd = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_transient(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .connected = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .route = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .sink = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .powered = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++
++	/* Transient blockers defer parking and request a timed recheck. */
++	in = (struct dcp_m4_ext_idle_in) { .hdmi_starting = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_TRUE(test, dcp_m4_hdmi_idle_transient(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .reconnect = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_TRUE(test, dcp_m4_hdmi_idle_transient(&in));
++
++	in = (struct dcp_m4_ext_idle_in) { .orphans = true };
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_TRUE(test, dcp_m4_hdmi_idle_transient(&in));
++
++	/* Stopping prevents both parking and re-arming. */
++	in.stopping = true;
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_ready(&in));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_hdmi_idle_transient(&in));
++}
++
++static void ext_idle_hdmi_pcon_levels(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_core_level(DCP_HDMI_IDLE_PCON_KEEP));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_port_level(DCP_HDMI_IDLE_PCON_KEEP));
++
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_core_level(DCP_HDMI_IDLE_PCON_CORE_OFF));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_port_level(DCP_HDMI_IDLE_PCON_CORE_OFF));
++
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_core_level(DCP_HDMI_IDLE_PCON_BOTH_OFF));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_port_level(DCP_HDMI_IDLE_PCON_BOTH_OFF));
++}
++
++static void ext_idle_hdmi_pcon_settle(struct kunit *test)
++{
++	/* No settle when rails stay on or are being lowered. */
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_needs_settle(false, false, true, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_needs_settle(false, false, false, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_needs_settle(false, false, false, false));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_needs_settle(true, false, false, false));
++	/* Settle whenever at least one lowered rail is raised back on. */
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_needs_settle(true, false, true, true));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_needs_settle(false, true, true, true));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_needs_settle(true, true, true, true));
++	KUNIT_EXPECT_TRUE(test, dcp_hdmi_pcon_needs_settle(true, true, false, true));
++	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pcon_needs_settle(true, true, false, false));
++}
++
+ static struct kunit_case m4_ext_idle_cases[] = {
+ 	KUNIT_CASE(ext_idle_nothing_attached),
+ 	KUNIT_CASE(ext_idle_each_input),
+@@ -150,6 +254,11 @@ static struct kunit_case m4_ext_idle_cases[] = {
+ 	KUNIT_CASE(ext_idle_down_and_failed),
+ 	KUNIT_CASE(ext_idle_gate_only_when_idle),
+ 	KUNIT_CASE(ext_idle_delay),
++	KUNIT_CASE(ext_idle_hdmi_park_supported),
++	KUNIT_CASE(ext_idle_hdmi_schedule_ms),
++	KUNIT_CASE(ext_idle_hdmi_ready_and_transient),
++	KUNIT_CASE(ext_idle_hdmi_pcon_levels),
++	KUNIT_CASE(ext_idle_hdmi_pcon_settle),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-ext-idle.h b/drivers/gpu/drm/apple/dcp-m4-ext-idle.h
+index acd61e3c4..83784c06d 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-ext-idle.h
++++ b/drivers/gpu/drm/apple/dcp-m4-ext-idle.h
+@@ -131,4 +131,84 @@ static inline unsigned int dcp_m4_ext_idle_delay_ms(unsigned int ms)
+ 	return clamp(ms, DCP_M4_EXT_IDLE_MS_MIN, DCP_M4_EXT_IDLE_MS_MAX);
+ }
+ 
++/*
++ * appledrm.hdmi_idle_pcon_off: optional converter power-down while HDMI is
++ * parked at idle (0: keep both rails on; 1: lower dp2hdmi-pwren only;
++ * 2: lower both dp2hdmi-pwren and hdmi-pwren).
++ */
++#define DCP_HDMI_IDLE_PCON_KEEP		0U
++#define DCP_HDMI_IDLE_PCON_CORE_OFF	1U
++#define DCP_HDMI_IDLE_PCON_BOTH_OFF	2U
++
++/*
++ * Whether a T8132 fixed HDMI output may be parked independently of
++ * dcpext_idle_ms: nothing is attached and no transient HDMI/Type-C work
++ * is still in flight.
++ */
++static inline bool
++dcp_m4_hdmi_idle_ready(const struct dcp_m4_ext_idle_in *in)
++{
++	return !in->stopping && !in->connected && !in->route && !in->hpd &&
++	       !in->sink && !in->powered &&
++	       !in->hdmi_starting && !in->reconnect && !in->orphans;
++}
++
++/* Whether a transient blocker prevents HDMI parking right now (recheck later). */
++static inline bool
++dcp_m4_hdmi_idle_transient(const struct dcp_m4_ext_idle_in *in)
++{
++	return !in->stopping && (in->hdmi_starting || in->reconnect || in->orphans);
++}
++
++/*
++ * Delay (ms) before checking an external DCP / HDMI output for idle work.
++ * Returns 0 when neither dcpext idle gating nor HDMI idle release is active.
++ */
++static inline unsigned int
++dcp_m4_ext_idle_schedule_ms(unsigned int dcpext_ms, bool has_hdmi,
++			    bool hdmi_release)
++{
++	unsigned int ms = dcp_m4_ext_idle_delay_ms(dcpext_ms);
++
++	if (ms)
++		return ms;
++	if (has_hdmi && hdmi_release)
++		return DCP_M4_EXT_IDLE_MS_DEFAULT;
++	return 0;
++}
++
++/*
++ * Whether HDMI idle park / reinit applies to an external DCP: both T6030
++ * native external DCPs and T8132 external DCPs.
++ */
++static inline bool dcp_hdmi_park_supported(bool external_native, bool t8132_ext,
++					   bool has_fixed_phy, bool has_hpd)
++{
++	return (external_native || t8132_ext) && has_fixed_phy && has_hpd;
++}
++
++/* Desired GPIO output levels (true = powered, false = lowered) while parked. */
++static inline bool dcp_hdmi_pcon_core_level(unsigned int pcon_off)
++{
++	return pcon_off < DCP_HDMI_IDLE_PCON_CORE_OFF;
++}
++
++static inline bool dcp_hdmi_pcon_port_level(unsigned int pcon_off)
++{
++	return pcon_off < DCP_HDMI_IDLE_PCON_BOTH_OFF;
++}
++
++/*
++ * Whether raising either converter rail from a lowered state needs the
++ * converter power settle delay before driving the DP link.
++ */
++static inline bool dcp_hdmi_pcon_needs_settle(bool core_was_off,
++					      bool port_was_off,
++					      bool target_core_on,
++					      bool target_port_on)
++{
++	return (core_was_off && target_core_on) ||
++	       (port_was_off && target_port_on);
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index c095e7362..87dc8b792 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -361,11 +361,99 @@ bool dcp_h17p_external_ready(struct device_node *np)
+ 	return ready;
+ }
+ 
++static struct platform_driver apple_platform_driver;
++static bool dcp_driver_registered;
+ static bool show_notch;
+-static bool hdmi_idle_release;
+-module_param(hdmi_idle_release, bool, 0644);
++static bool hdmi_idle_release = true;
++static unsigned int hdmi_idle_pcon_off;
++
++static int dcp_hdmi_idle_release_dev(struct device *dev, void *data)
++{
++	struct apple_dcp *dcp = dev_get_drvdata(dev);
++	bool release = *(const bool *)data;
++
++	if (!dcp || !dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
++		return 0;
++	if (release) {
++		dcp_t8132_idle_kick(dcp);
++	} else {
++		flush_delayed_work(&dcp->t8132_idle_wq);
++		dcp_fabric_hdmi_unpark(dcp);
++	}
++	return 0;
++}
++
++static int dcp_hdmi_idle_release_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	bool release;
++	int ret;
++
++	ret = param_set_bool(val, kp);
++	if (ret)
++		return ret;
++	release = READ_ONCE(hdmi_idle_release);
++	if (READ_ONCE(dcp_driver_registered)) {
++		ret = driver_for_each_device(&apple_platform_driver.driver,
++					     NULL, &release,
++					     dcp_hdmi_idle_release_dev);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops dcp_hdmi_idle_release_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = dcp_hdmi_idle_release_set,
++	.get = param_get_bool,
++};
++module_param_cb(hdmi_idle_release, &dcp_hdmi_idle_release_ops,
++		&hdmi_idle_release, 0644);
+ MODULE_PARM_DESC(hdmi_idle_release,
+-		 "T8132 HDMI: let the DP PHY and crossbar output go while the dcpext is idle (default: N; experimental)");
++		 "T8132 HDMI: let the DP PHY and crossbar output go while idle (default: Y)");
++
++static int dcp_hdmi_idle_pcon_off_dev(struct device *dev, void *data)
++{
++	struct apple_dcp *dcp = dev_get_drvdata(dev);
++	unsigned int pcon_off = *(const unsigned int *)data;
++
++	if (!dcp || !dcp_is_t8132_ext(dcp) || !dcp->fixed_phy || !dcp->hdmi_hpd)
++		return 0;
++	dcp_fabric_hdmi_update_pcon(dcp, pcon_off);
++	return 0;
++}
++
++static int dcp_hdmi_idle_pcon_off_set(const char *val,
++				      const struct kernel_param *kp)
++{
++	unsigned int pcon_off;
++	int ret;
++
++	ret = kstrtouint(val, 0, &pcon_off);
++	if (ret)
++		return ret;
++	if (pcon_off > DCP_HDMI_IDLE_PCON_BOTH_OFF)
++		return -EINVAL;
++	WRITE_ONCE(hdmi_idle_pcon_off, pcon_off);
++	if (READ_ONCE(dcp_driver_registered)) {
++		ret = driver_for_each_device(&apple_platform_driver.driver,
++					     NULL, &pcon_off,
++					     dcp_hdmi_idle_pcon_off_dev);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops dcp_hdmi_idle_pcon_off_ops = {
++	.set = dcp_hdmi_idle_pcon_off_set,
++	.get = param_get_uint,
++};
++module_param_cb(hdmi_idle_pcon_off, &dcp_hdmi_idle_pcon_off_ops,
++		&hdmi_idle_pcon_off, 0644);
++MODULE_PARM_DESC(hdmi_idle_pcon_off,
++		 "T8132 HDMI: converter rail power-down while parked at idle (0: keep on, 1: dp2hdmi-pwren off, 2: both off; default: 0)");
+ 
+ /* Off by default: the idle power-down is where some J604 boots still stop. */
+ static unsigned int dcpext_idle_ms;
+@@ -6709,8 +6797,12 @@ static void dcp_t8132_idle_work(struct work_struct *work)
+ 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+ 					     t8132_idle_wq);
+ 	unsigned int ms = dcp_m4_ext_idle_delay_ms(READ_ONCE(dcpext_idle_ms));
++	bool release_hdmi = READ_ONCE(hdmi_idle_release) &&
++			    dcp->fixed_phy && dcp->hdmi_hpd;
+ 	struct dcp_m4_ext_idle_in in = { .enabled = ms != 0 };
+ 	enum dcp_m4_ext_idle_verdict verdict;
++	bool park_hdmi = false;
++	bool recheck_hdmi = false;
+ 
+ 	mutex_lock(&dcp->hpd_mutex);
+ 	in.stopping = !READ_ONCE(dcp->t8132_idle) || READ_ONCE(dcp->quiescing);
+@@ -6724,21 +6816,35 @@ static void dcp_t8132_idle_work(struct work_struct *work)
+ 	in.orphans = READ_ONCE(dcp->t8132_release_late) ||
+ 		     (dcp->dptxep && afk_compact_orphans_pending(dcp->dptxep));
+ 	verdict = iomfb_m4_ext_idle_gate(dcp, &in);
++	if (release_hdmi) {
++		if (dcp_m4_hdmi_idle_ready(&in))
++			park_hdmi = true;
++		else if (dcp_m4_hdmi_idle_transient(&in))
++			recheck_hdmi = true;
++	}
+ 	mutex_unlock(&dcp->hpd_mutex);
+ 	/* The fabric lock is taken on its own, not under hpd_mutex. */
+-	if (verdict == DCP_M4_EXT_IDLE_DOWN && READ_ONCE(hdmi_idle_release))
+-		dcp_fabric_hdmi_park(dcp);
+-	if (verdict == DCP_M4_EXT_IDLE_RECHECK && ms)
++	if (park_hdmi)
++		dcp_fabric_hdmi_park(dcp, READ_ONCE(hdmi_idle_pcon_off));
++	if ((verdict == DCP_M4_EXT_IDLE_RECHECK && ms) || recheck_hdmi) {
++		unsigned int recheck_ms = ms ?: DCP_M4_EXT_IDLE_MS_DEFAULT;
++
+ 		mod_delayed_work(system_freezable_wq, &dcp->t8132_idle_wq,
+-				 msecs_to_jiffies(ms));
++				 msecs_to_jiffies(recheck_ms));
++	}
+ }
+ 
+ /* What is attached changed: look again once it has stayed so for the delay. */
+ void dcp_t8132_idle_kick(struct apple_dcp *dcp)
+ {
+-	unsigned int ms = dcp_m4_ext_idle_delay_ms(READ_ONCE(dcpext_idle_ms));
++	unsigned int ms;
+ 
+-	if (!dcp || !READ_ONCE(dcp->t8132_idle) || !ms)
++	if (!dcp || !READ_ONCE(dcp->t8132_idle))
++		return;
++	ms = dcp_m4_ext_idle_schedule_ms(READ_ONCE(dcpext_idle_ms),
++					 dcp->fixed_phy && dcp->hdmi_hpd,
++					 READ_ONCE(hdmi_idle_release));
++	if (!ms)
+ 		return;
+ 	mod_delayed_work(system_freezable_wq, &dcp->t8132_idle_wq, msecs_to_jiffies(ms));
+ }
+@@ -9412,11 +9518,16 @@ static struct platform_driver apple_platform_driver = {
+ 
+ int __init dcp_register(void)
+ {
+-	return platform_driver_register(&apple_platform_driver);
++	int ret = platform_driver_register(&apple_platform_driver);
++
++	if (!ret)
++		WRITE_ONCE(dcp_driver_registered, true);
++	return ret;
+ }
+ 
+ void dcp_unregister(void)
+ {
++	WRITE_ONCE(dcp_driver_registered, false);
+ 	platform_driver_unregister(&apple_platform_driver);
+ }
+ 

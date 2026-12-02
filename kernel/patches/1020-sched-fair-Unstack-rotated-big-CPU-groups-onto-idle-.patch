@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 07:51:00 -0600
+Subject: [PATCH 1020/1034] sched/fair: Unstack rotated big CPU groups onto
+ idle smaller CPUs
+
+With MISFIT_ROTATE active on an asymmetric system (such as T8132 with
+4 P-cores at capacity 1024 and 6 E-cores at capacity 488), rotating
+CPU-bound threads keeps each thread's PELT utilization below a big
+CPU's capacity. Three load-balancer paths then leave small CPUs idle
+while two runnable tasks stack on a big CPU:
+
+1. Busy big CPUs pull misfit tasks off small CPUs by active balance
+   when misfit_pull_idle is 0.
+2. When 5 runnable tasks sit on 4 big CPUs, the big group still
+   classifies as group_has_spare or group_fully_busy, so an idle small
+   CPU skips it in update_sd_pick_busiest().
+3. Even after classifying the stacked big group as group_overloaded,
+   calculate_imbalance() selects migrate_util with spare capacity at
+   most one small CPU (<= 488). detach_tasks() then rejects a waiting
+   big-CPU task whose task_util_est() (700..1024) exceeds that spare
+   capacity, especially on CPU_NEWLY_IDLE where nr_balance_failed does
+   not increment.
+
+Default misfit_pull_idle to 1, add misfit_unstack (default 1, writable
+via /sys/kernel/debug/sched/misfit_unstack) to classify stacked rotated
+asymmetric groups as group_overloaded, and switch calculate_imbalance()
+to migrate_task (imbalance = 1) when an idle smaller CPU pulls from an
+overloaded bigger-CPU group whose max_capacity exceeds the spare
+utilization.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ kernel/sched/debug.c |  1 +
+ kernel/sched/fair.c  | 41 ++++++++++++++++++++++++++++++++++++++---
+ kernel/sched/sched.h |  1 +
+ 3 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 68e32f75f..64c39bb41 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -734,6 +734,7 @@ static __init int sched_init_debug(void)
+ 	debugfs_create_u32("fork_big_gap_ns", 0644, debugfs_sched, &sysctl_sched_fork_big_gap);
+ 	debugfs_create_u32("misfit_new_ns", 0644, debugfs_sched, &sysctl_sched_misfit_new);
+ 	debugfs_create_u32("misfit_pull_idle", 0644, debugfs_sched, &sysctl_sched_misfit_pull_idle);
++	debugfs_create_u32("misfit_unstack", 0644, debugfs_sched, &sysctl_sched_misfit_unstack);
+ 
+ 	sched_domains_mutex_lock();
+ 	update_sched_domain_debugfs();
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 48a6943e5..775e23d27 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -126,9 +126,22 @@ __read_mostly unsigned int sysctl_sched_misfit_new	= 1000000UL;
+  * then pulls a misfit task by active balance and leaves the smaller CPU it ran
+  * on without a task. 1: while MISFIT_ROTATE is on, only an idle CPU pulls a
+  * misfit task, and busy big CPUs are shared by the swaps alone.
+- * (default: 0 = off; a debugfs knob because the feature mask is full)
++ * (default: 1 = on; write 0 in debugfs to restore busy pulls)
+  */
+-__read_mostly unsigned int sysctl_sched_misfit_pull_idle;
++__read_mostly unsigned int sysctl_sched_misfit_pull_idle	= 1;
++
++/*
++ * misfit_unstack: with MISFIT_ROTATE, a group of the highest capacity CPUs
++ * that runs more CFS tasks than it has CPUs can still classify as
++ * group_has_spare or group_fully_busy, because the swaps keep each task's
++ * utilization below that capacity. An idle smaller CPU then finds nothing to
++ * pull, or migrate_util rejects a waiting big-CPU task whose util_est exceeds
++ * one smaller CPU's spare capacity. 1: while MISFIT_ROTATE is on, classify
++ * such an asymmetric group as group_overloaded and let an idle smaller CPU
++ * pull one waiting task via migrate_task.
++ * (default: 1 = on; write 0 in debugfs to restore prior behavior)
++ */
++__read_mostly unsigned int sysctl_sched_misfit_unstack		= 1;
+ 
+ static int __init setup_sched_thermal_decay_shift(char *str)
+ {
+@@ -12522,6 +12535,13 @@ static inline void update_sg_lb_stats(struct lb_env *env,
+ 
+ 	sgs->group_type = group_classify(env->sd->imbalance_pct, group, sgs);
+ 
++	if (READ_ONCE(sysctl_sched_misfit_unstack) && sched_feat(MISFIT_ROTATE) &&
++	    (sd_flags & SD_ASYM_CPUCAPACITY) &&
++	    sgs->sum_h_nr_running > sgs->group_weight &&
++	    (sgs->group_type == group_has_spare ||
++	     sgs->group_type == group_fully_busy))
++		sgs->group_type = group_overloaded;
++
+ 	record_sg_llc_stats(env, sgs, group);
+ 	/* Computing avg_load makes sense only when group is overloaded */
+ 	if (sgs->group_type == group_overloaded)
+@@ -13299,7 +13319,22 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
+ 			 * waiting task in this overloaded busiest group. Let's
+ 			 * try to pull it.
+ 			 */
+-			if (env->idle && env->imbalance == 0) {
++			/*
++			 * On asymmetric systems with MISFIT_ROTATE, a waiting
++			 * big-CPU task's util_est can exceed an idle smaller
++			 * CPU's spare capacity even when imbalance > 0, causing
++			 * migrate_util in detach_tasks() to leave the smaller
++			 * CPU idle while two tasks stack on a big CPU.
++			 */
++			if (env->idle &&
++			    (env->imbalance == 0 ||
++			     (READ_ONCE(sysctl_sched_misfit_unstack) &&
++			      sched_feat(MISFIT_ROTATE) &&
++			      (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
++			      busiest->group_type == group_overloaded &&
++			      capacity_greater(sds->busiest->sgc->max_capacity,
++					       capacity_of(env->dst_cpu)) &&
++			      env->imbalance < sds->busiest->sgc->max_capacity))) {
+ 				env->migration_type = migrate_task;
+ 				env->imbalance = 1;
+ 			}
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 7fcecb45d..d60a9e89c 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3163,6 +3163,7 @@ extern __read_mostly unsigned int sysctl_sched_fork_big_lift;
+ extern __read_mostly unsigned int sysctl_sched_fork_big_gap;
+ extern __read_mostly unsigned int sysctl_sched_misfit_new;
+ extern __read_mostly unsigned int sysctl_sched_misfit_pull_idle;
++extern __read_mostly unsigned int sysctl_sched_misfit_unstack;
+ 
+ extern unsigned int sysctl_sched_base_slice;
+ 

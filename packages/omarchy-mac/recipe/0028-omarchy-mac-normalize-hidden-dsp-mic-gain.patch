@@ -1,0 +1,190 @@
+From 2d9192170565184be56746f4da39d312053af37d Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 05:56:08 -0600
+Subject: [PATCH] omarchy-mac: normalize hidden Asahi DSP mic source to unity
+
+asahi-audio sets state.default-volume=0.343 (70% / -9.29 dB) on every
+MacBook effect_output.j*-mic node. Because omarchy-mac hides that node
+behind the stereo omarchy_asahi_mic remap source in audio.json and never
+touched its gain or mute, users with MacBook Microphone at 100% were
+silently attenuated by -9.29 dB, and a hidden mute on the DSP node
+caused omarchy_asahi_mic to carry digital silence.
+
+Hold the hidden effect_output.j*-mic source at unity (65536, unmuted)
+inside reconcile() so omarchy_asahi_mic owns the full 0..100% range and
+starts at 1.00 without hidden attenuation. If the hidden DSP source was
+muted, carry the mute onto omarchy_asahi_mic first so a muted microphone
+is never unmuted.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ omarchy-mac/bin/omarchy-audio-asahi-mic-map | 40 ++++++++++++++++++-
+ omarchy-mac/test/mic-test.sh                | 44 ++++++++++++++++++---
+ 2 files changed, 77 insertions(+), 7 deletions(-)
+
+diff --git a/omarchy-mac/bin/omarchy-audio-asahi-mic-map b/omarchy-mac/bin/omarchy-audio-asahi-mic-map
+index a81213d..870d1de 100755
+--- a/omarchy-mac/bin/omarchy-audio-asahi-mic-map
++++ b/omarchy-mac/bin/omarchy-audio-asahi-mic-map
+@@ -275,6 +275,9 @@ def failed_links(graph, output, input_):
+             and obj['info'].get('state') == 'error']
+ 
+ 
++UNITY = 65536
++
++
+ def gain(obj):
+     values = [channel['value'] for channel in obj['volume'].values()]
+     if len(values) != 2 or any(type(value) is not int or not 0 <= value < 2**32 - 1 for value in values) or type(obj['mute']) is not bool:
+@@ -282,6 +285,13 @@ def gain(obj):
+     return dict(volume=values, mute=obj['mute'])
+ 
+ 
++def dsp_gain(obj):
++    values = [channel['value'] for channel in obj['volume'].values()]
++    if not values or any(type(value) is not int or not 0 <= value < 2**32 - 1 for value in values) or type(obj['mute']) is not bool:
++        raise ValueError('Invalid DSP microphone gain state')
++    return dict(volume=values, mute=obj['mute'])
++
++
+ def audible(obj):
+     return not obj['mute'] and any(channel['value'] for channel in obj['volume'].values())
+ 
+@@ -319,6 +329,31 @@ def write_state(path, value):
+     os.replace(temporary.name, path)
+ 
+ 
++def normalize_dsp_gain(audio, path, dsp):
++    # audio.json hides the mono DSP source behind the stereo mapping, so leaving
++    # asahi-audio's 0.343 (-9.29 dB / 70%) default or a hidden mute on the DSP
++    # silently attenuates the user's 100% slider by -9.29 dB or silences capture.
++    # Hold the hidden DSP source at unity (65536, unmuted) so omarchy_asahi_mic
++    # owns the full 0..100% range and defaults to 1.00 without hidden attenuation.
++    # If the hidden DSP was muted, carry the mute onto the mapping first so a
++    # muted microphone is never unmuted.
++    sources = {obj['name']: obj for obj in audio.objects('sources')}
++    if dsp not in sources or MAPPING not in sources:
++        return
++    dsp_state = dsp_gain(sources[dsp])
++    if not dsp_state['mute'] and all(value == UNITY for value in dsp_state['volume']):
++        return
++    if dsp_state['mute']:
++        map_state = gain(sources[MAPPING])
++        if not map_state['mute']:
++            audio.run('pactl', 'set-source-mute', MAPPING, '1')
++            write_state(path, dict(volume=map_state['volume'], mute=True))
++    if any(value != UNITY for value in dsp_state['volume']):
++        audio.run('pactl', 'set-source-volume', dsp, *([str(UNITY)] * len(dsp_state['volume'])))
++    if dsp_state['mute']:
++        audio.run('pactl', 'set-source-mute', dsp, '0')
++
++
+ def legacy_gain(sink, monitor):
+     # The old mapping captured through two controls in series: carry over their
+     # product per channel, and a mute on either side.
+@@ -671,6 +706,7 @@ def reconcile(audio, state, save_only=False, checked=None):
+             audio.pause()
+         else:
+             raise RuntimeError('Asahi microphone stereo links did not become ready')
++        normalize_dsp_gain(audio, state, dsp)
+         current_input = audio.run('pactl', 'get-default-source')
+         key = (output, *inputs)
+         # A mapping the default route was seen to bypass is not selected again,
+@@ -723,8 +759,8 @@ def reconcile(audio, state, save_only=False, checked=None):
+                     checked.add(('misroute',) + key)
+                 audio.run('pactl', 'set-default-source', dsp)
+                 problem = 'Apps recording from the default input reach ' + ', '.join(sorted(map(str, feeds))) + ', not the Asahi microphone mapping; the default input is the DSP'
+-        # Existing DSP gain/mute is never reset. Save only the owned mapping so
+-        # a new module after a daemon restart can recover it.
++        # Save the owned mapping so a new module after a daemon restart recovers
++        # its gain and mute while the hidden DSP stays at unity.
+         save_state(audio, state)
+     except Exception:
+         def cleanup(action):
+diff --git a/omarchy-mac/test/mic-test.sh b/omarchy-mac/test/mic-test.sh
+index 8b648b1..cc3e6dd 100644
+--- a/omarchy-mac/test/mic-test.sh
++++ b/omarchy-mac/test/mic-test.sh
+@@ -31,6 +31,7 @@ def obj(name, value=27525, mute=True):
+ class Audio:
+     def __init__(self, existing=False, default=DSP):
+         self.calls = []; self.default = default; self.existing = existing
++        self.dsp = dict(name=DSP, volume={'mono': {'value': 65536}}, mute=False)
+         self.mapping = obj(m.MAPPING)
+         self.module = dict(index='40', name=EXISTING[0], argument=EXISTING[1]) if existing else None
+         self.legacy = None
+@@ -52,7 +53,7 @@ class Audio:
+         if self.fail_query: raise RuntimeError('live Pulse query failed')
+         if kind == 'sources':
+             legacy = [copy.deepcopy(self.legacy[1])] if self.legacy else []
+-            return ([] if self.no_dsp else [obj(DSP)]) + [obj('usb-mic')] + ([copy.deepcopy(self.mapping)] if self.existing else []) + legacy
++            return ([] if self.no_dsp else [copy.deepcopy(self.dsp)]) + [obj('usb-mic')] + ([copy.deepcopy(self.mapping)] if self.existing else []) + legacy
+         if kind == 'sinks': return [obj('speakers')] + ([copy.deepcopy(self.legacy[0])] if self.legacy else [])
+         if kind == 'cards': return copy.deepcopy(self.cards)
+         raise AssertionError(kind)
+@@ -117,10 +118,11 @@ class Audio:
+             if self.default == m.MAPPING: self.default = self.initial_input
+             return ''
+         if command == 'set-default-source': self.default = args[2]; return ''
+-        assert args[2] == m.MAPPING, 'DSP/user device must never be modified'
++        assert args[2] in (m.MAPPING, DSP), 'foreign user device must never be modified'
++        target = self.mapping if args[2] == m.MAPPING else self.dsp
+         if command == 'set-source-volume':
+-            self.mapping['volume'] = {str(i): {'value': int(value)} for i, value in enumerate(args[3:])}; return ''
+-        if command == 'set-source-mute': self.mapping['mute'] = args[3] == '1'; return ''
++            target['volume'] = {str(i): {'value': int(value)} for i, value in enumerate(args[3:])}; return ''
++        if command == 'set-source-mute': target['mute'] = args[3] == '1'; return ''
+         raise AssertionError(args)
+ with tempfile.TemporaryDirectory() as temporary:
+     directory = Path(temporary)
+@@ -338,6 +340,38 @@ with tempfile.TemporaryDirectory() as temporary:
+         assert m.gain(audio.mapping) == {'volume': [52429, 52429], 'mute': False}, 'the 0.1.2 gain carries over'
+         assert json.loads(saved.read_text()) == {'source': {'volume': [52429, 52429], 'mute': False}}
+         assert sum(1 for call in audio.calls if call[:2] == ('pactl', 'load-module')) == 1, 'one MacBook Microphone'
++    # asahi-audio sets state.default-volume=0.343 (45875 / 70% / -9.29 dB) on
++    # the hidden mono DSP source. Reset hidden DSP to unity (65536, unmuted) so
++    # default omarchy_asahi_mic starts at 1.00 without hidden attenuation, and
++    # carry any hidden DSP mute onto the mapping before unmuting DSP.
++    audio = Audio()
++    audio.dsp = dict(name=DSP, volume={'mono': {'value': 45875}}, mute=False)
++    saved = state()
++    m.reconcile(audio, saved)
++    assert m.gain(audio.mapping) == {'volume': [65536, 65536], 'mute': False}, 'default mapping stays 1.00 without hidden attenuation'
++    assert m.dsp_gain(audio.dsp) == {'volume': [65536], 'mute': False}, 'hidden DSP is reset to unity'
++    assert json.loads(saved.read_text()) == {'source': {'volume': [65536, 65536], 'mute': False}}
++    audio.calls.clear()
++    m.reconcile(audio, saved)
++    assert not any('volume' in call[1] or 'mute' in call[1] for call in audio.calls), 'unity DSP needs no repeat writes'
++    # An existing user-chosen mapping volume is preserved while hidden DSP resets to unity.
++    audio = Audio(True, m.MAPPING); audio.linked = {90: (21, 'existing'), 91: (22, 'existing')}
++    audio.mapping = obj(m.MAPPING, 52429, False)
++    audio.dsp = dict(name=DSP, volume={'mono': {'value': 45875}}, mute=False)
++    saved = state(); saved.write_text(json.dumps({'source': {'volume': [52429, 52429], 'mute': False}}))
++    m.reconcile(audio, saved)
++    assert m.gain(audio.mapping) == {'volume': [52429, 52429], 'mute': False}
++    assert m.dsp_gain(audio.dsp) == {'volume': [65536], 'mute': False}
++    # A hidden mute on the DSP is carried onto the mapping before unmuting DSP.
++    audio = Audio()
++    audio.dsp = dict(name=DSP, volume={'mono': {'value': 45875}}, mute=True)
++    saved = state()
++    m.reconcile(audio, saved)
++    assert m.gain(audio.mapping) == {'volume': [65536, 65536], 'mute': True}, 'hidden DSP mute must stay muted'
++    assert m.dsp_gain(audio.dsp) == {'volume': [65536], 'mute': False}
++    mute_map = next(i for i, c in enumerate(audio.calls) if c[:3] == ('pactl', 'set-source-mute', m.MAPPING))
++    unmute_dsp = next(i for i, c in enumerate(audio.calls) if c[:3] == ('pactl', 'set-source-mute', DSP))
++    assert mute_map < unmute_dsp, 'mapping must be muted before hidden DSP is unmuted'
+     # With the array missing the 0.1.2 source stays until it returns.
+     audio = Audio(True, m.MAPPING); audio.module = dict(VIRTUAL_MODULE); audio.no_dsp = True
+     try: m.reconcile(audio, state())
+@@ -393,7 +427,7 @@ with tempfile.TemporaryDirectory() as temporary:
+         inputs = [unplugged]; ignored = ()
+         def objects(self, kind):
+             if kind == 'sources':
+-                return ([] if self.no_dsp else [obj(DSP)]) + [headphones_monitor, raw, *self.inputs] + ([copy.deepcopy(self.mapping)] if self.existing else [])
++                return ([] if self.no_dsp else [copy.deepcopy(self.dsp)]) + [headphones_monitor, raw, *self.inputs] + ([copy.deepcopy(self.mapping)] if self.existing else [])
+             return super().objects(kind)
+         def run(self, *args):
+             if args[1:2] == ('set-default-source',) and args[2] in self.ignored:
+-- 
+2.55.0
+

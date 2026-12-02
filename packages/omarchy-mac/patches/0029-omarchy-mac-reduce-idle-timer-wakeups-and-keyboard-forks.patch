@@ -1,0 +1,350 @@
+From 4153f548eaf46e3deef8bf0b439c43347fcae1cc Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 08:38:20 -0600
+Subject: [PATCH] omarchy-mac: reduce idle timer wakeups and keyboard-auto
+ forks
+
+Cut steady-state idle CPU wakeups on Apple Silicon Macs without
+changing interactive responsiveness or disabling safety detectors:
+
+- Ship /usr/lib/sysctl.d/60-omarchy-mac-idle.conf setting
+  vm.stat_interval=10 (from 1 s) and kernel.watchdog_thresh=30
+  (from 10 s), cutting per-CPU vmstat_update and watchdog_timer_fn
+  idle wakeups while keeping VM accounting and softlockup detection
+  active.
+- Run omarchy-brightness-keyboard-auto with zero steady-state forks
+  (in-process fixed-point KBD_CURVE lookup, direct sysfs brightness
+  read, read -t pipe sleep, cached sysfs paths, and skipping lock/lid
+  IPC when lux and LED brightness are unchanged).
+- Pace omarchy-audio-asahi-mic-map package-upgrade stat polling from
+  2 s to 10 s (80% fewer wakeups, still well within reload timeout).
+- Back off omarchy-mac-brightness-auto and omarchy-mac-truetone from
+  1 s to 3 s after 10 consecutive unchanged polls, snapping back to
+  1 s immediately on any ambient light or display state change.
+---
+ omarchy-mac/bin/omarchy-audio-asahi-mic-map   |   2 +-
+ .../bin/omarchy-brightness-keyboard-auto      | 102 +++++++++++++++---
+ omarchy-mac/bin/omarchy-mac-brightness-auto   |  26 ++++-
+ omarchy-mac/bin/omarchy-mac-truetone          |  17 ++-
+ .../vendor/sysctl.d/60-omarchy-mac-idle.conf  |   4 +
+ 5 files changed, 134 insertions(+), 17 deletions(-)
+ mode change 100644 => 100755 omarchy-mac/bin/omarchy-brightness-keyboard-auto
+ mode change 100644 => 100755 omarchy-mac/bin/omarchy-mac-brightness-auto
+ mode change 100644 => 100755 omarchy-mac/bin/omarchy-mac-truetone
+ create mode 100644 omarchy-mac/vendor/sysctl.d/60-omarchy-mac-idle.conf
+
+diff --git a/omarchy-mac/bin/omarchy-audio-asahi-mic-map b/omarchy-mac/bin/omarchy-audio-asahi-mic-map
+index 870d1de..6282f0b 100755
+--- a/omarchy-mac/bin/omarchy-audio-asahi-mic-map
++++ b/omarchy-mac/bin/omarchy-audio-asahi-mic-map
+@@ -928,7 +928,7 @@ class Subscription:
+     EVENT = re.compile(rb"^Event '(new|remove)' on (sink|source|card|module) #|^Event 'change' on (card|module|server) #")
+     SOURCE_CHANGE = re.compile(rb"^Event 'change' on source #([0-9]+)$")
+ 
+-    def __init__(self, command=('pactl', 'subscribe'), quiet=0.5, settle=5.0, backstop=600.0, retry=2.0, stale=None, poll=2.0, changed=None):
++    def __init__(self, command=('pactl', 'subscribe'), quiet=0.5, settle=5.0, backstop=600.0, retry=2.0, stale=None, poll=10.0, changed=None):
+         self.command = list(command)
+         self.quiet, self.settle, self.backstop, self.retry = quiet, settle, backstop, retry
+         # stale() is asked every poll seconds, across waits, whether to stop
+diff --git a/omarchy-mac/bin/omarchy-brightness-keyboard-auto b/omarchy-mac/bin/omarchy-brightness-keyboard-auto
+old mode 100644
+new mode 100755
+index bbabf09..ce8b66c
+--- a/omarchy-mac/bin/omarchy-brightness-keyboard-auto
++++ b/omarchy-mac/bin/omarchy-brightness-keyboard-auto
+@@ -80,6 +80,57 @@ lux_to_percent() {
+ 
+   if [[ -n ${KBD_CURVE:-} ]]; then
+     # Between points a straight line, held flat past the ends; a share above zero stays at least 1 %.
++    local -a cx=() cy=()
++    local pair px py w fr n=0 i dx dy num f pc
++    for pair in $KBD_CURVE; do
++      px=${pair%%:*}
++      py=${pair#*:}
++      if [[ $px =~ ^[0-9]+$ && $py =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
++        cx+=("$(( 10#$px ))")
++        if [[ $py == *.* ]]; then
++          w=${py%%.*}
++          fr=${py#*.}
++        else
++          w=$py
++          fr=""
++        fi
++        while (( ${#fr} < 4 )); do fr="${fr}0"; done
++        fr=${fr:0:4}
++        cy+=("$(( 10#$w * 10000 + 10#$fr ))")
++        (( n++ )) || true
++      else
++        n=0
++        break
++      fi
++    done
++    if (( n >= 1 )); then
++      if (( lux <= cx[0] )); then
++        f=${cy[0]}
++      elif (( lux >= cx[n - 1] )); then
++        f=${cy[n - 1]}
++      else
++        f=${cy[0]}
++        for (( i = 1; i < n; i++ )); do
++          if (( lux <= cx[i] )); then
++            dx=$(( cx[i] - cx[i - 1] ))
++            dy=$(( cy[i] - cy[i - 1] ))
++            if (( dx > 0 )); then
++              num=$(( dy * (lux - cx[i - 1]) ))
++              if (( num >= 0 )); then
++                f=$(( cy[i - 1] + (num + dx / 2) / dx ))
++              else
++                f=$(( cy[i - 1] - (-num + dx / 2) / dx ))
++              fi
++            fi
++            break
++          fi
++        done
++      fi
++      pc=$(( (f + 50) / 100 ))
++      (( f > 0 && pc < 1 )) && pc=1
++      printf '%s\n' "$pc"
++      return 0
++    fi
+     awk -v lux="$lux" -v curve="$KBD_CURVE" 'BEGIN {
+       n = split(curve, p, " ")
+       for (i = 1; i <= n; i++) { split(p[i], kv, ":"); x[i] = kv[1]; y[i] = kv[2] }
+@@ -198,13 +249,16 @@ read_lux() {
+ 
+ apply_percent() {
+   local percent=$1
+-  local target current delta
++  local target current delta bfile
+ 
+   (( percent < 0 )) && percent=0
+   (( percent > 100 )) && percent=100
+   target=$(( max * percent / 100 ))
+ 
+-  current=$(brightnessctl -d "$device" get) || return 0
++  bfile="${kbd_path:-${OMARCHY_LEDS_DIR:-/sys/class/leds}/$device}/brightness"
++  if ! IFS= read -r current <"$bfile" 2>/dev/null; then
++    current=$(brightnessctl -d "$device" get) || return 0
++  fi
+   delta=$(( current - target ))
+   (( delta < 0 )) && delta=$(( -delta ))
+   if (( delta * 100 < max * DEADBAND_PERCENT )); then
+@@ -215,7 +269,9 @@ apply_percent() {
+   brightnessctl -d "$device" set "$target" >/dev/null
+   # Auto has overridden any level set by hand, so that record is stale.
+   rm -f "$MANUAL_LEVEL_FILE"
+-  last_set=$(brightnessctl -d "$device" get || echo "$target")
++  if ! IFS= read -r last_set <"$bfile" 2>/dev/null; then
++    last_set=$(brightnessctl -d "$device" get || echo "$target")
++  fi
+ }
+ 
+ # Off by accident rather than by the keyboard-brightness keys, which record
+@@ -235,15 +291,26 @@ left_off() {
+ }
+ 
+ tick() {
+-  local lux current delta threshold
++  local raw lux current delta threshold bfile
+ 
+-  lux=$(read_lux) || return 0
++  IFS= read -r raw <"$als_path" 2>/dev/null || return 0
++  raw=${raw%%.*}
++  [[ $raw =~ ^[0-9]+$ ]] || return 0
++  lux=$raw
+ 
+-  if session_locked || lid_closed; then
++  bfile="${kbd_path:-${OMARCHY_LEDS_DIR:-/sys/class/leds}/$device}/brightness"
++  if ! IFS= read -r current <"$bfile" 2>/dev/null; then
++    current=$(brightnessctl -d "$device" get) || return 0
++  fi
++
++  # Fast path: steady room and steady LED level need no lock/lid IPC or forks.
++  if [[ -n $last_set && $current == "$last_set" && $paused == 0 && -n ${last_lux:-} && $lux == "$last_lux" ]]; then
+     return 0
+   fi
+ 
+-  current=$(brightnessctl -d "$device" get) || return 0
++  if session_locked || lid_closed; then
++    return 0
++  fi
+ 
+   if [[ -n $last_set && $current != "$last_set" ]]; then
+     last_set=$current
+@@ -270,21 +337,28 @@ tick() {
+   fi
+ 
+   apply_percent "$(lux_to_percent "$lux")"
++  last_lux=$lux
+ }
+ 
++last_lux=""
+ tick
+ 
+ if (( once )); then
+   exit 0
+ fi
+ 
++# Hold an idle read-only pipe fd so read -t sleeps without forking /usr/bin/sleep.
++exec {nap_fd}<> <(:)
++
+ while true; do
+-  sleep "$POLL_SECONDS"
+-  als_path=$(find_als || true)
+-  kbd_path=$(find_kbd || true)
+-  [[ -n $als_path && -n $kbd_path ]] || continue
+-  device=$(basename "$kbd_path")
+-  max=$(<"$kbd_path/max_brightness")
+-  [[ $max =~ ^[1-9][0-9]*$ ]] || continue
++  read -r -t "$POLL_SECONDS" -u "$nap_fd" || :
++  if [[ ! -r $als_path || ! -r $kbd_path/max_brightness ]]; then
++    als_path=$(find_als || true)
++    kbd_path=$(find_kbd || true)
++    [[ -n $als_path && -n $kbd_path ]] || continue
++    device=${kbd_path##*/}
++    IFS= read -r max <"$kbd_path/max_brightness" 2>/dev/null || continue
++    [[ $max =~ ^[1-9][0-9]*$ ]] || continue
++  fi
+   tick
+ done
+diff --git a/omarchy-mac/bin/omarchy-mac-brightness-auto b/omarchy-mac/bin/omarchy-mac-brightness-auto
+old mode 100644
+new mode 100755
+index d147a4b..e3c9b6c
+--- a/omarchy-mac/bin/omarchy-mac-brightness-auto
++++ b/omarchy-mac/bin/omarchy-mac-brightness-auto
+@@ -213,9 +213,16 @@ init_fx
+ # Hold an idle read-only pipe fd so read -t sleeps without forking /usr/bin/sleep.
+ exec {nap_fd}<> <(:)
+ 
++steady_ticks=0
++steady_poll=$POLL_SECONDS
++if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 3 )); then
++  steady_poll=3
++fi
+ smoothed=""
+ smoothed_fx=""
++prev_lux=""
+ while :; do
++  did_change=0
+   if [[ ! -e $off_file ]] && ! stock_active; then
+     IFS= read -r lux <"$dir/in_illuminance_input" 2>/dev/null || lux=""
+     IFS= read -r raw <"$backlight_root/$BACKLIGHT/brightness" 2>/dev/null || raw=""
+@@ -237,12 +244,16 @@ while :; do
+         lux_fx=$FX
+         if [[ -z $smoothed_fx ]]; then
+           smoothed_fx=$lux_fx
++          did_change=1
+         else
++          old_sfx=$smoothed_fx
+           smoothed_fx=$(( (smoothed_fx * (10000 - smooth_w) + lux_fx * smooth_w + 5000) / 10000 ))
++          (( smoothed_fx != old_sfx )) && did_change=1
+         fi
+         fmt_fx4 "$smoothed_fx" smoothed
+         # A level we did not write is the user's: it rescales the curve for this room.
+         if [[ $last =~ ^[0-9]+$ ]] && (( raw > 10#$last + 1 || raw < 10#$last - 1 )); then
++          did_change=1
+           base=$(target_nits "$smoothed" 1)
+           scale=$(awk -v r="$raw" -v m="$max" -v hi="$MAX_NITS" -v b="$base" 'BEGIN {
+             s = (r * hi / m) / b; if (s < 0.1) s = 0.1; if (s > 10) s = 10; printf "%.4f\n", s }')
+@@ -262,16 +273,19 @@ while :; do
+           lim_min=$(( max * 200 ))
+           lim=$(( lim_p > lim_min ? lim_p : lim_min ))
+           if (( diff * 100 * max_nits_int > lim )); then
++            did_change=1
+             for (( i = 1; i <= RAMP_STEPS; i++ )); do
+               step_v=$(( raw + ((want - raw) * i + (want >= raw ? RAMP_STEPS / 2 : -RAMP_STEPS / 2)) / RAMP_STEPS ))
+               write_raw "$step_v" || break
+               (( i < RAMP_STEPS )) && [[ $step_sleep != 0 ]] && read -r -t "$step_sleep" -u "$nap_fd" || :
+             done
+           elif [[ -z $last ]]; then
++            did_change=1
+             echo "$raw" >"$state_file"
+           fi
+         fi
+       elif [[ $lux =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
++        did_change=1
+         smoothed=$(awk -v o="${smoothed:-$lux}" -v n="$lux" -v w="$SMOOTHING" 'BEGIN { printf "%.4f\n", o * (1 - w) + n * w }')
+         smoothed_fx=""
+         if [[ $last =~ ^[0-9]+$ ]] && (( raw > 10#$last + 1 || raw < 10#$last - 1 )); then
+@@ -293,8 +307,18 @@ while :; do
+           fi
+         fi
+       fi
++      [[ $lux != "$prev_lux" ]] && did_change=1
++      prev_lux=$lux
+     fi
+   fi
+   [[ -n $once ]] && exit 0
+-  read -r -t "$POLL_SECONDS" -u "$nap_fd" || :
++  if (( did_change )); then
++    steady_ticks=0
++    sleep_s=$POLL_SECONDS
++  else
++    (( steady_ticks < 10 )) && (( steady_ticks++ ))
++    sleep_s=$(( steady_ticks >= 10 ))
++    (( sleep_s )) && sleep_s=$steady_poll || sleep_s=$POLL_SECONDS
++  fi
++  read -r -t "$sleep_s" -u "$nap_fd" || :
+ done
+diff --git a/omarchy-mac/bin/omarchy-mac-truetone b/omarchy-mac/bin/omarchy-mac-truetone
+old mode 100644
+new mode 100755
+index 3afa357..ae599c2
+--- a/omarchy-mac/bin/omarchy-mac-truetone
++++ b/omarchy-mac/bin/omarchy-mac-truetone
+@@ -186,12 +186,19 @@ steady_room_ok() {
+ # Hold an idle read-only pipe fd so read -t sleeps without forking /usr/bin/sleep.
+ exec {nap_fd}<> <(:)
+ last_room=""
++steady_ticks=0
++steady_poll=$POLL_SECONDS
++if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 3 )); then
++  steady_poll=3
++fi
+ 
+ while :; do
++  did_change=0
+   if ! panel_on; then
+     last_room=""
+   elif [[ -e $off_file ]]; then
+     if [[ $cx != "$REFERENCE_X" || $cy != "$REFERENCE_Y" ]]; then
++      did_change=1
+       far "$cx" "$cy" "$REFERENCE_X" "$REFERENCE_Y" && move_to "$REFERENCE_X" "$REFERENCE_Y"
+       last_room=""
+     fi
+@@ -203,6 +210,7 @@ while :; do
+     if [[ -n $last_room && ${room%.*} == "$last_room" ]] && steady_room_ok "$lux" "$room"; then
+       :
+     elif [[ -n $lux && -n $room ]] && awk -v l="$lux" -v m="$MIN_LUX" -v r="$room" 'BEGIN { exit !(l >= m && r > 0) }'; then
++      did_change=1
+       read -r tx ty < <(room_white "${room%.*}")
+       far "$cx" "$cy" "$tx" "$ty" && move_to "$tx" "$ty"
+       last_room=${room%.*}
+@@ -211,5 +219,12 @@ while :; do
+     fi
+   fi
+   [[ -n $once ]] && exit 0
+-  read -r -t "$POLL_SECONDS" -u "$nap_fd" || :
++  if (( did_change )); then
++    steady_ticks=0
++    sleep_s=$POLL_SECONDS
++  else
++    (( steady_ticks < 10 )) && (( steady_ticks++ ))
++    (( steady_ticks >= 10 )) && sleep_s=$steady_poll || sleep_s=$POLL_SECONDS
++  fi
++  read -r -t "$sleep_s" -u "$nap_fd" || :
+ done
+diff --git a/omarchy-mac/vendor/sysctl.d/60-omarchy-mac-idle.conf b/omarchy-mac/vendor/sysctl.d/60-omarchy-mac-idle.conf
+new file mode 100644
+index 0000000..b84f338
+--- /dev/null
++++ b/omarchy-mac/vendor/sysctl.d/60-omarchy-mac-idle.conf
+@@ -0,0 +1,4 @@
++# Reduce periodic idle timer wakeups on Apple Silicon Macs without
++# disabling virtual memory accounting or softlockup detection.
++vm.stat_interval = 10
++kernel.watchdog_thresh = 30
+-- 
+2.55.0
+

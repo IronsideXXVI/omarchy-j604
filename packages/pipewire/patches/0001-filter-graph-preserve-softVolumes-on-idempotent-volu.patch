@@ -1,0 +1,356 @@
+From 2983ffe878de5eef0ec78af0dbe5bc433b527882 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 15:28:51 -0600
+Subject: [PATCH] filter-graph: preserve softVolumes on idempotent volume sets
+ and emit props_changed
+
+When a filter-graph configures input/output volume control ports
+(capture.volumes / playback.volumes) and a client sets SPA_PROP_channelVolumes
+to the same value already cached in vol->volumes (for example an idempotent
+wpctl set-volume), audioconvert clears have_soft_volume because the incoming
+Props pod omits SPA_PROP_softVolumes, causing audioconvert to apply
+channelVolumes on top of the graph's volume control port (double attenuation).
+Because impl_set_props() only appended SPA_PROP_softVolumes when do_volume was
+true, the double attenuation persisted until volume changed to a different
+value.
+
+In addition, impl_set_props() discarded the return value of sync_volume(),
+leaving changed == 0 when only SPA_PROP_channelVolumes or SPA_PROP_mute
+changed, so spa_filter_graph_emit_props_changed() was never emitted and
+clients inspecting SPA_PARAM_Props (such as pw-dump) saw stale control values.
+
+Always include softVolumes/softMute in the applied Props pod whenever the
+graph owns volume ports (vol->n_ports != 0 && (do_volume || vol->n_volumes > 0)),
+and accumulate sync_volume()'s return value into changed. Add a unit test
+covering idempotent channelVolumes, mute/zero/full-scale transitions, and
+props_changed emission.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ spa/plugins/filter-graph/filter-graph.c |   5 +-
+ test/meson.build                        |   9 +
+ test/test-filter-graph.c                | 269 ++++++++++++++++++++++++
+ 3 files changed, 281 insertions(+), 2 deletions(-)
+ create mode 100644 test/test-filter-graph.c
+
+diff --git a/spa/plugins/filter-graph/filter-graph.c b/spa/plugins/filter-graph/filter-graph.c
+index 17f9f89..6785ac1 100644
+--- a/spa/plugins/filter-graph/filter-graph.c
++++ b/spa/plugins/filter-graph/filter-graph.c
+@@ -822,7 +822,7 @@ static int impl_set_props(void *object, enum spa_direction direction, const stru
+ 			break;
+ 		}
+ 	}
+-	if (do_volume && vol->n_ports != 0) {
++	if (vol->n_ports != 0 && (do_volume || vol->n_volumes > 0)) {
+ 		uint32_t i;
+ 
+ 		for (i = 0; i < vol->n_volumes; i++)
+@@ -831,7 +831,8 @@ static int impl_set_props(void *object, enum spa_direction direction, const stru
+ 		soft_mute = vol->mute;
+ 		have_soft_mute = true;
+ 
+-		sync_volume(graph, vol);
++		if (do_volume)
++			changed += sync_volume(graph, vol);
+ 	}
+ 	if (have_soft_mute) {
+ 		spa_pod_builder_prop(&b.b, SPA_PROP_softMute, 0);
+diff --git a/test/meson.build b/test/meson.build
+index 5e38db3..17c1533 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -107,6 +107,15 @@ test('test-support',
+                dependencies: [spa_dep, systemd_dep, spa_support_dep, spa_journal_dep],
+                link_with: [pwtest_lib])
+ )
++
++test('test-filter-graph',
++    executable('test-filter-graph',
++               'test-filter-graph.c',
++               include_directories: pwtest_inc,
++               dependencies: [spa_dep, spa_support_dep, mathlib],
++               link_with: [pwtest_lib]),
++    env: ['SPA_PLUGIN_DIR=@0@'.format(spa_dep.get_variable('plugindir'))]
++)
+ endif
+ test('test-spa',
+     executable('test-spa',
+diff --git a/test/test-filter-graph.c b/test/test-filter-graph.c
+new file mode 100644
+index 0000000..2a99a5a
+--- /dev/null
++++ b/test/test-filter-graph.c
+@@ -0,0 +1,269 @@
++/* PipeWire */
++/* SPDX-FileCopyrightText: Copyright © 2026 Dylan Ironside */
++/* SPDX-License-Identifier: MIT */
++
++#include <math.h>
++#include <string.h>
++
++#include <spa/filter-graph/filter-graph.h>
++#include <spa/param/param.h>
++#include <spa/param/props.h>
++#include <spa/pod/builder.h>
++#include <spa/pod/iter.h>
++#include <spa/pod/parser.h>
++#include <spa/utils/names.h>
++#include <spa/utils/string.h>
++
++#include <pipewire/impl.h>
++#include <pipewire/pipewire.h>
++
++#include "pwtest.h"
++
++struct test_state {
++	int apply_count;
++	int props_changed_count;
++	bool got_soft_volumes;
++	uint32_t n_soft_volumes;
++	float soft_volumes[8];
++	bool got_soft_mute;
++	bool soft_mute;
++};
++
++static void on_apply_props(void *data, enum spa_direction direction, const struct spa_pod *props)
++{
++	struct test_state *st = data;
++	const struct spa_pod_prop *prop;
++	struct spa_pod_object *obj = (struct spa_pod_object *)props;
++
++	st->apply_count++;
++	st->got_soft_volumes = false;
++	st->n_soft_volumes = 0;
++	st->got_soft_mute = false;
++	st->soft_mute = false;
++
++	SPA_POD_OBJECT_FOREACH(obj, prop) {
++		switch (prop->key) {
++		case SPA_PROP_softVolumes:
++			st->n_soft_volumes = spa_pod_copy_array(&prop->value,
++					SPA_TYPE_Float, st->soft_volumes,
++					SPA_N_ELEMENTS(st->soft_volumes));
++			st->got_soft_volumes = st->n_soft_volumes > 0;
++			break;
++		case SPA_PROP_softMute:
++			if (spa_pod_get_bool(&prop->value, &st->soft_mute) == 0)
++				st->got_soft_mute = true;
++			break;
++		default:
++			break;
++		}
++	}
++}
++
++static void on_props_changed(void *data, enum spa_direction direction)
++{
++	struct test_state *st = data;
++	st->props_changed_count++;
++}
++
++static const struct spa_filter_graph_events test_events = {
++	SPA_VERSION_FILTER_GRAPH_EVENTS,
++	.apply_props = on_apply_props,
++	.props_changed = on_props_changed,
++};
++
++static bool get_control_float(struct spa_filter_graph *graph, const char *target, float *out)
++{
++	uint8_t buf[4096];
++	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
++	struct spa_pod *pod = NULL;
++	const struct spa_pod_prop *prop;
++	struct spa_pod_object *obj;
++
++	if (spa_filter_graph_get_props(graph, &b, &pod) != 1 || pod == NULL)
++		return false;
++
++	obj = (struct spa_pod_object *)pod;
++	SPA_POD_OBJECT_FOREACH(obj, prop) {
++		struct spa_pod_parser prs;
++		struct spa_pod_frame f;
++		if (prop->key != SPA_PROP_params)
++			continue;
++		spa_pod_parser_pod(&prs, &prop->value);
++		if (spa_pod_parser_push_struct(&prs, &f) < 0)
++			continue;
++		while (true) {
++			const char *name;
++			float v;
++			if (spa_pod_parser_get_string(&prs, &name) < 0)
++				break;
++			if (spa_pod_parser_get_float(&prs, &v) >= 0) {
++				if (spa_streq(name, target)) {
++					*out = v;
++					return true;
++				}
++			} else {
++				struct spa_pod *skip;
++				if (spa_pod_parser_get_pod(&prs, &skip) < 0)
++					break;
++			}
++		}
++	}
++	return false;
++}
++
++static void send_channel_volumes(struct spa_filter_graph *graph, float vl, float vr)
++{
++	uint8_t buf[256];
++	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
++	float vols[2] = { vl, vr };
++	struct spa_pod *pod;
++
++	pod = spa_pod_builder_add_object(&b,
++			SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
++			SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, vols));
++	spa_filter_graph_set_props(graph, SPA_DIRECTION_INPUT, pod);
++}
++
++static void send_mute(struct spa_filter_graph *graph, bool mute)
++{
++	uint8_t buf[256];
++	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
++	struct spa_pod *pod;
++
++	pod = spa_pod_builder_add_object(&b,
++			SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
++			SPA_PROP_mute, SPA_POD_Bool(mute));
++	spa_filter_graph_set_props(graph, SPA_DIRECTION_INPUT, pod);
++}
++
++PWTEST(filter_graph_volume_idempotent_soft_volumes)
++{
++	struct pw_main_loop *loop;
++	struct pw_context *context;
++	struct pw_properties *props;
++	struct spa_handle *handle;
++	struct spa_filter_graph *graph;
++	struct spa_hook listener;
++	struct test_state st = { 0 };
++	void *iface = NULL;
++	float gl = 999.0f, gr = 999.0f;
++	int res;
++
++	static const char graph_json[] =
++		"{"
++		"  \"nodes\": ["
++		"    { \"type\": \"builtin\", \"label\": \"mixer\", \"name\": \"ell\" },"
++		"    { \"type\": \"builtin\", \"label\": \"mixer\", \"name\": \"elr\" }"
++		"  ],"
++		"  \"inputs\": [ \"ell:In 1\", \"elr:In 1\" ],"
++		"  \"outputs\": [ \"ell:Out\", \"elr:Out\" ],"
++		"  \"capture.volumes\": ["
++		"    { \"control\": \"ell:Gain 1\", \"min\": -10.0, \"max\": 0.0, \"scale\": \"cubic\" },"
++		"    { \"control\": \"elr:Gain 1\", \"min\": -10.0, \"max\": 0.0, \"scale\": \"cubic\" }"
++		"  ]"
++		"}";
++
++	pw_init(0, NULL);
++
++	loop = pw_main_loop_new(NULL);
++	pwtest_ptr_notnull(loop);
++
++	context = pw_context_new(pw_main_loop_get_loop(loop), NULL, 0);
++	pwtest_ptr_notnull(context);
++
++	props = pw_properties_new(
++			SPA_KEY_LIBRARY_NAME, "filter-graph/libspa-filter-graph",
++			"clock.quantum-limit", "8192",
++			"filter.graph", graph_json,
++			"filter-graph.n_inputs", "2",
++			"filter-graph.n_outputs", "2",
++			NULL);
++	pwtest_ptr_notnull(props);
++
++	handle = pw_context_load_spa_handle(context, "filter.graph", &props->dict);
++	pwtest_ptr_notnull(handle);
++
++	res = spa_handle_get_interface(handle, SPA_TYPE_INTERFACE_FilterGraph, &iface);
++	pwtest_int_ge(res, 0);
++	pwtest_ptr_notnull(iface);
++	graph = iface;
++
++	spa_filter_graph_add_listener(graph, &listener, &test_events, &st);
++
++	/* 1. Initial 50% cubic volume (0.125): must emit softVolumes=[1,1] and props_changed (-5.0) */
++	send_channel_volumes(graph, 0.125f, 0.125f);
++	pwtest_int_eq(st.apply_count, 1);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_int_eq(st.n_soft_volumes, 2U);
++	pwtest_double_eq(st.soft_volumes[0], 1.0);
++	pwtest_double_eq(st.soft_volumes[1], 1.0);
++	pwtest_bool_true(st.got_soft_mute);
++	pwtest_bool_false(st.soft_mute);
++	pwtest_int_eq(st.props_changed_count, 1);
++	pwtest_bool_true(get_control_float(graph, "ell:Gain 1", &gl));
++	pwtest_bool_true(get_control_float(graph, "elr:Gain 1", &gr));
++	pwtest_bool_true(fabsf(gl - (-5.0f)) < 1e-4f);
++	pwtest_bool_true(fabsf(gr - (-5.0f)) < 1e-4f);
++
++	/* 2. Idempotent 50% cubic volume: MUST still emit softVolumes=[1,1] so audioconvert
++	 * does not clear have_soft_volume and double-attenuate by -18.06 dB! */
++	send_channel_volumes(graph, 0.125f, 0.125f);
++	pwtest_int_eq(st.apply_count, 2);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_int_eq(st.n_soft_volumes, 2U);
++	pwtest_double_eq(st.soft_volumes[0], 1.0);
++	pwtest_double_eq(st.soft_volumes[1], 1.0);
++	pwtest_bool_true(st.got_soft_mute);
++	pwtest_bool_false(st.soft_mute);
++	pwtest_int_eq(st.props_changed_count, 1);
++
++	/* 3. Zero volume: softVolumes=[0,0], controls at min (-10.0), props_changed emitted */
++	send_channel_volumes(graph, 0.0f, 0.0f);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_double_eq(st.soft_volumes[0], 0.0);
++	pwtest_double_eq(st.soft_volumes[1], 0.0);
++	pwtest_int_eq(st.props_changed_count, 2);
++	pwtest_bool_true(get_control_float(graph, "ell:Gain 1", &gl));
++	pwtest_bool_true(fabsf(gl - (-10.0f)) < 1e-4f);
++
++	/* 4. 100% volume: softVolumes=[1,1], controls at max (0.0), props_changed emitted */
++	send_channel_volumes(graph, 1.0f, 1.0f);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_double_eq(st.soft_volumes[0], 1.0);
++	pwtest_double_eq(st.soft_volumes[1], 1.0);
++	pwtest_int_eq(st.props_changed_count, 3);
++	pwtest_bool_true(get_control_float(graph, "ell:Gain 1", &gl));
++	pwtest_bool_true(fabsf(gl - 0.0f) < 1e-4f);
++
++	/* 5. Mute & unmute: softMute tracks mute, softVolumes=[0,0] then [1,1] */
++	send_mute(graph, true);
++	pwtest_bool_true(st.got_soft_mute);
++	pwtest_bool_true(st.soft_mute);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_double_eq(st.soft_volumes[0], 0.0);
++	pwtest_double_eq(st.soft_volumes[1], 0.0);
++	pwtest_int_eq(st.props_changed_count, 4);
++
++	send_mute(graph, false);
++	pwtest_bool_true(st.got_soft_mute);
++	pwtest_bool_false(st.soft_mute);
++	pwtest_bool_true(st.got_soft_volumes);
++	pwtest_double_eq(st.soft_volumes[0], 1.0);
++	pwtest_double_eq(st.soft_volumes[1], 1.0);
++	pwtest_int_eq(st.props_changed_count, 5);
++
++	spa_hook_remove(&listener);
++	pw_unload_spa_handle(handle);
++	pw_properties_free(props);
++	pw_context_destroy(context);
++	pw_main_loop_destroy(loop);
++	pw_deinit();
++
++	return PWTEST_PASS;
++}
++
++PWTEST_SUITE(filter_graph)
++{
++	pwtest_add(filter_graph_volume_idempotent_soft_volumes, PWTEST_NOARG);
++	return PWTEST_PASS;
++}
+-- 
+2.55.0
+

@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 08:07:39 -0600
+Subject: [PATCH 1023/1034] drm/apple: m4: settle BLM before entering idle
+ cache on static transitions
+
+On M4 mini-LED panels with enableBLMSloper=1, BLMPowergateEnable=1, and
+PCCStabilityThreshold=9, UPBlock_PCC2DBlm_v5 requires at least 9 active
+swaps after a frame transition to finish ramping down dark zones to full
+power-gating. When an application displays a single static dark/black
+frame (0 fps), idle_cache_ms (1000 ms) currently parks the DCP in PDC
+replay after just 1 swap, freezing the mini-LED backlight mid-decay
+(~357 mW instead of ~280 mW).
+
+Add a 0644 module parameter idle_blm_settle_swaps (default 12, max 60,
+0 disables for A/B testing) that arms up to idle_blm_settle_swaps
+standing-frame swaps at 50 ms intervals (20 Hz, safely above the 24 Hz
+ProMotion floor) inside iomfb_m4_idle_cache_work() before calling
+dcp_m4_idle_cache_enter() on the internal panel:
+
+- Reset dcp->idle_blm_rem on each internal client flip in
+  iomfb_m4_present() (sync and async paths), adding zero work while the
+  client is actively flipping.
+- Re-present a stack copy of dcp->active_frame under dcp->lock via
+  iomfb_m4_swap() only while healthy, scanning out a referenced
+  dcp->active_fb, outside HDR/EDR, and with no in-flight async swap or
+  re-armed idle_cache timer.
+- Cancel idle_cache cleanly on DPMS blank, shutdown, suspend, and
+  firmware sleep (cancel_delayed_work_sync outside dcp->lock plus
+  idle_blm_rem reset and non-blocking cancel under dcp->lock), and
+  expose cumulative settle swaps as blm_swaps= in iomfb_m4 debugfs.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c | 133 +++++++++++++++++++++++++++----
+ 1 file changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index cf7f4c7a9..35faa271a 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -108,6 +108,26 @@ module_param_cb(idle_cache_ms, &idle_cache_ms_ops, &idle_cache_ms, 0644);
+ MODULE_PARM_DESC(idle_cache_ms,
+ 		 "J713: cache a static frame after this many ms without a flip (0: never, at most 60000; applies from the next swap)");
+ 
++#define DCP_M4_IDLE_BLM_STEP_MS		50
++#define DCP_M4_IDLE_BLM_SETTLE_MAX	60
++
++static unsigned int idle_blm_settle_swaps = 12;
++
++static int idle_blm_settle_swaps_set(const char *val, const struct kernel_param *kp)
++{
++	return param_set_uint_minmax(val, kp, 0, DCP_M4_IDLE_BLM_SETTLE_MAX);
++}
++
++static const struct kernel_param_ops idle_blm_settle_swaps_ops = {
++	.set = idle_blm_settle_swaps_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(idle_blm_settle_swaps, &idle_blm_settle_swaps_ops,
++		&idle_blm_settle_swaps, 0644);
++MODULE_PARM_DESC(idle_blm_settle_swaps,
++		 "Internal panel: standing-frame swaps before entering idle cache so BLM/PCC settles after static transitions (0: off, default 12, max 60)");
++
+ /*
+  * The mini-LED backlight's Adaptive Headroom mode: DCP RuntimeProperty 171
+  * ("BLMAHMode" in the 25G83 firmware's property table), set from the AP with
+@@ -856,6 +876,9 @@ struct iomfb_m4 {
+ 	struct thermal_cooling_device *xdr_cdev;
+ 	u32 xdr_asked, xdr_last_us;
+ 	struct delayed_work idle_cache;
++	/* Standing-frame swaps remaining before idle_cache enters (dcp->lock) */
++	unsigned int idle_blm_rem;
++	u64 idle_blm_swaps;
+ 	/* Sends blm_ah_mode; blm_gen is the blm_ah_gen it last handled. */
+ 	struct delayed_work blm_work;
+ 	int blm_gen;
+@@ -6087,17 +6110,6 @@ static void iomfb_m4_blm_work(struct work_struct *work)
+ 	mutex_unlock(&dcp->lock);
+ }
+ 
+-static void iomfb_m4_idle_cache_work(struct work_struct *work)
+-{
+-	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, idle_cache);
+-
+-	mutex_lock(&dcp->lock);
+-	/* An RPC failure has already failed the session. */
+-	if (!READ_ONCE(dcp->owner->quiescing) && dcp->runtime && READ_ONCE(idle_cache_ms))
+-		dcp_m4_idle_cache_enter(dcp);
+-	mutex_unlock(&dcp->lock);
+-}
+-
+ /* dcp->lock is the single owner of swaps, active descriptors and brightness. */
+ /* The raised SDR ceiling in nits, 0 while panel_boost_nits leaves it off. */
+ static u32 iomfb_m4_boost_ceiling(struct iomfb_m4 *dcp)
+@@ -6296,6 +6308,76 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 	return ret;
+ }
+ 
++/*
++ * Under dcp->lock: before parking the internal panel in the idle cache after a
++ * client flip, re-present the standing frame up to idle_blm_settle_swaps times
++ * so the DCP's BLM/PCC2D sloper (PCCStabilityThreshold=9) finishes decaying
++ * instead of freezing mid-ramp in PDC replay. Returns true while settling (or
++ * on swap error), so the caller defers idle-cache entry.
++ */
++static bool dcp_m4_idle_blm_settle(struct iomfb_m4 *dcp)
++{
++	struct dcp_m4_runtime *r = dcp->runtime;
++	unsigned int limit = READ_ONCE(idle_blm_settle_swaps);
++	struct dcp_m4_frame frame;
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	if (!limit || !dcp->idle_blm_rem) {
++		dcp->idle_blm_rem = 0;
++		return false;
++	}
++	if (dcp->external || r->idle_unavailable || dcp->powered_off || dcp->display_off ||
++	    dcp->gated || !dcp->active_fb || !dcp->active_frame.dva || dcp->lost_fb ||
++	    r->idle_state || r->idle_fences || dcp->active_frame.pq || dcp->edr.hm) {
++		dcp->idle_blm_rem = 0;
++		return false;
++	}
++	frame = dcp->active_frame;
++	ret = dcp_m4_runtime_live(r);
++	if (ret) {
++		dcp->idle_blm_rem = 0;
++		return true;
++	}
++	ret = iomfb_m4_swap(dcp, &frame);
++	if (ret) {
++		dcp->idle_blm_rem = 0;
++		if (!r->int_given_up)
++			dcp_m4_failed(dcp, ret);
++		return true;
++	}
++	dcp->idle_blm_swaps++;
++	if (dcp->idle_blm_rem > limit)
++		dcp->idle_blm_rem = limit;
++	dcp->idle_blm_rem--;
++	if (!READ_ONCE(dcp->owner->quiescing) && READ_ONCE(idle_cache_ms))
++		mod_delayed_work(r->wq, &dcp->idle_cache,
++				 msecs_to_jiffies(DCP_M4_IDLE_BLM_STEP_MS));
++	return true;
++}
++
++static void iomfb_m4_idle_cache_work(struct work_struct *work)
++{
++	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, idle_cache);
++
++	mutex_lock(&dcp->lock);
++	/* An RPC failure has already failed the session. */
++	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime || !READ_ONCE(idle_cache_ms) ||
++	    delayed_work_pending(&dcp->idle_cache))
++		goto out;
++	if (dcp->runtime->int_fl.open) {
++		if (!dcp->powered_off && !dcp->display_off && !dcp->gated &&
++		    !READ_ONCE(dcp->error))
++			mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache,
++					 msecs_to_jiffies(DCP_M4_IDLE_BLM_STEP_MS));
++		goto out;
++	}
++	if (!dcp_m4_idle_blm_settle(dcp))
++		dcp_m4_idle_cache_enter(dcp);
++out:
++	mutex_unlock(&dcp->lock);
++}
++
+ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		     dma_addr_t dva, size_t mapped)
+ {
+@@ -6371,8 +6453,11 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		else if (r->prec_count)
+ 			r->prec[(r->prec_count - 1) % DCP_M4_PREC_N].ret_cnt =
+ 				__arch_counter_get_cntpct();
+-		if (!ret)
++		if (!ret) {
++			if (!dcp->external)
++				dcp->idle_blm_rem = READ_ONCE(idle_blm_settle_swaps);
+ 			iomfb_m4_idle_cache_kick(dcp);
++		}
+ 		mutex_unlock(&dcp->lock);
+ 		return ret ?: 1;
+ 	}
+@@ -6419,6 +6504,8 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 			p->ret_cnt = p->flip_cnt;
+ 		}
+ 	}
++	if (!dcp->external)
++		dcp->idle_blm_rem = READ_ONCE(idle_blm_settle_swaps);
+ 	iomfb_m4_idle_cache_kick(dcp);
+ out:
+ 	mutex_unlock(&dcp->lock);
+@@ -6439,10 +6526,13 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 
+ 	if (!dcp || !dcp->runtime)
+ 		return -ENODEV;
++	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	/* Already blanked and powered down: nothing to swap or power down */
+ 	if (!ret && dcp->display_off && !dcp->active_frame.dva) {
++		dcp->idle_blm_rem = 0;
++		cancel_delayed_work(&dcp->idle_cache);
+ 		mutex_unlock(&dcp->lock);
+ 		return 0;
+ 	}
+@@ -6459,6 +6549,8 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 		dcp->extra_fb = NULL;
+ 		dcp->active_unshown = false;
+ 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
++		dcp->idle_blm_rem = 0;
++		cancel_delayed_work(&dcp->idle_cache);
+ 		dcp->blanks++;
+ 		/*
+ 		 * Nothing is scanned out until the next frame: power the display
+@@ -9231,6 +9323,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
+ 	if (!dcp || !dcp->runtime)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dcp->gate_work);
++	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
+ 	/* Also the startup surface, shown before the first frame */
+ 	if (dcp->active_fb || dcp->lost_fb || dcp->active_frame.dva) {
+@@ -9255,6 +9348,10 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
+ 		if (!ret)
+ 			dcp->powered_off = true;
+ 	}
++	if (!ret) {
++		dcp->idle_blm_rem = 0;
++		cancel_delayed_work(&dcp->idle_cache);
++	}
+ 	mutex_unlock(&dcp->lock);
+ 	return ret;
+ }
+@@ -9310,6 +9407,8 @@ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ 		dcp->extra_fb = NULL;
+ 		dcp->active_unshown = false;
+ 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
++		dcp->idle_blm_rem = 0;
++		cancel_delayed_work(&dcp->idle_cache);
+ 	}
+ 	if (!ret && !dcp->display_off) {
+ 		step = "power-down";
+@@ -9422,6 +9521,7 @@ int iomfb_m4_suspend_firmware(struct apple_dcp *owner)
+ 	if (dcp->external)
+ 		return iomfb_m4_ext_suspend_firmware(dcp);
+ 	cancel_delayed_work_sync(&dcp->gate_work);
++	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
+ 	/* A quarantined session that can power down cleanly sleeps as a healthy one. */
+ 	iomfb_m4_recover_auto(dcp);
+@@ -9447,6 +9547,10 @@ int iomfb_m4_suspend_firmware(struct apple_dcp *owner)
+ 		if (ret)
+ 			verdict = DCP_M4_FW_SLEEP_PMP_REFUSED;
+ 	}
++	if (verdict == DCP_M4_FW_SLEEP_OK) {
++		dcp->idle_blm_rem = 0;
++		cancel_delayed_work(&dcp->idle_cache);
++	}
+ 	mutex_unlock(&dcp->lock);
+ 	if (verdict == DCP_M4_FW_SLEEP_PMP_REFUSED) {
+ 		dev_err(dcp->dev, "%s (%d): refusing the sleep\n",
+@@ -9751,9 +9855,10 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   r->pace_over_hist[3], r->pace_over_hist[4], r->pace_over_hist[5]);
+ 	}
+ 	if (r)
+-		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu\n",
++		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu\n",
+ 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
+-			   r->idle_fences, r->idle_registered, r->idle_entries);
++			   r->idle_fences, r->idle_registered, r->idle_entries,
++			   dcp->idle_blm_swaps);
+ 	if (!dcp->external)
+ 		seq_printf(s, "idle_rtp enabled=%c applied=%u sent=%llu ok=%llu err=%llu last_err=%u:%#x\n",
+ 			   READ_ONCE(panel_idle_rtp) ? 'Y' : 'N', dcp->idle_rtp_applied,

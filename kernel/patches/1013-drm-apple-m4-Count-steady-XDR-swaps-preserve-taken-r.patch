@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 1 Dec 2026 00:50:28 -0600
+Subject: [PATCH 1013/1034] drm/apple: m4: Count steady XDR swaps, preserve
+ taken rungs, enable panel_xdr_top
+
+Steady HDR and boosted SDR swaps omit unchanged brightness and EDR words
+from the A407 record because the firmware holds the standing panel level
+across them. Report the standing panel level to the XDR guard on every
+non-blank lit swap, treat trying - 1 as completing the rung, keep
+already-taken levels across panel_xdr_top changes, clear xdr_budget.run
+when thermal_top is 0, and default panel_xdr_top to Y now that 1600-nit
+ramp and peak-time bounding are verified on J604 silicon.
+
+DCP_M4_XDR_PEAK_REST_MS in drivers/gpu/drm/apple/dcp-m4-xdr.h remains a
+single parameterized constant for final rest-interval calibration.
+---
+ drivers/gpu/drm/apple/dcp-m4-edr-test.c |  35 +++++++
+ drivers/gpu/drm/apple/dcp-m4-edr.h      |  12 +++
+ drivers/gpu/drm/apple/dcp-m4-xdr-test.c | 130 ++++++++++++++++++++++++
+ drivers/gpu/drm/apple/dcp-m4-xdr.h      |  37 ++++++-
+ drivers/gpu/drm/apple/iomfb_m4.c        |  63 +++++++++---
+ 5 files changed, 261 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-edr-test.c b/drivers/gpu/drm/apple/dcp-m4-edr-test.c
+index b900ae53a..62bdc51ea 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-edr-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-edr-test.c
+@@ -418,6 +418,40 @@ static void xdr_hold_follows_the_bound(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, w.hm, hm);
+ }
+ 
++/* Steady swaps leave words out, while the standing EDR panel level remains. */
++static void edr_standing_level(struct kunit *test)
++{
++	const struct dcp_m4_xdr_sdr v = { .hm = 1200, .used = 1200 };
++	struct dcp_m4_edr_state st = {};
++	struct dcp_m4_edr_words w = {};
++	u64 next;
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 0U);
++	/* Steady SDR under panel_xdr_always: no active EDR headroom. */
++	KUNIT_EXPECT_TRUE(test, dcp_m4_xdr_step(&st, false, false, 140, 800, J604_CEILING,
++						&v, 100, &next, &w));
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 0U);
++	/* HDR settles at 800 nit cap (hm 5714, level 799); next swap omits words. */
++	for (unsigned int i = 0; i < 100; i++)
++		if (!dcp_m4_xdr_step(&st, true, false, 140, 800, J604_CEILING,
++				     &v, 200 + i, &next, &w))
++			break;
++	KUNIT_EXPECT_FALSE(test, dcp_m4_xdr_step(&st, true, false, 140, 800, J604_CEILING,
++						 &v, 500, &next, &w));
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 799U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 0), 0U);
++	/* SDR hold keeps the standing level until the ramp finishes. */
++	KUNIT_EXPECT_TRUE(test, dcp_m4_xdr_step(&st, false, false, 140, 800, J604_CEILING,
++						&v, 1000, &next, &w));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_xdr_step(&st, false, false, 140, 800, J604_CEILING,
++						 &v, 2000, &next, &w));
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 799U);
++	KUNIT_EXPECT_TRUE(test, dcp_m4_xdr_step(&st, false, false, 140, 800, J604_CEILING,
++						&v, 1000 + DCP_M4_XDR_HOLD_MS +
++						DCP_M4_XDR_RAMP_MS, &next, &w));
++	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 0U);
++}
++
+ static struct kunit_case m4_edr_cases[] = {
+ 	KUNIT_CASE(xdr_macos_words_and_ramp),
+ 	KUNIT_CASE(edr_binary64),
+@@ -434,6 +468,7 @@ static struct kunit_case m4_edr_cases[] = {
+ 	KUNIT_CASE(boost_scales_the_user_level),
+ 	KUNIT_CASE(xdr_sdr_hdr_sdr),
+ 	KUNIT_CASE(xdr_hold_follows_the_bound),
++	KUNIT_CASE(edr_standing_level),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-edr.h b/drivers/gpu/drm/apple/dcp-m4-edr.h
+index 028450391..dd026a760 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-edr.h
++++ b/drivers/gpu/drm/apple/dcp-m4-edr.h
+@@ -323,6 +323,18 @@ static inline bool dcp_m4_xdr_step(struct dcp_m4_edr_state *st, bool hdr, bool c
+ 	return true;
+ }
+ 
++/*
++ * The standing EDR panel level in nits (0 when no EDR headroom is active).
++ * Steady swaps leave the unchanged EDR words out of the swap record, so the
++ * firmware keeps this level across them.
++ */
++static inline u32 dcp_m4_edr_level(const struct dcp_m4_edr_state *st, u32 sdr)
++{
++	if (!sdr || !st->hm)
++		return 0;
++	return min_t(u64, (u64)sdr * st->hm / DCP_EDR_UNITY, DCP_M4_EDR_MAX_NITS);
++}
++
+ /*
+  * The panel level with a raised SDR ceiling (bright surroundings): the user's
+  * full scale @user_max shows @ceiling nits, the rest in proportion.
+diff --git a/drivers/gpu/drm/apple/dcp-m4-xdr-test.c b/drivers/gpu/drm/apple/dcp-m4-xdr-test.c
+index 971d61312..f5adfd604 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-xdr-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-xdr-test.c
+@@ -722,6 +722,133 @@ static void xdr_budget_with_the_guard(struct kunit *test)
+ 						    &next)), 800U);
+ }
+ 
++/*
++ * One nit short of the rung (floor rounding of sdr x hm / 1000) completes the
++ * rung; two nits short keeps the lower level asked for.
++ */
++static void xdr_rounding_one_nit_short(struct kunit *test)
++{
++	struct dcp_m4_xdr x;
++
++	j604_peak(&x);
++	KUNIT_EXPECT_EQ(test, taken(&x, 799, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, x.taken, 800U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 1000U);
++	KUNIT_EXPECT_EQ(test, taken(&x, 999, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, x.taken, 1000U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 1200U);
++	KUNIT_EXPECT_EQ(test, taken(&x, 1199, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, taken(&x, 1400, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, taken(&x, 1599, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, x.taken, PEAK);
++	/* Two nits short: treated as the actual lower level asked for. */
++	j604(&x);
++	KUNIT_EXPECT_EQ(test, taken(&x, 798, DCP_M4_XDR_GOOD_SWAPS), 1U);
++	KUNIT_EXPECT_EQ(test, x.taken, 798U);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 998U);
++}
++
++/*
++ * panel_xdr_top preserves what the firmware has already taken on this boot:
++ * raising top ramps from taken, lowering top caps immediately, and rearm
++ * still starts over from the user maximum.
++ */
++static void xdr_retop_preserves_taken(struct kunit *test)
++{
++	struct dcp_m4_xdr x;
++
++	j604(&x);
++	taken(&x, 800, DCP_M4_XDR_GOOD_SWAPS);
++	taken(&x, TOP, DCP_M4_XDR_GOOD_SWAPS);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, x.taken, TOP);
++	/* Raise top to 1600: taken stays 1000, first new rung is 1200. */
++	dcp_m4_xdr_retop(&x, PEAK, TOP, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_RAMP);
++	KUNIT_EXPECT_EQ(test, x.taken, TOP);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 1200U);
++	/* Climb 1200 -> 1400 -> 1600 to trusted. */
++	taken(&x, 1200, DCP_M4_XDR_GOOD_SWAPS);
++	taken(&x, 1400, DCP_M4_XDR_GOOD_SWAPS);
++	taken(&x, PEAK, DCP_M4_XDR_GOOD_SWAPS);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), PEAK);
++	/* Lower top back to 1000: capped at 1000 immediately, thermal state 1 at 900. */
++	dcp_m4_xdr_retop(&x, TOP, 0, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), TOP);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_limit(&x, 0), TOP);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_limit(&x, 1), 900U);
++	/* Raise back to 1600: already proven on this boot. */
++	dcp_m4_xdr_retop(&x, PEAK, TOP, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), PEAK);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_limit(&x, 1), 900U);
++	/* Explicit rearm (panel_xdr written) still starts over from user_max. */
++	dcp_m4_xdr_rearm(&x, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_RAMP);
++	KUNIT_EXPECT_EQ(test, x.taken, USER);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 800U);
++	/* Refused at 1400 (taken 1200), then lowered to 1000: capped at 1000. */
++	taken(&x, 800, DCP_M4_XDR_GOOD_SWAPS);
++	taken(&x, 1000, DCP_M4_XDR_GOOD_SWAPS);
++	taken(&x, 1200, DCP_M4_XDR_GOOD_SWAPS);
++	dcp_m4_xdr_swap(&x, 1400, false, true, FAST);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_REFUSED);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 1200U);
++	dcp_m4_xdr_retop(&x, TOP, 0, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), TOP);
++}
++
++/*
++ * End-to-end J604 steady HDR at 140 nits SDR white: steady swaps report the
++ * standing EDR level, climbing 600 -> 1000 cleanly (hm 7142) and, once
++ * panel_xdr_top raises top to 1600, climbing 1000 -> 1600 cleanly (hm 11428).
++ */
++static void xdr_edr_steady_climbs_to_1600(struct kunit *test)
++{
++	const struct dcp_m4_xdr_sdr v = { .hm = DCP_M4_XDR_SDR_HM, .used = DCP_M4_XDR_SDR_USED };
++	const u32 ceiling = dcp_edr_ceiling(16U << 16), sdr = 140;
++	struct dcp_m4_xdr x;
++	struct dcp_m4_edr_state edr = { .cll = PEAK };
++	struct dcp_m4_edr_words w;
++	u64 next;
++	unsigned int i;
++
++	j604(&x);
++	for (i = 0; i < 200; i++) {
++		u32 limit = dcp_m4_xdr_limit(&x, 0), asked = sdr;
++
++		if (dcp_m4_xdr_step(&edr, true, false, sdr, min(PEAK, limit), ceiling,
++				    &v, i * 16ULL, &next, &w))
++			asked = max(asked, w.nits);
++		asked = max(asked, dcp_m4_edr_level(&edr, sdr));
++		dcp_m4_xdr_swap(&x, asked, true, true, FAST);
++	}
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, x.taken, TOP);
++	KUNIT_EXPECT_EQ(test, edr.hm, 7142U);
++
++	/* Raise top to 1600 while staying in steady HDR: climbs 1200 -> 1400 -> 1600. */
++	dcp_m4_xdr_retop(&x, PEAK, TOP, true);
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_RAMP);
++	KUNIT_EXPECT_EQ(test, dcp_m4_xdr_cap(&x), 1200U);
++	for (i = 0; i < 200; i++) {
++		u32 limit = dcp_m4_xdr_limit(&x, 0), asked = sdr;
++
++		if (dcp_m4_xdr_step(&edr, true, false, sdr, min(PEAK, limit), ceiling,
++				    &v, 4000 + i * 16ULL, &next, &w))
++			asked = max(asked, w.nits);
++		asked = max(asked, dcp_m4_edr_level(&edr, sdr));
++		dcp_m4_xdr_swap(&x, asked, true, true, FAST);
++	}
++	KUNIT_EXPECT_EQ(test, x.state, DCP_M4_XDR_TRUSTED);
++	KUNIT_EXPECT_EQ(test, x.taken, PEAK);
++	KUNIT_EXPECT_EQ(test, edr.hm, 11428U);
++}
++
+ static struct kunit_case m4_xdr_cases[] = {
+ 	KUNIT_CASE(xdr_off),
+ 	KUNIT_CASE(xdr_climbs_the_ladder),
+@@ -755,6 +882,9 @@ static struct kunit_case m4_xdr_cases[] = {
+ 	KUNIT_CASE(xdr_budget_still_hdr_frame_winds_down),
+ 	KUNIT_CASE(xdr_budget_short_gaps_keep_the_run),
+ 	KUNIT_CASE(xdr_budget_with_the_guard),
++	KUNIT_CASE(xdr_rounding_one_nit_short),
++	KUNIT_CASE(xdr_retop_preserves_taken),
++	KUNIT_CASE(xdr_edr_steady_climbs_to_1600),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-xdr.h b/drivers/gpu/drm/apple/dcp-m4-xdr.h
+index ae1d9a2c4..eabf3989d 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-xdr.h
++++ b/drivers/gpu/drm/apple/dcp-m4-xdr.h
+@@ -133,21 +133,42 @@ static inline void dcp_m4_xdr_init_top(struct dcp_m4_xdr *x, u32 user_max, u32 t
+ 	x->thermal_top = thermal_top;
+ }
+ 
+-/* Start over with a new top (panel_xdr_top written): what the D590 says stays known. */
++/*
++ * Change the top (panel_xdr_top written): keep what the firmware has already
++ * taken on this boot and what the D590 has shown.  Lowering the top caps at
++ * the new top immediately; raising it above the level taken ramps rung by
++ * rung from there.
++ */
+ static inline void dcp_m4_xdr_retop(struct dcp_m4_xdr *x, u32 top, u32 thermal_top, bool on)
+ {
++	u32 taken = max(x->taken, x->user_max);
+ 	bool shown_seen = x->shown_seen;
+ 	u32 reverts = x->reverts;
+ 
+ 	dcp_m4_xdr_init_top(x, x->user_max, top, thermal_top, x->min_cap, on);
+ 	x->shown_seen = shown_seen;
+ 	x->reverts = reverts;
++	if (!on || top <= x->user_max)
++		return;
++	x->taken = taken;
++	if (x->taken >= x->top) {
++		x->trying = 0;
++		x->state = DCP_M4_XDR_TRUSTED;
++	} else {
++		x->trying = min(x->top, x->taken + DCP_M4_XDR_STEP_NITS);
++		x->state = DCP_M4_XDR_RAMP;
++	}
+ }
+ 
+ /* Start over (panel_xdr written): what the D590 says stays known. */
+ static inline void dcp_m4_xdr_rearm(struct dcp_m4_xdr *x, bool on)
+ {
+-	dcp_m4_xdr_retop(x, x->top, x->thermal_top, on);
++	bool shown_seen = x->shown_seen;
++	u32 reverts = x->reverts;
++
++	dcp_m4_xdr_init_top(x, x->user_max, x->top, x->thermal_top, x->min_cap, on);
++	x->shown_seen = shown_seen;
++	x->reverts = reverts;
+ }
+ 
+ /* The highest panel level a swap may ask for, before thermal mitigation. */
+@@ -158,8 +179,10 @@ static inline u32 dcp_m4_xdr_cap(const struct dcp_m4_xdr *x)
+ 		return x->trying;
+ 	case DCP_M4_XDR_TRUSTED:
+ 		return x->top;
++	case DCP_M4_XDR_REFUSED:
++		return min(x->taken, max(x->top, x->user_max));
+ 	default:
+-		return x->taken;
++		return x->user_max;
+ 	}
+ }
+ 
+@@ -232,7 +255,13 @@ static inline bool dcp_m4_xdr_swap(struct dcp_m4_xdr *x, u32 level, bool ok,
+ 	x->best = max(x->best, level);
+ 	if (++x->good < DCP_M4_XDR_GOOD_SWAPS)
+ 		return false;
+-	x->taken = x->best;
++	/*
++	 * EDR headroom (x1000) and panel nits both round down, so swaps at a
++	 * rung ask for trying or trying - 1 nits (for SDR white <= 1000).
++	 * Treat trying - 1 as having taken the rung so the ladder neither
++	 * drifts by one nit per rung nor stalls one nit below top.
++	 */
++	x->taken = x->best + 1 == x->trying ? x->trying : x->best;
+ 	x->good = 0;
+ 	x->best = 0;
+ 	if (x->taken >= x->top) {
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 8e68ad45f..bd52dfe55 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -597,11 +597,28 @@ static const struct kernel_param_ops panel_xdr_ops = {
+ 
+ module_param_cb(panel_xdr, &panel_xdr_ops, &panel_xdr, 0644);
+ 
+-/* Bumps panel_xdr_gen too: the guard starts over with the new top. */
+-static bool panel_xdr_top;
+-module_param_cb(panel_xdr_top, &panel_xdr_ops, &panel_xdr_top, 0644);
++/* Bumps panel_xdr_top_gen: updates the top while keeping levels already taken. */
++static bool panel_xdr_top = true;
++static atomic_t panel_xdr_top_gen = ATOMIC_INIT(0);
++
++static int panel_xdr_top_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (!ret)
++		atomic_inc(&panel_xdr_top_gen);
++	return ret;
++}
++
++static const struct kernel_param_ops panel_xdr_top_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = panel_xdr_top_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(panel_xdr_top, &panel_xdr_top_ops, &panel_xdr_top, 0644);
+ MODULE_PARM_DESC(panel_xdr_top,
+-		 "J604: the top of the XDR guard (panel_xdr) for EDR highlights: 0 the ADT aurora maximum (default), 1 the ADT panel peak (lmax-product); the raised SDR ceiling stays at the aurora maximum, the ladder, the refusal and the thermal caps are unchanged (a write starts over)");
++		 "J604: the top of the XDR guard (panel_xdr) for EDR highlights: 0 the ADT aurora maximum, 1 the ADT panel peak (lmax-product, default); the raised SDR ceiling stays at the aurora maximum, the ladder, the refusal and the thermal caps are unchanged (a write keeps levels already taken)");
+ MODULE_PARM_DESC(panel_xdr,
+ 		 "J604: ask the internal panel for levels above the user maximum (EDR highlights, a raised SDR ceiling) only as far as its firmware has been seen to take them, climbing to the ADT aurora maximum; a level not taken goes back at once to the last one taken, and a probe the firmware refuses or leaves without its D590 is given up with the session kept (default: on; off holds every level at the user maximum; a write starts over)");
+ 
+@@ -770,7 +787,7 @@ struct iomfb_m4 {
+ 	 */
+ 	struct dcp_m4_xdr xdr;
+ 	struct dcp_m4_xdr_budget xdr_budget;
+-	int xdr_gen;
++	int xdr_gen, xdr_top_gen;
+ 	bool xdr_ready;
+ 	bool xdr_budget_due;	/* the peak budget winds down: re-present */
+ 	u32 thermal_min_cap, thermal_max, thermal_state;
+@@ -5921,10 +5938,11 @@ static u32 iomfb_m4_xdr_top(struct iomfb_m4 *dcp)
+ 	return dcp->boost_max;
+ }
+ 
+-/* Under dcp->lock: (re)start the guard when panel_xdr(_top) was written or the ADT read. */
++/* Under dcp->lock: (re)start or retop the guard when panel_xdr(_top) was written or the ADT read. */
+ static void iomfb_m4_xdr_sync(struct iomfb_m4 *dcp)
+ {
+ 	int gen = atomic_read(&panel_xdr_gen);
++	int top_gen = atomic_read(&panel_xdr_top_gen);
+ 	u32 top = iomfb_m4_xdr_top(dcp);
+ 	/* Above the aurora maximum the thermal caps still step down from it. */
+ 	u32 thermal_top = top == dcp->boost_max ? 0 : dcp->boost_max;
+@@ -5932,21 +5950,29 @@ static void iomfb_m4_xdr_sync(struct iomfb_m4 *dcp)
+ 		    (dcp->xdr.thermal_top ?: dcp->xdr.top) == dcp->boost_max;
+ 	bool same = kept && dcp->xdr.top == top && dcp->xdr.thermal_top == thermal_top;
+ 
+-	if (same && dcp->xdr_gen == gen)
++	if (same && dcp->xdr_gen == gen && dcp->xdr_top_gen == top_gen)
+ 		return;
+-	if (kept)
+-		dcp_m4_xdr_retop(&dcp->xdr, top, thermal_top, READ_ONCE(panel_xdr));
+-	else
++	if (!kept) {
+ 		dcp_m4_xdr_init_top(&dcp->xdr, dcp_m4_pf->brightness_max, top, thermal_top,
+ 				    dcp->thermal_min_cap, READ_ONCE(panel_xdr));
++	} else if (dcp->xdr_gen != gen) {
++		dcp->xdr.top = top;
++		dcp->xdr.thermal_top = thermal_top;
++		dcp_m4_xdr_rearm(&dcp->xdr, READ_ONCE(panel_xdr));
++	} else {
++		dcp_m4_xdr_retop(&dcp->xdr, top, thermal_top, READ_ONCE(panel_xdr));
++	}
++	if (!dcp->xdr.thermal_top)
++		dcp->xdr_budget.run = false;
+ 	dcp->xdr_gen = gen;
++	dcp->xdr_top_gen = top_gen;
+ 	dcp->xdr_ready = true;
+ 	if (!dcp->xdr.thermal_top)
+-		dev_info(dcp->dev, "XDR guard %s: user maximum %u, aurora maximum %u, first rung %u, thermal minimum %u nits (panel_xdr)\n",
++		dev_info(dcp->dev, "XDR guard %s: user maximum %u, aurora maximum %u, cap %u, thermal minimum %u nits (panel_xdr)\n",
+ 			 dcp_m4_xdr_state_name(dcp->xdr.state), dcp->xdr.user_max, dcp->xdr.top,
+ 			 dcp_m4_xdr_cap(&dcp->xdr), dcp->xdr.min_cap);
+ 	else
+-		dev_info(dcp->dev, "XDR guard %s: user maximum %u, top the panel peak %u for EDR, thermal caps from the aurora maximum %u, first rung %u, thermal minimum %u nits (panel_xdr, panel_xdr_top)\n",
++		dev_info(dcp->dev, "XDR guard %s: user maximum %u, top the panel peak %u for EDR, thermal caps from the aurora maximum %u, cap %u, thermal minimum %u nits (panel_xdr, panel_xdr_top)\n",
+ 			 dcp_m4_xdr_state_name(dcp->xdr.state), dcp->xdr.user_max, dcp->xdr.top,
+ 			 dcp->xdr.thermal_top, dcp_m4_xdr_cap(&dcp->xdr), dcp->xdr.min_cap);
+ }
+@@ -6005,6 +6031,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 						     frame && (frame->pq || frame->hlg),
+ 						     dcp->xdr.top, dcp->xdr.thermal_top,
+ 						     now_ms, &budget_ms));
++	else
++		dcp->xdr_budget.run = false;
+ 	dcp->xdr_budget_due = budget_ms;
+ 	if (ceiling > limit)
+ 		ceiling = limit > dcp_m4_pf->brightness_max ? limit : 0;
+@@ -6030,6 +6058,17 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 		dcp->runtime->edr = &words;
+ 		asked = max(asked, words.nits);
+ 	}
++	/*
++	 * Steady swaps omit unchanged brightness and EDR words while the
++	 * firmware holds the standing panel level; report that standing level
++	 * to the XDR guard so steady HDR/boost swaps climb the ladder and
++	 * remain probed during ramp.
++	 */
++	if (frame && sdr) {
++		asked = max(asked, sdr);
++		if (dcp->edr_capable)
++			asked = max(asked, dcp_m4_edr_level(&dcp->edr, sdr));
++	}
+ 	if (!frame)
+ 		dcp->edr.restart = true;
+ 	/* The hold and ramp go on with no client present: re-present then. */

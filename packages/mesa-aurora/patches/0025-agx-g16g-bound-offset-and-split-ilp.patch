@@ -1,0 +1,811 @@
+From 94bd7ef28c85be180eb48cf9bb6123258fc2415a Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 30 Nov 2026 23:14:28 -0600
+Subject: [PATCH] hk,agx: avoid non-power-of-two bound_offset amul splits,
+ split G16G load ILP, and add partial occupancy LICM
+
+Three compiler improvements for Apple M4 (G16G / AGX3B) compute workloads:
+
+1. hk_shader.c (bound_offset): only descend into nir_op_amul and iadd(amul, const)
+   when the stride is a power-of-two <= 16 that can fold into device_load's
+   hardware shift. Non-power-of-two struct strides (e.g. 144B block_q4_K, 210B
+   block_q6_K) cannot fold into hardware shift and previously duplicated imad
+   and split one bounds select into two.
+
+2. agx_pressure_schedule.c: above 104 halfregs, AGX3B occupancy steps are 8 to
+   24 halfregs wide (112, 128, 136, 144, 160, 184), so requiring 16 halfregs
+   of headroom below step_top disabled device_load ILP across entire steps.
+   Use step-width-aware margins above 104 (8 on 8-wide steps for neutral
+   hoisting, 4 on wider steps), schedule G16G device_load ILP (windows 3/2/1)
+   and matmad local_load ILP (windows 6/4/3/2/1) in separate passes so their
+   windows and forward pressure caps do not interfere, and prioritize earlier
+   in-flight load ordinals over downstream memory-ordered consumers.
+
+3. agx_nir_opt_licm.c: replace all-or-nothing hoisting in
+   agx_nir_opt_licm_occupancy with connected-component partial LICM ordered by
+   instructions-saved per net live-register half (accounting for loop-external
+   values dead after loop exit and skipping dead defs), keeping a register
+   allocation safety margin below each loop's occupancy step.
+
+Update G16G schedule and occupancy-LICM unit tests to cover the new boundaries,
+split device/local load blocks, and partial bucket-preserving hoisting.
+---
+ src/asahi/compiler/agx_nir_opt_licm.c         | 406 +++++++++++++++++-
+ src/asahi/compiler/agx_pressure_schedule.c    |  98 +++--
+ .../compiler/test/test-m5-copy-schedule.cpp   |  60 ++-
+ .../test/test-shared-byte-offsets.cpp         |  54 +++
+ src/asahi/vulkan/hk_shader.c                  |  36 +-
+ 5 files changed, 615 insertions(+), 39 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_nir_opt_licm.c b/src/asahi/compiler/agx_nir_opt_licm.c
+index 44a92f7..d8f0af5 100644
+--- a/src/asahi/compiler/agx_nir_opt_licm.c
++++ b/src/asahi/compiler/agx_nir_opt_licm.c
+@@ -427,14 +427,410 @@ agx_nir_opt_licm(nir_shader *shader, unsigned budget)
+    return agx_nir_opt_licm_impl(shader, budget, NULL, false);
+ }
+ 
++struct licm_comp {
++   unsigned root;
++   unsigned instrs;
++   unsigned live_out;
++   unsigned killed_in;
++   int net_cost;
++};
++
++static unsigned
++uf_find(unsigned *parent, unsigned x)
++{
++   while (parent[x] != x) {
++      parent[x] = parent[parent[x]];
++      x = parent[x];
++   }
++   return x;
++}
++
++static void
++uf_union(unsigned *parent, unsigned a, unsigned b)
++{
++   unsigned ra = uf_find(parent, a);
++   unsigned rb = uf_find(parent, b);
++   if (ra != rb)
++      parent[rb] = ra;
++}
++
++static bool
++is_const_or_undef(const nir_instr *instr)
++{
++   return instr->type == nir_instr_type_load_const ||
++          instr->type == nir_instr_type_undef;
++}
++
++struct uf_merge_ctx {
++   struct licm_estimate *est;
++   unsigned *parent;
++   unsigned def_idx;
++};
++
++static bool
++uf_merge_src(nir_src *src, void *data)
++{
++   struct uf_merge_ctx *m = data;
++   unsigned s = src->ssa->index;
++   if (BITSET_TEST(m->est->invariant, s) &&
++       !is_const_or_undef(nir_def_instr(src->ssa)))
++      uf_union(m->parent, m->def_idx, s);
++   return true;
++}
++
++struct ext_kill_ctx {
++   struct licm_estimate *est;
++   unsigned *parent;
++   unsigned comp_root;
++   nir_loop *loop;
++   nir_block *exit;
++   unsigned preheader_idx;
++   BITSET_WORD *seen_ext;
++   unsigned killed_in;
++};
++
++static bool
++check_ext_killed(nir_src *src, void *data)
++{
++   struct ext_kill_ctx *k = data;
++   nir_def *def = src->ssa;
++   if (nir_def_block(def)->index > k->preheader_idx)
++      return true;
++   if (k->est->halves[def->index] == 0)
++      return true;
++   if (BITSET_TEST(k->seen_ext, def->index))
++      return true;
++   BITSET_SET(k->seen_ext, def->index);
++
++   /* If def is still live after the loop exits (e.g. epilogue store), hoisting
++    * its in-loop uses does not remove it from the loop's live set. */
++   if (u_sparse_bitset_test(&k->exit->live_in, def->index))
++      return true;
++
++   /* If every in-loop use of def belongs to this component, hoisting this
++    * component frees def from the loop's live-in set. */
++   bool only_this_comp = true;
++   nir_foreach_use_including_if(use, def) {
++      if (!block_in_loop(nir_src_get_block(use), k->loop))
++         continue;
++      if (nir_src_is_if(use)) {
++         only_this_comp = false;
++         break;
++      }
++      nir_def *user = nir_instr_def(nir_src_use_instr(use));
++      if (!user || !BITSET_TEST(k->est->invariant, user->index) ||
++          is_const_or_undef(nir_def_instr(user)) ||
++          uf_find(k->parent, user->index) != k->comp_root) {
++         only_this_comp = false;
++         break;
++      }
++   }
++   if (only_this_comp)
++      k->killed_in += k->est->halves[def->index];
++   return true;
++}
++
++static int
++cmp_licm_comp(const void *pa, const void *pb)
++{
++   const struct licm_comp *a = pa;
++   const struct licm_comp *b = pb;
++
++   /* Free or register-reducing components always come first. */
++   bool a_free = a->net_cost <= 0;
++   bool b_free = b->net_cost <= 0;
++   if (a_free != b_free)
++      return a_free ? -1 : 1;
++
++   if (a_free) {
++      if (a->net_cost != b->net_cost)
++         return a->net_cost < b->net_cost ? -1 : 1;
++      if (a->instrs != b->instrs)
++         return a->instrs > b->instrs ? -1 : 1;
++      return a->root < b->root ? -1 : (a->root > b->root ? 1 : 0);
++   }
++
++   /* Positive net cost: highest instructions-saved per halfreg first. */
++   uint64_t lhs = (uint64_t)a->instrs * (uint64_t)b->net_cost;
++   uint64_t rhs = (uint64_t)b->instrs * (uint64_t)a->net_cost;
++   if (lhs != rhs)
++      return lhs > rhs ? -1 : 1;
++   if (a->net_cost != b->net_cost)
++      return a->net_cost < b->net_cost ? -1 : 1;
++   if (a->instrs != b->instrs)
++      return a->instrs > b->instrs ? -1 : 1;
++   return a->root < b->root ? -1 : (a->root > b->root ? 1 : 0);
++}
++
++struct hoist_const_ctx {
++   nir_loop *loop;
++   nir_block *preheader;
++   unsigned preheader_idx;
++};
++
++static bool
++hoist_const_src(nir_src *src, void *data)
++{
++   struct hoist_const_ctx *hc = data;
++   nir_instr *instr = nir_def_instr(src->ssa);
++   if (is_const_or_undef(instr) &&
++       instr->block->index > hc->preheader_idx &&
++       block_in_loop(instr->block, hc->loop)) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(hc->preheader, instr);
++   }
++   return true;
++}
++
++static bool
++partial_licm_loop(struct licm_estimate *est, unsigned ssa_alloc,
++                  nir_loop *loop, unsigned budget,
++                  nir_opt_licm_filter_cb filter)
++{
++   if (!loop_hoists(loop))
++      return false;
++
++   struct invariance inv = {est, loop};
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *exit = nir_loop_successor_block(loop);
++   unsigned preheader_idx = preheader->index;
++
++   memset(est->invariant, 0, BITSET_BYTES(ssa_alloc));
++   unsigned nr_inv = 0;
++
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      bool dom = nir_block_dominates(block, exit);
++      if (!dom)
++         continue;
++
++      nir_foreach_instr(instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (!def || !instr_invariant(instr, &inv))
++            continue;
++         if (is_const_or_undef(instr) || !filter || filter(instr, loop, dom)) {
++            BITSET_SET(est->invariant, def->index);
++            if (!is_const_or_undef(instr))
++               nr_inv++;
++         }
++      }
++   }
++
++   if (nr_inv == 0)
++      return false;
++
++   void *tmp = ralloc_context(est->mem_ctx);
++   unsigned *parent = ralloc_array(tmp, unsigned, ssa_alloc);
++   int *root_to_comp = ralloc_array(tmp, int, ssa_alloc);
++   BITSET_WORD *hoist_set = rzalloc_array(tmp, BITSET_WORD,
++                                          BITSET_WORDS(ssa_alloc));
++   BITSET_WORD *seen_ext = rzalloc_array(tmp, BITSET_WORD,
++                                         BITSET_WORDS(ssa_alloc));
++
++   for (unsigned i = 0; i < ssa_alloc; i++) {
++      parent[i] = i;
++      root_to_comp[i] = -1;
++   }
++
++   /* Partition non-const/non-undef hoistable defs into connected components. */
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (!def || !BITSET_TEST(est->invariant, def->index) ||
++             is_const_or_undef(instr))
++            continue;
++         struct uf_merge_ctx m = {est, parent, def->index};
++         nir_foreach_src(instr, uf_merge_src, &m);
++      }
++   }
++
++   struct licm_comp *comps = rzalloc_array(tmp, struct licm_comp, nr_inv);
++   unsigned nr_comps = 0;
++
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (!def || !BITSET_TEST(est->invariant, def->index) ||
++             is_const_or_undef(instr))
++            continue;
++         unsigned r = uf_find(parent, def->index);
++         int cid = root_to_comp[r];
++         if (cid < 0) {
++            cid = nr_comps++;
++            root_to_comp[r] = cid;
++            comps[cid].root = r;
++         }
++         comps[cid].instrs++;
++
++         nir_foreach_use_including_if(use, def) {
++            if (use_stays_in_loop(est, use, loop)) {
++               comps[cid].live_out += est->halves[def->index];
++               break;
++            }
++         }
++      }
++   }
++
++   /* Account for loop-external values used exclusively by each component. */
++   for (unsigned c = 0; c < nr_comps; c++) {
++      memset(seen_ext, 0, BITSET_BYTES(ssa_alloc));
++      struct ext_kill_ctx k = {
++         .est = est,
++         .parent = parent,
++         .comp_root = comps[c].root,
++         .loop = loop,
++         .exit = exit,
++         .preheader_idx = preheader_idx,
++         .seen_ext = seen_ext,
++         .killed_in = 0,
++      };
++      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++         nir_foreach_instr(instr, block) {
++            nir_def *def = nir_instr_def(instr);
++            if (!def || !BITSET_TEST(est->invariant, def->index) ||
++                is_const_or_undef(instr))
++               continue;
++            if (uf_find(parent, def->index) == comps[c].root)
++               nir_foreach_src(instr, check_ext_killed, &k);
++         }
++      }
++      comps[c].killed_in = k.killed_in;
++      comps[c].net_cost = (int)comps[c].live_out - (int)comps[c].killed_in;
++   }
++
++   qsort(comps, nr_comps, sizeof(*comps), cmp_licm_comp);
++
++   unsigned peak = loop_peak(est, loop);
++   unsigned occ_cap = peak <= 256
++                         ? agx_occupancy_for_register_count(peak).max_registers
++                         : budget;
++   /* Above 104 halfregs, vector alignment and post-NIR lowering add up to
++    * ~16-20 halfregs at RA; keep a wider margin so partial LICM never pushes
++    * a high-pressure loop across an occupancy cliff (e.g. 136 -> 144). */
++   unsigned occ_margin = occ_cap <= 104 ? 8 : 20;
++   unsigned occ_budget = occ_cap > occ_margin ? occ_cap - occ_margin : 0;
++   unsigned eff_budget = MIN2(budget, occ_budget);
++
++   int added = 0;
++   bool any_selected = false;
++   for (unsigned c = 0; c < nr_comps; c++) {
++      if (comps[c].live_out == 0)
++         continue;
++      if (comps[c].net_cost <= 0 ||
++          (int)peak + added + comps[c].net_cost <= (int)eff_budget) {
++         BITSET_SET(hoist_set, comps[c].root);
++         added += comps[c].net_cost;
++         any_selected = true;
++      }
++   }
++
++   bool progress = false;
++   if (any_selected) {
++      struct hoist_const_ctx hc = {loop, preheader, preheader_idx};
++      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++         nir_foreach_instr_safe(instr, block) {
++            nir_def *def = nir_instr_def(instr);
++            if (!def || !BITSET_TEST(est->invariant, def->index) ||
++                is_const_or_undef(instr))
++               continue;
++            if (!BITSET_TEST(hoist_set, uf_find(parent, def->index)))
++               continue;
++            nir_foreach_src(instr, hoist_const_src, &hc);
++            nir_instr_remove(instr);
++            nir_instr_insert_after_block(preheader, instr);
++            progress = true;
++         }
++      }
++   }
++
++   ralloc_free(tmp);
++   return progress;
++}
++
++static bool
++partial_licm_cf_list(nir_function_impl *impl, struct licm_estimate *est,
++                     struct exec_list *list, unsigned budget,
++                     nir_opt_licm_filter_cb filter)
++{
++   bool progress = false;
++
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         progress |= partial_licm_cf_list(impl, est, &nif->then_list, budget,
++                                          filter);
++         progress |= partial_licm_cf_list(impl, est, &nif->else_list, budget,
++                                          filter);
++         break;
++      }
++
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         bool inner = partial_licm_cf_list(impl, est, &loop->body, budget,
++                                           filter);
++         if (inner) {
++            nir_progress(true, impl, nir_metadata_control_flow);
++            nir_metadata_require(impl, nir_metadata_block_index |
++                                          nir_metadata_dominance |
++                                          nir_metadata_live_defs);
++            progress = true;
++         }
++         if (partial_licm_loop(est, impl->ssa_alloc, loop, budget, filter)) {
++            nir_progress(true, impl, nir_metadata_control_flow);
++            nir_metadata_require(impl, nir_metadata_block_index |
++                                          nir_metadata_dominance |
++                                          nir_metadata_live_defs);
++            progress = true;
++         }
++         break;
++      }
++
++      default:
++         break;
++      }
++   }
++
++   return progress;
++}
++
+ /*
+- * Occupancy-preserving LICM: skips per-access constant shared-memory offsets
+- * and caps each loop's hoist budget to stay within its existing occupancy
+- * bucket.
++ * Occupancy-preserving partial LICM: skips per-access constant shared-memory
++ * offsets and hoists connected components of loop-invariant instructions in
++ * benefit-per-halfreg order while keeping each loop within its occupancy step.
+  */
+ bool
+ agx_nir_opt_licm_occupancy(nir_shader *shader, unsigned budget)
+ {
+-   return agx_nir_opt_licm_impl(shader, budget, licm_skip_shared_const_offset,
+-                                true);
++   if (shader_has_terminate(shader))
++      return false;
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, shader) {
++      nir_metadata_require(impl, nir_metadata_block_index |
++                                    nir_metadata_dominance |
++                                    nir_metadata_live_defs);
++
++      void *mem_ctx = ralloc_context(NULL);
++      struct licm_estimate est = {
++         .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
++         .invariant =
++            rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc)),
++         .mem_ctx = mem_ctx,
++      };
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block)
++            nir_foreach_def(instr, record_halves, &est);
++      }
++
++      bool impl_progress = partial_licm_cf_list(
++         impl, &est, &impl->body, budget, licm_skip_shared_const_offset);
++      ralloc_free(mem_ctx);
++
++      if (!impl_progress)
++         nir_no_progress(impl);
++      progress |= impl_progress;
++   }
++
++   return progress;
+ }
+diff --git a/src/asahi/compiler/agx_pressure_schedule.c b/src/asahi/compiler/agx_pressure_schedule.c
+index 6938a68..ee6d5ea 100644
+--- a/src/asahi/compiler/agx_pressure_schedule.c
++++ b/src/asahi/compiler/agx_pressure_schedule.c
+@@ -946,7 +946,13 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
+                hoist_samples;
+             const bool hoist_i = first_sample[i] < window;
+             const bool hoist_b = first_sample[best] < window;
+-            better = hoist_i != hoist_b ? hoist_i : i < (unsigned)best;
++            if (hoist_i != hoist_b)
++               better = hoist_i;
++            else if (hoist_i && in_flight &&
++                     first_sample[i] != first_sample[best])
++               better = first_sample[i] < first_sample[best];
++            else
++               better = i < (unsigned)best;
+          } else
+             better = t < best_t || (t == best_t && height[i] > height[best]);
+          if (better) {
+@@ -1299,8 +1305,26 @@ agx_ilp_m5_device_load_cap(int program_peak)
+    return step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
+ }
+ 
+-/* Same occupancy-step headroom rule for G16G (AGX3B), capped at AGX3B's
+- * 192-halfreg file instead of AGX3C's 256-halfreg file. */
++static int
++agx_ilp_g16g_step_margin(int step_top)
++{
++   /* AGX3B occupancy steps of width <= 8 (112, 136, 144) have too little
++    * headroom for extra register growth without risking an occupancy drop at
++    * RA; keep the full 8-half margin there (allowing only pressure-neutral
++    * hoisting), and use a 4-half margin on wider steps above 104 (128, 160,
++    * 184). */
++   if (step_top <= 104 || step_top == 112 || step_top == 136 || step_top == 144)
++      return AGX_ILP_M5_OCCUPANCY_MARGIN;
++   return 4;
++}
++
++/* Occupancy-step cap for G16G (AGX3B, 192-halfreg file).
++ * Above 104 halfregs, AGX3B occupancy steps are 8 to 24 halfregs wide
++ * (112, 128, 136, 144, 160, 184), so requiring 16 halfregs of headroom below
++ * step_top would disable device_load ILP across entire steps. Keep the 16-half
++ * headroom rule inside the 104-halfreg bucket, and above 104 allow up to
++ * step_top - margin (with exact per-block pressure verification still guarding
++ * against crossing step_top). */
+ int
+ agx_ilp_g16g_device_load_cap(int program_peak)
+ {
+@@ -1309,11 +1333,17 @@ agx_ilp_g16g_device_load_cap(int program_peak)
+ 
+    const int step_top =
+       agx_occupancy_for_register_count(program_peak).max_registers;
+-   if (program_peak + AGX_ILP_M5_LOAD_HEADROOM > step_top ||
+-       step_top >= AGX3B_NUM_REGS)
++   if (step_top >= AGX3B_NUM_REGS)
+       return 0;
+ 
+-   return step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
++   if (step_top <= 104) {
++      if (program_peak + AGX_ILP_M5_LOAD_HEADROOM > step_top)
++         return 0;
++      return step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
++   }
++
++   const int cap = step_top - agx_ilp_g16g_step_margin(step_top);
++   return cap >= program_peak ? cap : program_peak;
+ }
+ 
+ /* Absolute peak register pressure of a block in source order, in halves:
+@@ -1493,9 +1523,9 @@ agx_ilp_schedule(agx_context *ctx)
+          if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= AGX3B_NUM_REGS) {
+             const signed step_top =
+                agx_occupancy_for_register_count(program_peak).max_registers;
+-            g16g_occupancy_cap = step_top > AGX_ILP_M5_OCCUPANCY_MARGIN
+-                                    ? step_top - AGX_ILP_M5_OCCUPANCY_MARGIN
+-                                    : 0;
++            const signed occ_margin = agx_ilp_g16g_step_margin(step_top);
++            g16g_occupancy_cap = step_top > occ_margin ? step_top - occ_margin
++                                                       : 0;
+             g16g_load_cap = agx_ilp_g16g_device_load_cap(program_peak);
+          }
+       }
+@@ -1573,23 +1603,43 @@ agx_ilp_schedule(agx_context *ctx)
+          const bool hoist_dev = dev_loads >= 2 && g16g_load_cap > 0;
+          const bool hoist_loc = loc_loads >= AGX_ILP_FS_MIN_SAMPLES;
+          if (hoist_dev || hoist_loc) {
+-            const signed peak = ilp_block_peak(ctx, block, size16, memctx);
+-            const signed cap_limit = hoist_dev ? g16g_load_cap
+-                                               : g16g_occupancy_cap;
+-            const signed load_growth =
+-               cap_limit > peak ? cap_limit - peak : 0;
+             /* AGX3B has 6 scoreboard slots: keep at most 3 loads in flight,
+-             * falling back to 2 then 1 to stay inside the occupancy step. */
++             * falling back to 2 then 1 to stay inside the occupancy step.
++             * Schedule device_load ILP and matmad local_load ILP in separate
++             * passes so their in-flight windows and forward pressure caps do
++             * not interfere when both live in the same loop block. */
+             static const unsigned g16g_windows[] = {3, 2, 1};
+-            const signed fwd_cap =
+-               hoist_loc ? 0 : AGX_ILP_FS_SAMPLE_HALVES;
+-            for (unsigned w = 0; w < ARRAY_SIZE(g16g_windows); ++w) {
+-               if (ilp_schedule_block(ctx, block, memctx, native_uniforms,
+-                                      alu_latency, 16 * alu_latency,
+-                                      load_growth, 0, false, true, fwd_cap,
+-                                      g16g_windows[w], false, hoist_dev,
+-                                      hoist_loc, true, &dag_state))
+-                  break;
++            if (hoist_dev) {
++               const signed peak = ilp_block_peak(ctx, block, size16, memctx);
++               const signed dev_growth =
++                  g16g_load_cap > peak ? g16g_load_cap - peak : 0;
++               const signed dev_fwd_cap =
++                  peak <= AGX_ILP_FS_SAMPLE_HALVES ? AGX_ILP_FS_SAMPLE_HALVES : 0;
++               for (unsigned w = 0; w < ARRAY_SIZE(g16g_windows); ++w) {
++                  if (ilp_schedule_block(ctx, block, memctx, native_uniforms,
++                                         alu_latency, 16 * alu_latency,
++                                         dev_growth, 0, false, true,
++                                         dev_fwd_cap, g16g_windows[w], false,
++                                         true, false, true, &dag_state))
++                     break;
++               }
++            }
++            if (hoist_loc) {
++               /* Threadgroup local_loads are 1-2 halfregs each and can hide
++                * more shared-memory latency ahead of matmad8 without crossing
++                * the occupancy step; try 6, 4, 3, 2, 1 under exact peak check. */
++               static const unsigned g16g_loc_windows[] = {6, 4, 3, 2, 1};
++               const signed peak = ilp_block_peak(ctx, block, size16, memctx);
++               const signed loc_growth =
++                  g16g_occupancy_cap > peak ? g16g_occupancy_cap - peak : 0;
++               for (unsigned w = 0; w < ARRAY_SIZE(g16g_loc_windows); ++w) {
++                  if (ilp_schedule_block(ctx, block, memctx, native_uniforms,
++                                         alu_latency, 16 * alu_latency,
++                                         loc_growth, 0, false, true, 0,
++                                         g16g_loc_windows[w], false, false, true,
++                                         true, &dag_state))
++                     break;
++               }
+             }
+             continue;
+          }
+diff --git a/src/asahi/compiler/test/test-m5-copy-schedule.cpp b/src/asahi/compiler/test/test-m5-copy-schedule.cpp
+index b59300c..3f11ffb 100644
+--- a/src/asahi/compiler/test/test-m5-copy-schedule.cpp
++++ b/src/asahi/compiler/test/test-m5-copy-schedule.cpp
+@@ -423,9 +423,12 @@ TEST(M5CopySchedule, G16GDeviceLoadCapBoundaries)
+    EXPECT_EQ(agx_ilp_g16g_device_load_cap(88), 96);   /* 16 free below 104 */
+    EXPECT_EQ(agx_ilp_g16g_device_load_cap(89), 0);    /* 15 free */
+    EXPECT_EQ(agx_ilp_g16g_device_load_cap(104), 0);   /* top of 104 step */
+-   EXPECT_EQ(agx_ilp_g16g_device_load_cap(113), 0);   /* 15 free below 128 */
+-   EXPECT_EQ(agx_ilp_g16g_device_load_cap(168), 176); /* 16 free below 184 */
+-   EXPECT_EQ(agx_ilp_g16g_device_load_cap(169), 0);   /* 15 free below 184 */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(106), 106); /* 8-wide 112 step: neutral */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(113), 124); /* 16-wide 128 step: margin 4 */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(126), 126); /* near 128 top: neutral */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(130), 130); /* 8-wide 136 step: neutral */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(168), 180); /* 24-wide 184 step: margin 4 */
++   EXPECT_EQ(agx_ilp_g16g_device_load_cap(181), 181); /* near 184 top: neutral */
+    EXPECT_EQ(agx_ilp_g16g_device_load_cap(185), 0);   /* past 192 file cap */
+    EXPECT_EQ(agx_ilp_g16g_device_load_cap(192), 0);
+ }
+@@ -461,7 +464,7 @@ TEST(M5CopySchedule, G16GComputeDeviceLoadsStayInsideOccupancyStep)
+ }
+ 
+ /* On G16G compute blocks with MATMAD8_AGX3, threadgroup LOCAL_LOADs hoist
+- * ahead of their consuming matmad8 instructions (bounded to <= 3 in flight). */
++ * ahead of their consuming matmad8 instructions (bounded to <= 6 in flight). */
+ TEST(M5CopySchedule, G16GComputeLocalLoadsHoistAheadOfMatmad)
+ {
+    copy_shader s;
+@@ -490,6 +493,53 @@ TEST(M5CopySchedule, G16GComputeLocalLoadsHoistAheadOfMatmad)
+    agx_ilp_schedule(b->shader);
+    const unsigned in_flight = max_local_loads_in_flight(s.body);
+    EXPECT_GE(in_flight, 2u);
+-   EXPECT_LE(in_flight, 3u);
++   EXPECT_LE(in_flight, 6u);
++   ralloc_free(s.mem);
++}
++
++/* On G16G compute blocks containing both DEVICE_LOADs and MATMAD8_AGX3
++ * LOCAL_LOADs (e.g. quantized GEMM main loops), separated ILP passes hoist
++ * both load classes independently within their respective windows. */
++TEST(M5CopySchedule, G16GComputeSplitDeviceAndMatmadLocalLoads)
++{
++   copy_shader s;
++   copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
++   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
++   s.key.dev.chip = AGX_CHIP_G16G;
++   agx_builder *b = s.b;
++   b->cursor = agx_after_block(s.body);
++
++   agx_index ptr = agx_preload(b, agx_register(0, AGX_SIZE_64));
++   agx_index base = agx_preload(b, agx_register(4, AGX_SIZE_16));
++   agx_index sum = agx_mov_imm(b, 32, 0);
++   for (unsigned i = 0; i < 6; ++i) {
++      agx_index v = agx_device_load(b, ptr, agx_immediate(i), AGX_FORMAT_I32,
++                                    BITFIELD_MASK(1), 0, 0);
++      sum = agx_iadd(b, sum, v, 0);
++   }
++   agx_local_store(b, sum, agx_zero(), base, AGX_FORMAT_I32, 0x1);
++   agx_threadgroup_barrier(b);
++
++   agx_index a_tile = agx_vec_temp(b->shader, AGX_SIZE_16, 2);
++   agx_local_load_to(b, a_tile, agx_zero(), base, AGX_FORMAT_I16, 0x3);
++   agx_index acc = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
++   agx_mov_imm_to(b, acc, 0);
++   for (unsigned i = 0; i < 8; ++i) {
++      agx_index idx = agx_iadd(b, base, agx_immediate(i * 4), 0);
++      agx_index b_tile = agx_vec_temp(b->shader, AGX_SIZE_16, 2);
++      agx_local_load_to(b, b_tile, agx_zero(), idx, AGX_FORMAT_I16, 0x3);
++      agx_index next_acc = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
++      agx_matmad8_agx3_to(b, next_acc, a_tile, b_tile, acc, 0x11);
++      acc = next_acc;
++   }
++   agx_unit_test(b, acc);
++
++   agx_ilp_schedule(b->shader);
++   const unsigned dev_in_flight = max_device_loads_in_flight(s.body);
++   const unsigned loc_in_flight = max_local_loads_in_flight(s.body);
++   EXPECT_GE(dev_in_flight, 2u);
++   EXPECT_LE(dev_in_flight, 3u);
++   EXPECT_GE(loc_in_flight, 2u);
++   EXPECT_LE(loc_in_flight, 6u);
+    ralloc_free(s.mem);
+ }
+diff --git a/src/asahi/compiler/test/test-shared-byte-offsets.cpp b/src/asahi/compiler/test/test-shared-byte-offsets.cpp
+index 70763f0..85bd814 100644
+--- a/src/asahi/compiler/test/test-shared-byte-offsets.cpp
++++ b/src/asahi/compiler/test/test-shared-byte-offsets.cpp
+@@ -332,3 +332,57 @@ TEST(SharedByteOffsets, LicmOccupancyRefusesBucketCrossing)
+    nir_validate_shader(b.shader, "licm-occ-bucket-cap result");
+    ralloc_free(b.shader);
+ }
++
++TEST(SharedByteOffsets, LicmOccupancyPartialHoistsWithinBucket)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++                                                  &agx_nir_options,
++                                                  "licm-occ-partial");
++   b.shader->info.workgroup_size[0] = 64;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++
++   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_def *in_base = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
++
++   /* 40 accumulators (~90 halves) leave room for a few (+2 half) components
++    * below the 104-half bucket margin (96), but not all 10 (+20 halves). */
++   const unsigned NACC = 40;
++   nir_variable *accs[40];
++   for (unsigned k = 0; k < NACC; ++k) {
++      accs[k] = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
++      nir_store_var(&b, accs[k], nir_imm_int(&b, k), 1);
++   }
++   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
++   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
++
++   nir_loop *loop = nir_push_loop(&b);
++   {
++      nir_def *i = nir_load_var(&b, iv);
++      for (unsigned k = 0; k < NACC; ++k) {
++         nir_def *v = nir_load_var(&b, accs[k]);
++         nir_def *inv =
++            k < 10 ? nir_imul_imm(&b, in_base, 3 + 2 * k) : nir_imm_int(&b, 1);
++         nir_store_var(&b, accs[k], nir_iadd(&b, v, inv), 1);
++      }
++      nir_def *next = nir_iadd_imm(&b, i, 1);
++      nir_store_var(&b, iv, next, 1);
++      nir_push_if(&b, nir_uge(&b, next, n));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++   }
++   nir_pop_loop(&b, loop);
++
++   nir_def *sum = nir_imm_int(&b, 0);
++   for (unsigned k = 0; k < NACC; ++k)
++      sum = nir_iadd(&b, sum, nir_load_var(&b, accs[k]));
++   nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
++
++   nir_lower_vars_to_ssa(b.shader);
++   /* Partial LICM hoists the components that fit inside the 104 bucket while
++    * leaving the rest inside the loop for full LICM to see. */
++   EXPECT_TRUE(agx_nir_opt_licm_occupancy(b.shader, 184));
++   EXPECT_TRUE(agx_nir_opt_licm(b.shader, 184));
++   nir_validate_shader(b.shader, "licm-occ-partial result");
++   ralloc_free(b.shader);
++}
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index fc79467..26ae8cf 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -2200,13 +2200,33 @@ g16_merge_bounded_loads(nir_shader *nir,
+    return any;
+ }
+ 
++static bool
++is_shiftable_amul(nir_scalar s)
++{
++   if (!is_op(s, nir_op_amul))
++      return false;
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar c = nir_scalar_chase_alu_src(s, i);
++      if (nir_scalar_is_const(c)) {
++         uint64_t val = nir_scalar_as_uint(c);
++         if (util_is_power_of_two_nonzero(val) && val <= 16)
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ static nir_def *
+ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset)
+ {
+-   /* If we can, clamp the source of an amul instead of the result, to remain
+-    * compatible with the hardware address mode.
++   /* If we can, clamp the source of a power-of-two amul instead of the result,
++    * to remain compatible with the hardware address-mode shift. Non-power-of-two
++    * struct strides (e.g. 144, 210) cannot fold into device_load's shift and
++    * would otherwise duplicate imad and split one bounds select into two.
+     */
+-   if (is_op(offset, nir_op_amul)) {
++   if (is_shiftable_amul(offset)) {
+       nir_scalar srcs[] = {
+          nir_scalar_chase_alu_src(offset, 0),
+          nir_scalar_chase_alu_src(offset, 1),
+@@ -2218,12 +2238,18 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset)
+       return nir_amul(b, nir_bcsel(b, valid, x, nir_imm_int(b, 0)), y);
+    }
+ 
+-   /* Similar case for when there's an addition (chain) in the way */
++   /* Similar case for when there's a zero-page constant offset in the way */
+    if (is_op(offset, nir_op_iadd)) {
+       nir_scalar x = nir_scalar_chase_alu_src(offset, 0);
+       nir_scalar y = nir_scalar_chase_alu_src(offset, 1);
+ 
+-      if (is_op(x, nir_op_amul) || is_op(y, nir_op_amul)) {
++      bool x_zero = nir_scalar_is_const(x) &&
++                    (nir_scalar_as_uint(x) + 16) < AGX_ZERO_PAGE_SIZE;
++      bool y_zero = nir_scalar_is_const(y) &&
++                    (nir_scalar_as_uint(y) + 16) < AGX_ZERO_PAGE_SIZE;
++
++      if ((is_shiftable_amul(x) && y_zero) ||
++          (is_shiftable_amul(y) && x_zero)) {
+          return nir_iadd(b, bound_offset(b, valid, x),
+                          bound_offset(b, valid, y));
+       }
+-- 
+2.55.0
+
