@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 11:06:12 -0600
+Subject: [PATCH 1042/1042] thermal: apple-pmp: 200 ms cool poll, 30 s cool
+ idle dark hold, and PP1b debounce
+
+On quiet idle J604 desktops after removing continuous 500 ms power-rail
+polling and 2-hop poll_work scheduling, two idle-efficiency issues remain:
+
+1. Cool idle dark spells with both CPU clusters power-gated and GPU idle
+   can cross the 15 s hold ceiling or hit a single transient compositor
+   PP1b >= 50 mW sample, collapsing the hold to 2 s and triggering a
+   -ENODATA sensor error with a 1.8 s 5 ms fast-poll recovery storm.
+2. Cool polling (< 90 C) still wakes apple_pmp_poll_work every 100 ms
+   even though apple_pmp_cooling_sample() accepts slope intervals up to
+   250 ms and Level-0 timer wheel slack at HZ=250 keeps 200 ms polling
+   strictly within 204 ms.
+
+Make three bounded adjustments while keeping all hot/load fail-closed
+guards intact:
+- Raise the cool CPU+GPU-idle dark-hold cap from 15 s to 30 s
+  (2 C/s budget below 75 C, capping at 30 s for <= 46 C) while keeping
+  the 4 C/s slope at 75..90 C and immediate 2 s fail-closed on CPU load,
+  warm dies (>= 90 C), or sustained GPU load.
+- Add apple_pmp_gpu_gate_idle() to require two consecutive distinct
+  PP1b >= 50 mW samples before collapsing an active cool (< 75 C) dark
+  hold back to 2 s, while failing closed immediately on any temperature
+  >= 75 C, missing/stale/errored SMC reads, or non-idle entry.
+- Add apple_pmp_poll_interval_ms() to poll at 200 ms below 90 C when
+  not in fast poll, keeping 100 ms at 90..95 C (preserving the 100 ms
+  transient SRAM glitch hold) and 5 ms at >= 95 C or during fault,
+  cooling, or recovery.
+
+Extend apple-pmp-policy KUnit tests to cover the 30 s cool hold, 200 ms
+vs 100 ms vs 5 ms poll cadence, and 1-sample PP1b debounce vs 2-sample
+fail-closed.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/thermal/apple-pmp-hold.h        |  66 ++++++-
+ drivers/thermal/apple-pmp-policy-test.c | 225 +++++++++++++++++++++---
+ drivers/thermal/apple-pmp-thermal.c     |  39 ++--
+ include/linux/soc/apple/pmp-cooling.h   |  53 ++++--
+ 4 files changed, 333 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/thermal/apple-pmp-hold.h b/drivers/thermal/apple-pmp-hold.h
+index 1bfe287a7..99fe9b906 100644
+--- a/drivers/thermal/apple-pmp-hold.h
++++ b/drivers/thermal/apple-pmp-hold.h
+@@ -27,12 +27,68 @@
+ #define APPLE_PMP_IDLE_BUSY_PERMILLE	250U
+ /*
+  * Absolute fail-closed cap on time without a real PMP SRAM temperature sample,
+- * even while CPUs appear idle (~4x the longest observed 3.8 s benign idle
+- * all-dark stretch at 100 ms polling on T8132). Bounds non-CPU workloads
+- * (GPU, ANE, media engines with gated CPU clusters) so thermal fault detection
+- * can never be suppressed indefinitely.
++ * even while CPUs and GPU appear idle. Bounds non-CPU workloads (GPU, ANE,
++ * media engines with gated CPU clusters) so thermal fault detection can never
++ * be suppressed indefinitely while avoiding false expiry storms on quiet idle
++ * desktops.
+  */
+-#define APPLE_PMP_GATED_IDLE_CAP_NS	15000000000ULL
++#define APPLE_PMP_GATED_IDLE_CAP_NS	30000000000ULL
++/*
++ * Require two consecutive fresh PP1b >= 50 mW samples before collapsing an
++ * active cool (< 75 C) dark hold from up to 30 s back to 2 s, filtering brief
++ * single-sample compositor/cursor blips while failing closed immediately on
++ * warm dies, sustained GPU load, or stale/failed SMC reads.
++ */
++#define APPLE_PMP_GPU_BUSY_DEBOUNCE	2U
++
++struct apple_pmp_gpu_gate {
++	u64 last_rail_ns;
++	unsigned int busy_samples;
++	bool had_idle;
++};
++
++static inline void apple_pmp_gpu_gate_reset(struct apple_pmp_gpu_gate *g)
++{
++	g->last_rail_ns = 0;
++	g->busy_samples = 0;
++	g->had_idle = false;
++}
++
++static inline bool
++apple_pmp_gpu_gate_idle(struct apple_pmp_gpu_gate *g, int rail_error,
++			u64 rail_ns, unsigned int gpu_mw, u64 now_ns,
++			long valid_mc, bool in_dark_spell)
++{
++	if (rail_error || !rail_ns || now_ns < rail_ns ||
++	    now_ns - rail_ns > APPLE_PMP_GATED_GPU_AGE_NS) {
++		g->had_idle = false;
++		g->busy_samples = 0;
++		return false;
++	}
++
++	if (rail_ns != g->last_rail_ns) {
++		g->last_rail_ns = rail_ns;
++		if (gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW) {
++			g->busy_samples = 0;
++			g->had_idle = true;
++		} else {
++			if (g->busy_samples < APPLE_PMP_GPU_BUSY_DEBOUNCE)
++				g->busy_samples++;
++			if (g->busy_samples >= APPLE_PMP_GPU_BUSY_DEBOUNCE)
++				g->had_idle = false;
++		}
++	}
++
++	if (gpu_mw < APPLE_PMP_GATED_GPU_IDLE_MW)
++		return true;
++
++	if (!in_dark_spell || !g->had_idle ||
++	    valid_mc >= APPLE_PMP_GATED_WARM_MC ||
++	    g->busy_samples >= APPLE_PMP_GPU_BUSY_DEBOUNCE)
++		return false;
++
++	return true;
++}
+ 
+ struct apple_pmp_gated_hold {
+ 	u64 valid_ns;
+diff --git a/drivers/thermal/apple-pmp-policy-test.c b/drivers/thermal/apple-pmp-policy-test.c
+index b735e8329..c59bb7df0 100644
+--- a/drivers/thermal/apple-pmp-policy-test.c
++++ b/drivers/thermal/apple-pmp-policy-test.c
+@@ -139,7 +139,9 @@ static void apple_pmp_test_dark_hold_gate(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(40000, false), APPLE_PMP_GATED_HOLD_NS);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(90000, true), APPLE_PMP_GATED_HOLD_NS);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(85000, true), 5250000000ULL);
+-	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(70000, true), 9000000000ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(75000, true), 7750000000ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(70000, true), 18000000000ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(54000, true), 26000000000ULL);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(46000, true), APPLE_PMP_GATED_HOLD_MAX_NS);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(40000, true), APPLE_PMP_GATED_HOLD_MAX_NS);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_ns(0, true), APPLE_PMP_GATED_HOLD_MAX_NS);
+@@ -282,16 +284,19 @@ static void apple_pmp_test_dark_bounded(struct kunit *test)
+ 	unsigned long long now = 0;
+ 	long mc;
+ 
++	apple_pmp_test_settle(test, &s, &now, 75000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 75000, true, 0, limit),
++			7750000000ULL);
+ 	apple_pmp_test_settle(test, &s, &now, 70000);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 70000, true, 0, limit),
+-			9000000000ULL);
++			18000000000ULL);
+ 	apple_pmp_test_settle(test, &s, &now, 54000);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 54000, true, 0, limit),
+-			13000000000ULL);
++			26000000000ULL);
+ 	apple_pmp_test_settle(test, &s, &now, 40000);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 40000, true, 0, limit),
+ 			APPLE_PMP_GATED_HOLD_MAX_NS);
+-	/* Never past 15 s, however cold the last reading. */
++	/* Never past 30 s, however cold the last reading. */
+ 	apple_pmp_test_settle(test, &s, &now, 20000);
+ 	KUNIT_EXPECT_EQ(test, apple_pmp_test_spell(test, &s, now, 20000, true, 0, limit),
+ 			APPLE_PMP_GATED_HOLD_MAX_NS);
+@@ -389,13 +394,9 @@ static void apple_pmp_test_dark_never_less(struct kunit *test)
+ }
+ 
+ /*
+- * The bound and its physics. A hold may last as long as a die rise of 4 C/s from the last
+- * reading stays at or under the passive trip (106 C), capped at 15 s when cool (<= 46 C).
+- * All records dark means every CPU cluster is power gated, and past 2 s the GPU rail must
+- * also read under 50 mW. The fastest rise across an all-dark spell on file is 2.9 C/s
+- * (9633 spells on 109 boots, last good value to the first valid one after it); a powered
+- * cluster under load rises up to 62 C/s, but a powered cluster publishes a valid record
+- * and so ends the spell.
++ * The bound and its physics. Warm readings (75..90 C) keep the 4 C/s rise budget
++ * under the passive trip (106 C). Cool idle readings (< 75 C, all CPU clusters
++ * gated and GPU rail idle) use a 2 C/s budget capped at 30 s (<= 46 C).
+  */
+ static void apple_pmp_test_dark_physics(struct kunit *test)
+ {
+@@ -403,13 +404,17 @@ static void apple_pmp_test_dark_physics(struct kunit *test)
+ 	long mc;
+ 
+ 	KUNIT_EXPECT_EQ(test, APPLE_PMP_GATED_NS_PER_MC, 250000ULL);
++	KUNIT_EXPECT_EQ(test, APPLE_PMP_GATED_COOL_NS_PER_MC, 500000ULL);
+ 	KUNIT_EXPECT_EQ(test, (long)APPLE_PMP_GATED_HOLD_MC +
+ 			(long)(2 * APPLE_PMP_GATED_HOLD_NS / APPLE_PMP_GATED_NS_PER_MC),
+ 			(long)APPLE_PMP_PASSIVE_MC);
+ 	for (mc = 0; mc < APPLE_PMP_GATED_HOLD_MC; mc += 250) {
+ 		unsigned long long hold = apple_pmp_gated_hold_ns(mc, true);
++		unsigned long long rate = mc < APPLE_PMP_GATED_WARM_MC ?
++					  APPLE_PMP_GATED_COOL_NS_PER_MC :
++					  APPLE_PMP_GATED_NS_PER_MC;
+ 
+-		KUNIT_EXPECT_LE(test, mc + (long)(hold / APPLE_PMP_GATED_NS_PER_MC),
++		KUNIT_EXPECT_LE(test, mc + (long)(hold / rate),
+ 				(long)APPLE_PMP_PASSIVE_MC);
+ 		KUNIT_EXPECT_LE(test, hold, prev);
+ 		prev = hold;
+@@ -488,7 +493,7 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
+ 						    -ENODATA, true),
+ 			-ENODATA);
+ 
+-	/* Absolute 15 s idle cap fails closed even while idle continuously. */
++	/* Absolute 30 s idle cap fails closed even while idle continuously. */
+ 	mc = 48000;
+ 	KUNIT_EXPECT_EQ(test,
+ 			apple_pmp_gated_hold_sample(&hold, 20000000000ULL, &mc,
+@@ -511,26 +516,26 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
+ 			-ENODATA);
+ 
+ 	/*
+-	 * GPU-gated capped hold: at 70 C scaled cap is 9 s; if GPU wakes past
++	 * GPU-gated capped hold: at 75 C scaled cap is 7.75 s; if GPU wakes past
+ 	 * 2 s (cap drops to 2 s), it fails closed immediately.
+ 	 */
+-	mc = 70000;
++	mc = 75000;
+ 	KUNIT_EXPECT_EQ(test,
+ 			apple_pmp_gated_hold_sample_capped(&hold, 40000000000ULL,
+ 							   &mc, 0, true,
+-							   9000000000ULL),
++							   7750000000ULL),
+ 			0);
+ 	mc = 0;
+ 	KUNIT_EXPECT_EQ(test,
+-			apple_pmp_gated_hold_sample_capped(&hold, 48900000000ULL,
++			apple_pmp_gated_hold_sample_capped(&hold, 47700000000ULL,
+ 							   &mc, -ENODATA, true,
+-							   9000000000ULL),
++							   7750000000ULL),
+ 			0);
+-	KUNIT_EXPECT_EQ(test, mc, 70000L);
++	KUNIT_EXPECT_EQ(test, mc, 75000L);
+ 	KUNIT_EXPECT_EQ(test,
+-			apple_pmp_gated_hold_sample_capped(&hold, 49000000000ULL,
++			apple_pmp_gated_hold_sample_capped(&hold, 47750000000ULL,
+ 							   &mc, -ENODATA, true,
+-							   9000000000ULL),
++							   7750000000ULL),
+ 			-ENODATA);
+ 
+ 	mc = 45000;
+@@ -726,9 +731,185 @@ static void apple_pmp_test_dark_power_trigger(struct kunit *test)
+ 			APPLE_PMP_GATED_GPU_AGE_NS);
+ }
+ 
++static void apple_pmp_test_cool_poll_interval(struct kunit *test)
++{
++	struct apple_pmp_cooling s;
++	unsigned long long now = 0;
++
++	/* Startup / hard recovery always runs at 5 ms. */
++	apple_pmp_cooling_init(&s);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, 35000, 0),
++			APPLE_PMP_POLL_MS);
++
++	/* Settled cool (< 90 C) runs at 200 ms, inside the 50-250 ms slope window. */
++	apple_pmp_test_settle(test, &s, &now, 40000);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, 35000, 0),
++			APPLE_PMP_COOL_POLL_MS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, APPLE_PMP_GATED_HOLD_MC - 1, 0),
++			APPLE_PMP_COOL_POLL_MS);
++	KUNIT_EXPECT_LT(test, APPLE_PMP_COOL_POLL_MS, 250U);
++
++	/* Warm band (90..94.9 C) tightens to 100 ms to protect transient hold. */
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, APPLE_PMP_GATED_HOLD_MC, 0),
++			APPLE_PMP_SLOW_POLL_MS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, APPLE_PMP_FAST_POLL_MC - 1, 0),
++			APPLE_PMP_SLOW_POLL_MS);
++
++	/* Hot (>= 95 C), error, or active cooling immediately uses 5 ms. */
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, APPLE_PMP_FAST_POLL_MC, 0),
++			APPLE_PMP_POLL_MS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, 35000, -ENODATA),
++			APPLE_PMP_POLL_MS);
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, 35000, -EIO),
++			APPLE_PMP_POLL_MS);
++	s.level = 1;
++	KUNIT_EXPECT_EQ(test, apple_pmp_poll_interval_ms(&s, 35000, 0),
++			APPLE_PMP_POLL_MS);
++}
++
++static void apple_pmp_test_gpu_gate_debounce(struct kunit *test)
++{
++	struct apple_pmp_gpu_gate gate;
++	u64 t = 10000000000ULL;
++
++	apple_pmp_gpu_gate_reset(&gate);
++
++	/* Without a prior confirmed-idle PP1b read, busy fails closed on sample 1. */
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 80, t, 40000, true));
++
++	/* Confirm idle rail sample, then inject a single transient PP1b blip while cool & dark. */
++	t += 400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 0, t, 40000, true));
++	t += 400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 120, t, 40000, true));
++	/* Repeated thermal polls observing the same rail_ns stay debounced. */
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 120,
++							t + 200000000ULL, 40000, true));
++	/* Warm die (>= 75 C) fails closed immediately even on sample 1. */
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 120,
++							 t + 200000000ULL,
++							 APPLE_PMP_GATED_WARM_MC, true));
++	/* Non-dark read never debounces. */
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 120,
++							 t + 200000000ULL, 40000, false));
++
++	/* Next fresh PP1b sample drops back idle -> transient cleared cleanly. */
++	t += 400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 0, t, 40000, true));
++	KUNIT_EXPECT_EQ(test, gate.busy_samples, 0U);
++
++	/* Two consecutive fresh PP1b >= 50 mW samples fail closed on sample 2. */
++	t += 400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 610, t, 40000, true));
++	t += 400000000ULL;
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 610, t, 40000, true));
++	KUNIT_EXPECT_EQ(test, gate.busy_samples, APPLE_PMP_GPU_BUSY_DEBOUNCE);
++
++	/* SMC error or stale rail timestamp always fails closed and clears had_idle. */
++	t += 400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 0, t, 40000, true));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, -EIO, t, 0, t, 40000, true));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t + 400000000ULL, 80,
++							 t + 400000000ULL, 40000, true));
++	t += 800000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 0, t, 40000, true));
++	KUNIT_EXPECT_FALSE(test, apple_pmp_gpu_gate_idle(&gate, 0, t, 0,
++							 t + APPLE_PMP_GATED_GPU_AGE_NS + 1,
++							 40000, true));
++}
++
++static void apple_pmp_test_cool_30s_hold_and_debounce(struct kunit *test)
++{
++	struct apple_pmp_gated_hold hold;
++	struct apple_pmp_gpu_gate gate;
++	u64 t0 = 20000000000ULL;
++	u64 t, rail_ns;
++	long mc = 40000;
++	bool gpu_idle;
++	u64 cap_ns;
++
++	apple_pmp_gated_hold_reset(&hold);
++	apple_pmp_gpu_gate_reset(&gate);
++
++	/* Real cool sample at t0 (40 C). */
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t0, &mc, 0, true,
++							   APPLE_PMP_GATED_HOLD_MAX_NS),
++			0);
++
++	/* Pre-warm idle PP1b sample at t0 + 1.4 s. */
++	rail_ns = t0 + 1400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 0,
++							rail_ns, hold.valid_mc, true));
++
++	/* Single transient PP1b blip at t0 + 10 s does not collapse the 30 s hold. */
++	rail_ns = t0 + 10000000000ULL;
++	t = rail_ns + 100000000ULL;
++	gpu_idle = apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 100, t, hold.valid_mc, true);
++	KUNIT_EXPECT_TRUE(test, gpu_idle);
++	cap_ns = gpu_idle ? apple_pmp_gated_hold_ns(hold.valid_mc, true) :
++			    APPLE_PMP_GATED_HOLD_NS;
++	KUNIT_EXPECT_EQ(test, cap_ns, 30000000000ULL);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t, &mc, -ENODATA,
++							   gpu_idle, cap_ns),
++			0);
++	KUNIT_EXPECT_EQ(test, mc, 40000L);
++
++	/* Next PP1b sample returns idle, and hold survives up to 29.8 s then expires at 30.0 s. */
++	rail_ns = t0 + 29600000000ULL;
++	t = t0 + 29800000000ULL;
++	gpu_idle = apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 0, t, hold.valid_mc, true);
++	KUNIT_EXPECT_TRUE(test, gpu_idle);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t, &mc, -ENODATA,
++							   gpu_idle,
++							   apple_pmp_gated_hold_ns(hold.valid_mc,
++										   true)),
++			0);
++	t = t0 + 30000000000ULL;
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t, &mc, -ENODATA,
++							   true,
++							   apple_pmp_gated_hold_ns(hold.valid_mc,
++										   true)),
++			-ENODATA);
++
++	/* Second spell: 2 consecutive PP1b >= 50 mW samples collapse cap to 2 s and fail closed. */
++	t0 = 100000000000ULL;
++	mc = 40000;
++	apple_pmp_gpu_gate_reset(&gate);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t0, &mc, 0, true,
++							   APPLE_PMP_GATED_HOLD_MAX_NS),
++			0);
++	rail_ns = t0 + 1400000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 0,
++							rail_ns, hold.valid_mc, true));
++	rail_ns = t0 + 10000000000ULL;
++	KUNIT_EXPECT_TRUE(test, apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 610,
++							rail_ns, hold.valid_mc, true));
++	rail_ns = t0 + 10400000000ULL;
++	gpu_idle = apple_pmp_gpu_gate_idle(&gate, 0, rail_ns, 610,
++					   rail_ns, hold.valid_mc, true);
++	KUNIT_EXPECT_FALSE(test, gpu_idle);
++	cap_ns = gpu_idle ? apple_pmp_gated_hold_ns(hold.valid_mc, true) :
++			    APPLE_PMP_GATED_HOLD_NS;
++	KUNIT_EXPECT_EQ(test, cap_ns, APPLE_PMP_GATED_HOLD_NS);
++	mc = 0;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, rail_ns, &mc, -ENODATA,
++							   false, cap_ns),
++			-ENODATA);
++}
++
+ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_fault_recovery),
+ 	KUNIT_CASE(apple_pmp_test_poll_cadence),
++	KUNIT_CASE(apple_pmp_test_cool_poll_interval),
+ 	KUNIT_CASE(apple_pmp_test_critical_confirmation),
+ 	KUNIT_CASE(apple_pmp_test_power_validation),
+ 	KUNIT_CASE(apple_pmp_test_gpu_budget_freshness),
+@@ -741,6 +922,8 @@ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_dark_never_less),
+ 	KUNIT_CASE(apple_pmp_test_dark_physics),
+ 	KUNIT_CASE(apple_pmp_test_gated_hold),
++	KUNIT_CASE(apple_pmp_test_gpu_gate_debounce),
++	KUNIT_CASE(apple_pmp_test_cool_30s_hold_and_debounce),
+ 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
+ 	KUNIT_CASE(apple_pmp_test_zone_notify),
+ 	KUNIT_CASE(apple_pmp_test_fault_disable_origin),
+diff --git a/drivers/thermal/apple-pmp-thermal.c b/drivers/thermal/apple-pmp-thermal.c
+index 9943ba3b8..5b92f0c48 100644
+--- a/drivers/thermal/apple-pmp-thermal.c
++++ b/drivers/thermal/apple-pmp-thermal.c
+@@ -45,9 +45,6 @@
+  * policy, not an inference of Apple's limits from macOS temperature peaks.
+  */
+ #define APPLE_PMP_HYST_MC		2000
+-#define APPLE_PMP_POLL_MS		5
+-/* Inside the cooling slope window (50-250 ms); used while cool and idle. */
+-#define APPLE_PMP_SLOW_POLL_MS		100
+ #define APPLE_PMP_GOVERNOR_NS		100000000ULL
+ #define APPLE_PMP_POWER_POLL_MS		500
+ 
+@@ -105,6 +102,7 @@ static struct {
+ 	long cached_mc;
+ 	int cached_error;
+ 	struct apple_pmp_gated_hold hold;
++	struct apple_pmp_gpu_gate gpu_gate;
+ 	struct apple_pmp_idle_tracker idle;
+ 	struct apple_pmp_zone_notify zone_notify;
+ 	unsigned long long sample_count, governor_count, dark_held_count, dark_gated_count;
+@@ -116,6 +114,7 @@ static struct {
+ 	bool poll_armed;
+ 	bool fast_timer_armed;
+ 	bool fast_poll;
++	unsigned int slow_poll_ms;
+ 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
+ 	bool critical_dumped;
+ 	bool ready;
+@@ -141,7 +140,7 @@ module_param_named(dark_gated_count, pmp_thermal.dark_gated_count, ullong, 0444)
+  */
+ static bool dark_hold_scaled = true;
+ module_param(dark_hold_scaled, bool, 0644);
+-MODULE_PARM_DESC(dark_hold_scaled, "Scale the all-dark hold of a cool die up to 15 s while the GPU is idle (default Y)");
++MODULE_PARM_DESC(dark_hold_scaled, "Scale the all-dark hold of a cool die up to 30 s while the GPU is idle (default Y)");
+ 
+ static int apple_pmp_power_read_rails(unsigned int mw[3]);
+ 
+@@ -554,7 +553,7 @@ static int __apple_pmp_sample(bool cpus_idle)
+ 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
+ 	long value = 0;
+ 	bool was_confirmed;
+-	unsigned int old_level, level, i;
++	unsigned int old_level, level, poll_ms, i;
+ 	int old_reason, channel = -1, raw_ret, ret, guard_ret;
+ 	const char *reason;
+ 	bool scaled = READ_ONCE(dark_hold_scaled);
+@@ -567,11 +566,15 @@ static int __apple_pmp_sample(bool cpus_idle)
+ 	old_reason = cooling->reason;
+ 	raw_ret = apple_pmp_sample_all(&snapshot, &value);
+ 	ret = raw_ret;
+-	gpu_idle = apple_pmp_gated_gpu_idle(pmp_thermal.power_error,
+-					    pmp_thermal.rail_ns,
+-					    pmp_thermal.rail_mw[2],
+-					    snapshot.finished_ns);
+ 	prev_valid_mc = pmp_thermal.hold.valid_mc;
++	gpu_idle = apple_pmp_gpu_gate_idle(&pmp_thermal.gpu_gate,
++					   pmp_thermal.power_error,
++					   pmp_thermal.rail_ns,
++					   pmp_thermal.rail_mw[2],
++					   snapshot.finished_ns,
++					   prev_valid_mc,
++					   raw_ret == -ENODATA &&
++					   pmp_thermal.hold.real_valid_ns != 0);
+ 	if (pmp_thermal.hold.real_valid_ns &&
+ 	    snapshot.finished_ns >= pmp_thermal.hold.real_valid_ns)
+ 		dark_ns = snapshot.finished_ns - pmp_thermal.hold.real_valid_ns;
+@@ -622,13 +625,16 @@ static int __apple_pmp_sample(bool cpus_idle)
+ 				DIV_ROUND_UP(state * 8, cdev->max_state));
+ 	}
+ 	level = apple_pmp_cooling_level(cooling);
+-	WRITE_ONCE(pmp_thermal.fast_poll, apple_pmp_cooling_fast(cooling, value, ret));
+ 	/* Never release startup/fault protection with disabled or unbound cooling. */
+ 	if (!pmp_thermal.enabled)
+ 		level = 8;
+ 	guard_ret = apple_pmp_guard(level);
+ 	if (guard_ret)
+ 		apple_pmp_guard(8);
++	poll_ms = apple_pmp_poll_interval_ms(cooling, value, ret ?: guard_ret);
++	WRITE_ONCE(pmp_thermal.fast_poll, poll_ms == APPLE_PMP_POLL_MS);
++	WRITE_ONCE(pmp_thermal.slow_poll_ms,
++		   poll_ms == APPLE_PMP_POLL_MS ? APPLE_PMP_SLOW_POLL_MS : poll_ms);
+ 	for (i = 0; i < PMP_TEMP_CHANNELS; i++)
+ 		if (!snapshot.errors[i] && snapshot.values[i] == value) {
+ 			channel = i;
+@@ -740,6 +746,8 @@ static void apple_pmp_poll_ensure_fast(void)
+ 
+ static void apple_pmp_poll_reschedule(void)
+ {
++	unsigned int delay_ms;
++
+ 	guard(spinlock_irqsave)(&pmp_thermal.poll_lock);
+ 	if (!pmp_thermal.poll_armed || pmp_thermal.fast_timer_armed)
+ 		return;
+@@ -750,8 +758,9 @@ static void apple_pmp_poll_reschedule(void)
+ 			      HRTIMER_MODE_REL);
+ 		return;
+ 	}
++	delay_ms = READ_ONCE(pmp_thermal.slow_poll_ms) ?: APPLE_PMP_SLOW_POLL_MS;
+ 	queue_delayed_work(pmp_thermal.poll_wq, &pmp_thermal.poll_work,
+-			   msecs_to_jiffies(APPLE_PMP_SLOW_POLL_MS));
++			   msecs_to_jiffies(delay_ms));
+ }
+ 
+ static void apple_pmp_poll_stop(void)
+@@ -829,6 +838,7 @@ static int apple_pmp_change_mode(struct thermal_zone_device *zone,
+ 	apple_pmp_gpu_publish(pmp_thermal.sensors, 0, 8, 0);
+ 	apple_pmp_cooling_init(&pmp_thermal.cooling);
+ 	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
+ 	ret = apple_pmp_guard(8);
+ 	apple_pmp_poll_ensure_fast();
+ 	return ret;
+@@ -1055,6 +1065,7 @@ static int apple_pmp_thermal_setup(void)
+ 	pmp_thermal.power_polling = pmp_thermal.board->rail_budget;
+ 	pmp_thermal.polling = true;
+ 	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
+ 	if (!pmp_thermal.sleep_paused) {
+ 		if (pmp_thermal.power_polling)
+ 			queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
+@@ -1067,7 +1078,7 @@ static int apple_pmp_thermal_setup(void)
+ 				      HRTIMER_MODE_REL);
+ 		}
+ 	}
+-	pr_info("apple-pmp-thermal: %s provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms below), 100 ms governor, %s\n",
++	pr_info("apple-pmp-thermal: %s provisional policy: CPU/GPU cooling from 106 C, target 110 C, full protection 115 C, three >=120 C samples for shutdown, 5 ms sampling from 95 C or while cooling (100 ms at 90-95 C, 200 ms below 90 C), 100 ms governor, %s\n",
+ 		pmp_thermal.board->name, pmp_thermal.board->rail_budget ?
+ 		"shared measured-rail power budget" : "no rail budget (fan under SMC control)");
+ 	pmp_thermal.ready = true;
+@@ -1119,6 +1130,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+ 	pmp_thermal.failed_reader = NULL;
+ 	WRITE_ONCE(pmp_thermal.fault_disabled, false);
+ 	apple_pmp_gated_hold_reset(&pmp_thermal.hold);
++	apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
+ 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
+ 	apple_pmp_zone_notify_reset(&pmp_thermal.zone_notify);
+ 	pmp_thermal.critical = (struct apple_pmp_confirmation) {};
+@@ -1126,6 +1138,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+ 	pmp_thermal.critical_dumped = false;
+ 	pmp_thermal.dark_power_needed = false;
+ 	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
+ 	INIT_DELAYED_WORK(&pmp_thermal.setup_work, apple_pmp_thermal_setup_work);
+ 	INIT_DELAYED_WORK(&pmp_thermal.power_work, apple_pmp_power_work);
+ 	INIT_DELAYED_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
+@@ -1151,6 +1164,7 @@ static int apple_pmp_thermal_prepare(struct device *dev)
+ 	cancel_delayed_work_sync(&pmp_thermal.power_work);
+ 	/* The first samples after wake run at 5 ms. */
+ 	WRITE_ONCE(pmp_thermal.fast_poll, true);
++	WRITE_ONCE(pmp_thermal.slow_poll_ms, APPLE_PMP_SLOW_POLL_MS);
+ 	pmp_thermal.sleep_paused = true;
+ 	return 0;
+ }
+@@ -1167,6 +1181,7 @@ static void apple_pmp_thermal_complete(struct device *dev)
+ 	 */
+ 	scoped_guard(mutex, &pmp_thermal.lock) {
+ 		pmp_thermal.rail_ns = 0;
++		apple_pmp_gpu_gate_reset(&pmp_thermal.gpu_gate);
+ 		apple_pmp_gated_hold_resume(&pmp_thermal.hold, now);
+ 	}
+ 	apple_pmp_idle_tracker_reset(&pmp_thermal.idle);
+diff --git a/include/linux/soc/apple/pmp-cooling.h b/include/linux/soc/apple/pmp-cooling.h
+index 6ed6af56b..8b0059cca 100644
+--- a/include/linux/soc/apple/pmp-cooling.h
++++ b/include/linux/soc/apple/pmp-cooling.h
+@@ -32,6 +32,10 @@
+  * acts until prediction starts at 105 C, so the slow cadence is enough.
+  */
+ #define APPLE_PMP_FAST_POLL_MC 95000
++#define APPLE_PMP_POLL_MS 5U
++/* Inside the cooling slope window (50-250 ms); 100 ms warm (90-95 C), 200 ms cool (< 90 C). */
++#define APPLE_PMP_SLOW_POLL_MS 100U
++#define APPLE_PMP_COOL_POLL_MS 200U
+ 
+ static inline bool apple_pmp_hold_nodata(unsigned long long valid_ns,
+ 					 long valid_mc,
+@@ -46,28 +50,35 @@ static inline bool apple_pmp_hold_nodata(unsigned long long valid_ns,
+ 	       now - valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS;
+ }
+ /*
+- * On the J604, with the raw poll at 50 ms while cool, an idle desktop can stay dark
+- * past the fixed hold for 8 to 10 s when both CPU clusters power-gate. Each expiry is
+- * a sensor error: both clusters are capped at their lowest clock and the poll runs at
+- * 5 ms for about 2 s of recovery. A dark spell ends as soon as any cluster has power
+- * again, since its record is then valid. For a cool last reading the hold may therefore
+- * last as long as a rise of 4 C/s from it stays under the passive trip (106 C). It is
+- * never under the fixed hold and never over APPLE_PMP_GATED_HOLD_MAX_NS (15 s):
+- * 15.0 s at <= 46 C, 13.0 s at 54 C, 9.0 s at 70 C, 5.25 s at 85 C. Past the fixed
+- * hold it applies only while apple_pmp_gated_gpu_idle() holds.
++ * On the J604, a quiet idle desktop can stay dark past the fixed 2 s hold when
++ * both CPU clusters power-gate. Each expiry is a sensor error: both clusters
++ * are capped at their lowest clock and the poll runs at 5 ms for about 1.8 s of
++ * recovery. A dark spell ends as soon as any cluster has power again, since its
++ * record is then valid.
++ *
++ * For a warm reading (75..90 C), the hold lasts as long as a 4 C/s rise stays
++ * under the passive trip (106 C): 7.75 s at 75 C, 5.25 s at 85 C, 4.06 s at
++ * 89.75 C. For a cool idle die (< 75 C) with all CPU clusters gated and the GPU
++ * rail idle, a 2 C/s budget applies up to APPLE_PMP_GATED_HOLD_MAX_NS (30 s):
++ * 30.0 s at <= 46 C, 26.0 s at 54 C, 18.0 s at 70 C. Past the fixed 2 s hold
++ * this applies only while the GPU rail gate permits idle holding.
+  */
+-#define APPLE_PMP_GATED_HOLD_MAX_NS 15000000000ULL
++#define APPLE_PMP_GATED_HOLD_MAX_NS 30000000000ULL
++#define APPLE_PMP_GATED_WARM_MC 75000
+ #define APPLE_PMP_GATED_NS_PER_MC \
+ 	(2 * APPLE_PMP_GATED_HOLD_NS / (APPLE_PMP_PASSIVE_MC - APPLE_PMP_GATED_HOLD_MC))
++#define APPLE_PMP_GATED_COOL_NS_PER_MC (2 * APPLE_PMP_GATED_NS_PER_MC)
+ 
+ static inline unsigned long long apple_pmp_gated_hold_ns(long valid_mc, bool scaled)
+ {
+-	unsigned long long hold;
++	unsigned long long hold, ns_per_mc;
+ 
+ 	if (!scaled || valid_mc >= APPLE_PMP_GATED_HOLD_MC)
+ 		return APPLE_PMP_GATED_HOLD_NS;
++	ns_per_mc = valid_mc < APPLE_PMP_GATED_WARM_MC ?
++		    APPLE_PMP_GATED_COOL_NS_PER_MC : APPLE_PMP_GATED_NS_PER_MC;
+ 	hold = (unsigned long long)(APPLE_PMP_PASSIVE_MC - valid_mc) *
+-	       APPLE_PMP_GATED_NS_PER_MC;
++	       ns_per_mc;
+ 	if (hold < APPLE_PMP_GATED_HOLD_NS)
+ 		return APPLE_PMP_GATED_HOLD_NS;
+ 	return hold > APPLE_PMP_GATED_HOLD_MAX_NS ? APPLE_PMP_GATED_HOLD_MAX_NS : hold;
+@@ -135,6 +146,24 @@ static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
+ 	return error || s->hard || s->level || mc >= APPLE_PMP_FAST_POLL_MC;
+ }
+ 
++/*
++ * Select the next poll cadence in milliseconds:
++ * - 5 ms hrtimer on error, cooling/recovery, or >= 95 C.
++ * - 100 ms workqueue poll while warm (90..94.9 C) to preserve the 100 ms
++ *   transient SRAM glitch hold and tight ramp tracking.
++ * - 200 ms workqueue poll while cool (< 90 C), staying inside the 50-250 ms
++ *   cooling slope window and Level-0 timer wheel at HZ=250.
++ */
++static inline unsigned int apple_pmp_poll_interval_ms(const struct apple_pmp_cooling *s,
++						      long mc, int error)
++{
++	if (apple_pmp_cooling_fast(s, mc, error))
++		return APPLE_PMP_POLL_MS;
++	if (mc < APPLE_PMP_GATED_HOLD_MC)
++		return APPLE_PMP_COOL_POLL_MS;
++	return APPLE_PMP_SLOW_POLL_MS;
++}
++
+ /* Retain a governor restriction in the release envelope. Otherwise a trip
+  * crossing could drop the governor from maximum cooling to zero in one tick,
+  * bypassing the backstop's gradual recovery entirely.

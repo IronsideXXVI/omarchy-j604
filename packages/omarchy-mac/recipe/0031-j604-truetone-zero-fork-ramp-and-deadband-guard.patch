@@ -1,0 +1,335 @@
+From e716f889de4a7e4e2d058205aa42cb9fa15f270d Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 09:04:13 -0600
+Subject: [PATCH] omarchy-mac: zero-fork True Tone ramp and deadband
+ steady-poll guard
+
+In changing ambient light, omarchy-mac-truetone generated excessive
+wakeups from two hot paths:
+
+1. move_to() forked /usr/bin/sleep once per frame (116 forks per 1.93 s
+   ramp). Open the idle nap pipe fd before move_to() and sleep via the
+   bash builtin read -r -t "$frame_sleep" -u "$nap_fd" instead while
+   keeping the frame_sleep=0 fast path and ramp curve unchanged.
+2. The main poll loop checked exact 1 K equality against last_room, so
+   any 1 K ALS sensor jitter fell through into awk, set did_change=1
+   even inside DEADBAND_XY, and reset steady_ticks=0 back to 1 s polling.
+   Guard the integer fast path with a < 15 K window (well inside
+   DEADBAND_XY=0.0015), set did_change=1 only when move_to() runs, and
+   update last_room only on move_to() (or initial baseline) while caching
+   last sub-deadband checked_room so slow monotonic drifts still cross
+   the deadband and trigger True Tone accurately.
+3. In omarchy-mac-brightness-auto, set did_change=1 only on manual
+   rescale, backlight ramp, or initial state write rather than on every
+   sub-hysteresis ALS lux wobble so steady_ticks reaches the 5 s poll
+   interval in real room light.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ omarchy-mac/bin/omarchy-mac-brightness-auto | 10 +--
+ omarchy-mac/bin/omarchy-mac-truetone        | 72 +++++++++++++++++----
+ omarchy-mac/test/brightness-auto-test.sh    | 16 ++++-
+ omarchy-mac/test/truetone-test.sh           | 70 ++++++++++++++++++--
+ 4 files changed, 139 insertions(+), 29 deletions(-)
+
+diff --git a/omarchy-mac/bin/omarchy-mac-brightness-auto b/omarchy-mac/bin/omarchy-mac-brightness-auto
+index 4a7c8ee..bab6f7b 100644
+--- a/omarchy-mac/bin/omarchy-mac-brightness-auto
++++ b/omarchy-mac/bin/omarchy-mac-brightness-auto
+@@ -220,7 +220,6 @@ if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 5 )); then
+ fi
+ smoothed=""
+ smoothed_fx=""
+-prev_lux=""
+ while :; do
+   did_change=0
+   if [[ ! -e $off_file ]] && ! stock_active; then
+@@ -244,11 +243,8 @@ while :; do
+         lux_fx=$FX
+         if [[ -z $smoothed_fx ]]; then
+           smoothed_fx=$lux_fx
+-          did_change=1
+         else
+-          old_sfx=$smoothed_fx
+           smoothed_fx=$(( (smoothed_fx * (10000 - smooth_w) + lux_fx * smooth_w + 5000) / 10000 ))
+-          (( smoothed_fx != old_sfx )) && did_change=1
+         fi
+         fmt_fx4 "$smoothed_fx" smoothed
+         # A level we did not write is the user's: it rescales the curve for this room.
+@@ -285,10 +281,10 @@ while :; do
+           fi
+         fi
+       elif [[ $lux =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+-        did_change=1
+         smoothed=$(awk -v o="${smoothed:-$lux}" -v n="$lux" -v w="$SMOOTHING" 'BEGIN { printf "%.4f\n", o * (1 - w) + n * w }')
+         smoothed_fx=""
+         if [[ $last =~ ^[0-9]+$ ]] && (( raw > 10#$last + 1 || raw < 10#$last - 1 )); then
++          did_change=1
+           base=$(target_nits "$smoothed" 1)
+           scale=$(awk -v r="$raw" -v m="$max" -v hi="$MAX_NITS" -v b="$base" 'BEGIN {
+             s = (r * hi / m) / b; if (s < 0.1) s = 0.1; if (s > 10) s = 10; printf "%.4f\n", s }')
+@@ -298,17 +294,17 @@ while :; do
+           want=$(nits_to_raw "$(target_nits "$smoothed" "$scale")" "$max")
+           if awk -v w="$want" -v r="$raw" -v p="$HYSTERESIS_PERCENT" -v m="$max" -v hi="$MAX_NITS" 'BEGIN {
+                d = w - r; if (d < 0) d = -d; lim = r * p / 100; if (lim < m * 2 / hi) lim = m * 2 / hi; exit !(d > lim) }'; then
++            did_change=1
+             for (( i = 1; i <= RAMP_STEPS; i++ )); do
+               write_raw "$(awk -v a="$raw" -v b="$want" -v i="$i" -v s="$RAMP_STEPS" 'BEGIN { printf "%d\n", int(a + (b - a) * i / s + 0.5) }')" || break
+               (( i < RAMP_STEPS )) && [[ $step_sleep != 0 ]] && read -r -t "$step_sleep" -u "$nap_fd" || :
+             done
+           elif [[ -z $last ]]; then
++            did_change=1
+             echo "$raw" >"$state_file"
+           fi
+         fi
+       fi
+-      [[ $lux != "$prev_lux" ]] && did_change=1
+-      prev_lux=$lux
+     fi
+   fi
+   [[ -n $once ]] && exit 0
+diff --git a/omarchy-mac/bin/omarchy-mac-truetone b/omarchy-mac/bin/omarchy-mac-truetone
+index 37ada9c..5250a7a 100644
+--- a/omarchy-mac/bin/omarchy-mac-truetone
++++ b/omarchy-mac/bin/omarchy-mac-truetone
+@@ -161,12 +161,15 @@ mkdir -p "$(dirname "$white_file")" 2>/dev/null
+ read -r cx cy < <(white_now)
+ [[ $(<"$out") == "$identity" ]] && { cx=$REFERENCE_X; cy=$REFERENCE_Y; }
+ 
++# Hold an idle read-only pipe fd so read -t sleeps without forking /usr/bin/sleep.
++exec {nap_fd}<> <(:)
++
+ move_to() { # x y: run the ramp, then remember the white
+-  local l
++  local l _nap
+   while read -r l; do
+     panel_on || return 1
+     printf '%s\n' "$l" >"$out" 2>/dev/null || return 1
+-    [[ $frame_sleep == 0 ]] || sleep "$frame_sleep"
++    [[ $frame_sleep == 0 ]] || read -r -t "$frame_sleep" -u "$nap_fd" _nap || :
+   done < <(ramp_lines "$cx" "$cy" "$1" "$2")
+   cx=$1; cy=$2
+   echo "$cx $cy" >"$white_file" 2>/dev/null
+@@ -183,9 +186,17 @@ steady_room_ok() {
+   (( 10#$li >= 10#$MIN_LUX && 10#$ri > 0 ))
+ }
+ 
+-# Hold an idle read-only pipe fd so read -t sleeps without forking /usr/bin/sleep.
+-exec {nap_fd}<> <(:)
++# True when integer Kelvin $1 is within 14 K of $2 (always inside DEADBAND_XY=0.0015).
++room_within_jitter() {
++  local r=$1 ref=$2 d
++  [[ -n $ref && $r =~ ^[0-9]+$ && $ref =~ ^[0-9]+$ ]] || return 1
++  d=$(( 10#$r - 10#$ref ))
++  (( d < 0 )) && d=$(( -d ))
++  (( d < 15 ))
++}
++
+ last_room=""
++checked_room=""
+ steady_ticks=0
+ steady_poll=$POLL_SECONDS
+ if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 5 )); then
+@@ -196,26 +207,59 @@ while :; do
+   did_change=0
+   if ! panel_on; then
+     last_room=""
++    checked_room=""
+   elif [[ -e $off_file ]]; then
+     if [[ $cx != "$REFERENCE_X" || $cy != "$REFERENCE_Y" ]]; then
+-      did_change=1
+-      far "$cx" "$cy" "$REFERENCE_X" "$REFERENCE_Y" && move_to "$REFERENCE_X" "$REFERENCE_Y"
++      if far "$cx" "$cy" "$REFERENCE_X" "$REFERENCE_Y"; then
++        move_to "$REFERENCE_X" "$REFERENCE_Y" && did_change=1
++      else
++        cx=$REFERENCE_X; cy=$REFERENCE_Y
++      fi
+       last_room=""
++      checked_room=""
+     fi
+   else
+     IFS= read -r lux <"$dir/in_illuminance_input" 2>/dev/null || lux=""
+     IFS= read -r room <"$dir/in_colortemp_input" 2>/dev/null || room=""
+-    # Fast path: when illuminance is above MIN_LUX and rounded Kelvin is unchanged,
+-    # room_white() and far() are identical; skip all awk/subshell forks.
+-    if [[ -n $last_room && ${room%.*} == "$last_room" ]] && steady_room_ok "$lux" "$room"; then
+-      :
++    # Fast path: when illuminance is above MIN_LUX and rounded Kelvin is within 14 K
++    # of the settled or last-checked sub-deadband baseline, skip all awk/subshell forks.
++    if steady_room_ok "$lux" "$room"; then
++      room_int=$(( 10#${room%%.*} ))
++      if ! room_within_jitter "$room_int" "$last_room" && ! room_within_jitter "$room_int" "$checked_room"; then
++        read -r tx ty < <(room_white "$room_int")
++        if far "$cx" "$cy" "$tx" "$ty"; then
++          if move_to "$tx" "$ty"; then
++            did_change=1
++            last_room=$room_int
++            checked_room=""
++          else
++            last_room=""
++            checked_room=""
++          fi
++        else
++          [[ -z $last_room ]] && last_room=$room_int
++          checked_room=$room_int
++        fi
++      fi
+     elif [[ -n $lux && -n $room ]] && awk -v l="$lux" -v m="$MIN_LUX" -v r="$room" 'BEGIN { exit !(l >= m && r > 0) }'; then
+-      did_change=1
+-      read -r tx ty < <(room_white "${room%.*}")
+-      far "$cx" "$cy" "$tx" "$ty" && move_to "$tx" "$ty"
+-      last_room=${room%.*}
++      room_int=${room%.*}
++      read -r tx ty < <(room_white "$room_int")
++      if far "$cx" "$cy" "$tx" "$ty"; then
++        if move_to "$tx" "$ty"; then
++          did_change=1
++          last_room=$room_int
++          checked_room=""
++        else
++          last_room=""
++          checked_room=""
++        fi
++      else
++        [[ -z $last_room ]] && last_room=$room_int
++        checked_room=$room_int
++      fi
+     else
+       last_room=""
++      checked_room=""
+     fi
+   fi
+   [[ -n $once ]] && exit 0
+diff --git a/omarchy-mac/test/brightness-auto-test.sh b/omarchy-mac/test/brightness-auto-test.sh
+index 34950af..23bae25 100644
+--- a/omarchy-mac/test/brightness-auto-test.sh
++++ b/omarchy-mac/test/brightness-auto-test.sh
+@@ -80,15 +80,25 @@ for cmd in awk cat systemctl sleep; do
+   chmod +x "$t/spybin/$cmd"
+ done
+ : >"$t/steady-execs"
+-PATH="$t/spybin:$t/bin:$PATH" HOME="$t" XDG_CONFIG_HOME="$t/config" XDG_RUNTIME_DIR="$t/run" \
++: >"$t/bri-xtrace"
++exec 9>"$t/bri-xtrace"
++PATH="$t/spybin:$t/bin:$PATH" BASH_XTRACEFD=9 HOME="$t" XDG_CONFIG_HOME="$t/config" XDG_RUNTIME_DIR="$t/run" \
+   OMARCHY_MAC_BRIGHTNESS_STEP_SLEEP=0 OMARCHY_MAC_BRIGHTNESS_DIR="$t/table" \
+   OMARCHY_MAC_IIO_ROOT="$t/iio" OMARCHY_MAC_BACKLIGHT_ROOT="$t/bl" OMARCHY_MAC_DT_COMPATIBLE="$t/compatible" \
+-  bash "$root/bin/omarchy-mac-brightness-auto" &
++  bash -x "$root/bin/omarchy-mac-brightness-auto" &
+ spid=$!
+-/usr/bin/sleep 0.9
++for lx in 75.4 74.6 76.1 75.2; do
++  echo "$lx" >"$t/iio/iio:device0/in_illuminance_input"
++  /usr/bin/sleep 0.22
++done
+ kill "$spid" 2>/dev/null || true
+ wait "$spid" 2>/dev/null || true
++exec 9>&-
+ [[ ! -s $t/steady-execs ]] || fail "steady loop spawned external commands: $(tr '\n' ' ' <"$t/steady-execs")"
++# Sub-hysteresis lux jitter must never trigger did_change=1 resets.
++bri_ticks=$(grep -c 'did_change=0$' "$t/bri-xtrace" || true)
++bri_resets=$(grep -c 'did_change=1$' "$t/bri-xtrace" || true)
++(( bri_ticks >= 3 && bri_resets == 0 )) || fail "sub-hysteresis lux jitter ticks=$bri_ticks did_change_resets=$bri_resets"
+ sed 's/^SMOOTHING=.*/SMOOTHING=1/' "$root/share/omarchy-mac/brightness/apple,j604.conf" >"$t/table/apple,j604.conf"
+ rm -rf "$t/run/systemd"
+ # A panel that is off (0) is not woken.
+diff --git a/omarchy-mac/test/truetone-test.sh b/omarchy-mac/test/truetone-test.sh
+index 1634a15..4654965 100644
+--- a/omarchy-mac/test/truetone-test.sh
++++ b/omarchy-mac/test/truetone-test.sh
+@@ -76,7 +76,7 @@ rm "$t/eDP-1-enabled"
+ 
+ # Steady-state zero-fork check: after the initial settle, steady ticks spawn 0 awk and 0 sleep.
+ mkdir -p "$t/ttfast" "$t/spybin"
+-sed 's/^POLL_SECONDS=.*/POLL_SECONDS=0.2/' "$root/share/omarchy-mac/truetone/apple,j604.conf" >"$t/ttfast/apple,j604.conf"
++sed 's/^POLL_SECONDS=.*/POLL_SECONDS=0.1/' "$root/share/omarchy-mac/truetone/apple,j604.conf" >"$t/ttfast/apple,j604.conf"
+ for cmd in awk sleep; do
+   printf '#!/bin/bash\necho %s >>"%s/tt-steady-execs"\nexec /usr/bin/%s "$@"\n' "$cmd" "$t" "$cmd" >"$t/spybin/$cmd"
+   chmod +x "$t/spybin/$cmd"
+@@ -85,6 +85,51 @@ echo 150 >"$t/iio/iio:device0/in_illuminance_input"
+ echo 3000 >"$t/iio/iio:device0/in_colortemp_input"
+ echo enabled >"$t/eDP-1-enabled"
+ : >"$t/tt-steady-execs"
++: >"$t/tt-xtrace"
++exec 9>"$t/tt-xtrace"
++PATH="$t/spybin:$t/bin:$PATH" BASH_XTRACEFD=9 OMARCHY_MAC_TRUETONE_FRAME_SLEEP=0 \
++  OMARCHY_MAC_TRUETONE_DIR="$t/ttfast" OMARCHY_MAC_IIO_ROOT="$t/iio" \
++  OMARCHY_MAC_DT_COMPATIBLE="$t/compatible" OMARCHY_MAC_PANEL_ADAPTATION="$t/dcp/panel_adaptation" \
++  OMARCHY_MAC_TRUETONE_OFF="$t/etc/truetone-off" OMARCHY_MAC_TRUETONE_WHITE="$t/white" \
++  OMARCHY_MAC_PANEL_CONNECTOR="$t/eDP-1-enabled" \
++  bash -x "$root/bin/omarchy-mac-truetone" &
++spid=$!
++/usr/bin/sleep 0.25
++# Clear spy log after initial settle; apply +/-10 K jitter and verify 0 awk, 0 sleep, 0 did_change resets.
++: >"$t/tt-steady-execs"
++for k in 3010 2992 3008 2995 3004 2998; do
++  echo "$k" >"$t/iio/iio:device0/in_colortemp_input"
++  /usr/bin/sleep 0.12
++done
++tt_awks=$(grep -c '^awk$' "$t/tt-steady-execs" || true)
++tt_sleeps=$(grep -c '^sleep$' "$t/tt-steady-execs" || true)
++(( tt_awks == 0 && tt_sleeps == 0 )) || { kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fail "10 K jitter spawned awk=$tt_awks sleep=$tt_sleeps"; }
++# Sub-deadband 30 K shift must not move the panel or reset steady_ticks (did_change stays 0).
++cp "$t/dcp/panel_adaptation" "$t/jitter-before"
++echo 3030 >"$t/iio/iio:device0/in_colortemp_input"
++/usr/bin/sleep 0.25
++cmp -s "$t/jitter-before" "$t/dcp/panel_adaptation" || { kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fail "sub-deadband 30 K shift moved panel"; }
++# After checking 3030 once, +/-10 K jitter around 3030 spawns 0 awk and 0 sleep.
++: >"$t/tt-steady-execs"
++for k in 3038 3022 3035; do
++  echo "$k" >"$t/iio/iio:device0/in_colortemp_input"
++  /usr/bin/sleep 0.12
++done
++tt_awks2=$(grep -c '^awk$' "$t/tt-steady-execs" || true)
++tt_sleeps2=$(grep -c '^sleep$' "$t/tt-steady-execs" || true)
++kill "$spid" 2>/dev/null || true
++wait "$spid" 2>/dev/null || true
++exec 9>&-
++(( tt_awks2 == 0 && tt_sleeps2 == 0 )) || fail "post-30K jitter spawned awk=$tt_awks2 sleep=$tt_sleeps2"
++# Verify multiple ticks ran and sub-deadband jitter/30 K shift caused 0 did_change resets.
++tt_ticks=$(grep -c 'did_change=0$' "$t/tt-xtrace" || true)
++tt_resets=$(grep -c 'did_change=1$' "$t/tt-xtrace" || true)
++(( tt_ticks >= 5 && tt_resets == 0 )) || fail "sub-deadband jitter/drift ticks=$tt_ticks did_change_resets=$tt_resets"
++
++# Slow monotonic +10 K drift accumulates past 15 K and triggers True Tone past the deadband.
++echo 150 >"$t/iio/iio:device0/in_illuminance_input"
++echo 3000 >"$t/iio/iio:device0/in_colortemp_input"
++cp "$t/dcp/panel_adaptation" "$t/drift-before"
+ PATH="$t/spybin:$t/bin:$PATH" OMARCHY_MAC_TRUETONE_FRAME_SLEEP=0 \
+   OMARCHY_MAC_TRUETONE_DIR="$t/ttfast" OMARCHY_MAC_IIO_ROOT="$t/iio" \
+   OMARCHY_MAC_DT_COMPATIBLE="$t/compatible" OMARCHY_MAC_PANEL_ADAPTATION="$t/dcp/panel_adaptation" \
+@@ -92,12 +137,27 @@ PATH="$t/spybin:$t/bin:$PATH" OMARCHY_MAC_TRUETONE_FRAME_SLEEP=0 \
+   OMARCHY_MAC_PANEL_CONNECTOR="$t/eDP-1-enabled" \
+   bash "$root/bin/omarchy-mac-truetone" &
+ spid=$!
+-/usr/bin/sleep 0.9
++for k in 3010 3020 3030 3040 3050 3060 3070 3080 3090 3100 3120 3150 3200; do
++  echo "$k" >"$t/iio/iio:device0/in_colortemp_input"
++  /usr/bin/sleep 0.12
++done
+ kill "$spid" 2>/dev/null || true
+ wait "$spid" 2>/dev/null || true
+-tt_awks=$(grep -c '^awk$' "$t/tt-steady-execs" || true)
+-tt_sleeps=$(grep -c '^sleep$' "$t/tt-steady-execs" || true)
+-(( tt_awks <= 4 && tt_sleeps == 0 )) || fail "steady loop spawned awk=$tt_awks sleep=$tt_sleeps"
++! cmp -s "$t/drift-before" "$t/dcp/panel_adaptation" || fail "slow monotonic drift past deadband did not move white"
++
++# Large K jump with non-zero frame_sleep ramps smoothly with 0 /usr/bin/sleep forks.
++: >"$t/tt-steady-execs"
++echo 800 >"$t/iio/iio:device0/in_illuminance_input"
++echo 6504 >"$t/iio/iio:device0/in_colortemp_input"
++PATH="$t/spybin:$t/bin:$PATH" OMARCHY_MAC_TRUETONE_ONCE=1 OMARCHY_MAC_TRUETONE_FRAME_SLEEP=0.001 \
++  OMARCHY_MAC_TRUETONE_DIR="$root/share/omarchy-mac/truetone" OMARCHY_MAC_IIO_ROOT="$t/iio" \
++  OMARCHY_MAC_DT_COMPATIBLE="$t/compatible" OMARCHY_MAC_PANEL_ADAPTATION="$t/dcp/panel_adaptation" \
++  OMARCHY_MAC_TRUETONE_OFF="$t/etc/truetone-off" OMARCHY_MAC_TRUETONE_WHITE="$t/white" \
++  OMARCHY_MAC_PANEL_CONNECTOR="$t/eDP-1-enabled" \
++  bash "$root/bin/omarchy-mac-truetone"
++w=$(diff9 "1 0 0 0 1 0 0 0 1"); awk -v w="$w" 'BEGIN { exit !(w < 0.01) }' || fail "non-zero frame_sleep ramp target: $w"
++ramp_sleeps=$(grep -c '^sleep$' "$t/tt-steady-execs" || true)
++(( ramp_sleeps == 0 )) || fail "ramp spawned sleep=$ramp_sleeps"
+ rm -f "$t/eDP-1-enabled"
+ 
+ # No table, no sensor or no panel_adaptation (an older kernel): nothing happens.
+-- 
+2.55.0
+

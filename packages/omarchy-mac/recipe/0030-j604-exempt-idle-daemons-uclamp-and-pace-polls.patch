@@ -1,0 +1,379 @@
+From a8aae1192f3dd4e3e38ead15acffbd4a39a994b0 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 06:16:50 -0600
+Subject: [PATCH] omarchy-mac: exempt idle background daemons from uclamp floor
+ and pace polls
+
+On Apple Silicon (T8132 J604, E-core capacity 488 vs P-core 1024),
+omarchy-powerprofiles-floor applies uclamp_min=768 in balanced and
+uclamp_min=1024 in performance to every process of logged-in users.
+Both values exceed E-core capacity, steering periodic idle background
+daemons onto P-cores in both balanced and performance profiles.
+
+1. Run omarchy-powerprofiles-floor through a thin Apple Silicon wrapper
+   (/usr/lib/omarchy-mac/powerprofiles-floor-monitor) that keeps the
+   full profile floor on interactive apps, shells, compilers, benchmarks,
+   and Hyprland while resetting pure idle background user daemons
+   (omarchy-mac ambient/audio helpers, owed, omarchy-hyprland*,
+   omarchy-hw-laptop*, PipeWire/WirePlumber, dbus-broker, portals,
+   hypridle, swayosd, mako, at-spi) to uclamp_min=0 so EAS places their
+   periodic wakeups on E-cores.
+2. Raise omarchy-mac-brightness-auto and omarchy-mac-truetone steady-
+   state backoff from 3 s to 5 s (snapping back to 1 s immediately on
+   any light or display state change).
+3. Avoid steady-state loginctl and systemctl MainPID subprocess forks
+   every 10 s in omarchy-audio-watchdog by reading logind session state
+   from /run/systemd/sessions/<id> and caching verified /proc/<pid>/stat
+   start times.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ omarchy-mac/bin/omarchy-audio-watchdog        |  24 ++-
+ omarchy-mac/bin/omarchy-mac-brightness-auto   |   4 +-
+ omarchy-mac/bin/omarchy-mac-truetone          |   4 +-
+ omarchy-mac/lib/powerprofiles-floor-monitor   | 169 ++++++++++++++++++
+ omarchy-mac/test/powerprofiles-floor-test.sh  |  50 +++++-
+ .../omarchy-mac-powerprofiles-floor.service   |   2 +-
+ 6 files changed, 244 insertions(+), 9 deletions(-)
+ create mode 100755 omarchy-mac/lib/powerprofiles-floor-monitor
+
+diff --git a/omarchy-mac/bin/omarchy-audio-watchdog b/omarchy-mac/bin/omarchy-audio-watchdog
+index e9eb6d4..c9bdd20 100755
+--- a/omarchy-mac/bin/omarchy-audio-watchdog
++++ b/omarchy-mac/bin/omarchy-audio-watchdog
+@@ -60,6 +60,7 @@ class System:
+     def __init__(self):
+         self.runtime = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/' + str(os.getuid())))
+         self.ticks = os.sysconf('SC_CLK_TCK')
++        self._cached_pids = {}
+ 
+     def boottime(self):
+         return time.clock_gettime(time.CLOCK_BOOTTIME)
+@@ -89,6 +90,14 @@ class System:
+         session = os.environ.get('XDG_SESSION_ID')
+         if not session:
+             return False
++        # Fast path: read logind's state file directly to avoid forking loginctl
++        # every TICK seconds at idle.
++        try:
++            for line in Path('/run/systemd/sessions', session).read_text().splitlines():
++                if line.startswith('STATE='):
++                    return line == 'STATE=active'
++        except OSError:
++            pass
+         state = self.output('loginctl', 'show-session', session, '-p', 'Active', '-p', 'State', '--value')
+         return state is not None and state.split() == ['yes', 'active']
+ 
+@@ -106,8 +115,21 @@ class System:
+         return 'other'
+ 
+     def main_pid(self, unit):
++        cached = self._cached_pids.get(unit)
++        if cached is not None:
++            pid, start = cached
++            info = self.stat(pid)
++            if info is not None and info[1] == start:
++                return pid
++            self._cached_pids.pop(unit, None)
+         pid = self.output('systemctl', '--user', 'show', '-p', 'MainPID', '--value', unit)
+-        return int(pid) if pid and pid.isdecimal() and pid != '0' else None
++        if not (pid and pid.isdecimal() and pid != '0'):
++            return None
++        pid_int = int(pid)
++        info = self.stat(pid_int)
++        if info is not None:
++            self._cached_pids[unit] = (pid_int, info[1])
++        return pid_int
+ 
+     def stat(self, pid):
+         # (cpu seconds, start seconds since boot) of a live process, or None.
+diff --git a/omarchy-mac/bin/omarchy-mac-brightness-auto b/omarchy-mac/bin/omarchy-mac-brightness-auto
+index e3c9b6c..4a7c8ee 100644
+--- a/omarchy-mac/bin/omarchy-mac-brightness-auto
++++ b/omarchy-mac/bin/omarchy-mac-brightness-auto
+@@ -215,8 +215,8 @@ exec {nap_fd}<> <(:)
+ 
+ steady_ticks=0
+ steady_poll=$POLL_SECONDS
+-if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 3 )); then
+-  steady_poll=3
++if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 5 )); then
++  steady_poll=5
+ fi
+ smoothed=""
+ smoothed_fx=""
+diff --git a/omarchy-mac/bin/omarchy-mac-truetone b/omarchy-mac/bin/omarchy-mac-truetone
+index ae599c2..37ada9c 100644
+--- a/omarchy-mac/bin/omarchy-mac-truetone
++++ b/omarchy-mac/bin/omarchy-mac-truetone
+@@ -188,8 +188,8 @@ exec {nap_fd}<> <(:)
+ last_room=""
+ steady_ticks=0
+ steady_poll=$POLL_SECONDS
+-if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 3 )); then
+-  steady_poll=3
++if [[ $POLL_SECONDS =~ ^[1-9][0-9]*$ ]] && (( POLL_SECONDS < 5 )); then
++  steady_poll=5
+ fi
+ 
+ while :; do
+diff --git a/omarchy-mac/lib/powerprofiles-floor-monitor b/omarchy-mac/lib/powerprofiles-floor-monitor
+new file mode 100755
+index 0000000..08d9d89
+--- /dev/null
++++ b/omarchy-mac/lib/powerprofiles-floor-monitor
+@@ -0,0 +1,169 @@
++#!/bin/bash
++# Run omarchy-powerprofiles-floor on Apple Silicon while keeping pure idle
++# background user daemons at uclamp_min=0 so EAS places their periodic wakeups
++# on efficiency cores instead of waking performance cores.
++#
++# Interactive applications, shells, compilers, benchmarks, and the compositor
++# retain the full profile floor (768 in balanced, 1024 in performance, 0 in
++# power-saver).
++set -euo pipefail
++omarchy-hw-apple-silicon || exit 0
++
++FLOOR_BIN=${OMARCHY_FLOOR_BIN:-/usr/bin/omarchy-powerprofiles-floor}
++UCLAMPSET_BIN=${OMARCHY_UCLAMPSET_BIN:-uclampset}
++PROC_ROOT=${OMARCHY_PROC_ROOT:-/proc}
++SETTLE_SECONDS=${OMARCHY_FLOOR_SETTLE_SECONDS:-0.5}
++FOLLOWUP_SECONDS=${OMARCHY_FLOOR_FOLLOWUP_SECONDS:-2}
++
++# Pure low-CPU background user daemons that do not benefit from P-core clamping.
++# Matched against basename of argv[0] (or script argv for interpreters) in
++# /proc/<pid>/cmdline. Entries containing '*' use bash glob prefix matching.
++EXEMPT_PROCS=(
++  omarchy-mac-brightness-auto
++  omarchy-brightness-keyboard-auto
++  omarchy-audio-asahi-mic-map
++  omarchy-audio-watchdog
++  owed
++  'omarchy-hyprland*'
++  'omarchy-hw-laptop*'
++  pipewire
++  pipewire-pulse
++  wireplumber
++  dbus-broker
++  dbus-broker-launch
++  xdg-desktop-portal
++  xdg-desktop-portal-hyprland
++  xdg-desktop-portal-gtk
++  hypridle
++  swayosd-server
++  mako
++  at-spi-bus-launcher
++  at-spi2-registryd
++)
++
++is_exempt_name() {
++  local name=$1 e
++  for e in "${EXEMPT_PROCS[@]}"; do
++    # shellcheck disable=SC2053
++    [[ $name == $e ]] && return 0
++  done
++  return 1
++}
++
++is_interpreter_name() {
++  case $1 in
++    sh|bash|dash|zsh|env|python|python[0-9]*) return 0 ;;
++  esac
++  return 1
++}
++
++exempt_background_daemons() {
++  local pdir pid uid_line uid arg0 arg1 name0 name1 matched i
++  local -a args
++
++  command -v "$UCLAMPSET_BIN" >/dev/null 2>&1 || return 0
++
++  for pdir in "$PROC_ROOT"/[0-9]*; do
++    [[ -d $pdir && -r $pdir/status && -r $pdir/cmdline ]] || continue
++    pid=${pdir##*/}
++    uid=""
++    while IFS= read -r uid_line; do
++      if [[ $uid_line == Uid:* ]]; then
++        set -- $uid_line
++        uid=${2:-}
++        break
++      fi
++    done <"$pdir/status" 2>/dev/null || continue
++    [[ $uid =~ ^[0-9]+$ ]] && (( uid >= 1000 )) || continue
++
++    args=()
++    while IFS= read -r -d '' arg0 || [[ -n $arg0 ]]; do
++      args+=("$arg0")
++      (( ${#args[@]} >= 4 )) && break
++    done <"$pdir/cmdline" 2>/dev/null || true
++    (( ${#args[@]} >= 1 )) || continue
++
++    name0=${args[0]##*/}
++    matched=0
++    if is_exempt_name "$name0"; then
++      matched=1
++    elif is_interpreter_name "$name0" && (( ${#args[@]} >= 2 )); then
++      i=1
++      while (( i < ${#args[@]} )); do
++        arg1=${args[i]}
++        i=$((i + 1))
++        [[ $arg1 == -* ]] && continue
++        name1=${arg1##*/}
++        if [[ $name0 == env ]] && is_interpreter_name "$name1"; then
++          continue
++        fi
++        if is_exempt_name "$name1"; then
++          matched=1
++        fi
++        break
++      done
++    fi
++
++    if (( matched )); then
++      "$UCLAMPSET_BIN" -m 0 -a -p "$pid" >/dev/null 2>&1 || true
++    fi
++  done
++}
++
++if [[ ${1:-} == "--exempt-once" ]]; then
++  exempt_background_daemons
++  exit 0
++fi
++
++child_pid=""
++cleanup() {
++  if [[ -n $child_pid ]]; then
++    kill "$child_pid" 2>/dev/null || true
++    wait "$child_pid" 2>/dev/null || true
++  fi
++}
++trap cleanup EXIT INT TERM
++
++"$FLOOR_BIN" monitor &
++child_pid=$!
++
++exec {nap_fd}<> <(:)
++nap() {
++  local dur=$1
++  [[ -n $dur && $dur != 0 && $dur != 0.0 ]] || return 0
++  read -r -t "$dur" -u "$nap_fd" || :
++}
++
++run_exempt_sweep() {
++  nap "$SETTLE_SECONDS"
++  exempt_background_daemons
++  if [[ -n $FOLLOWUP_SECONDS && $FOLLOWUP_SECONDS != 0 && $FOLLOWUP_SECONDS != 0.0 ]]; then
++    nap "$FOLLOWUP_SECONDS"
++    exempt_background_daemons
++  fi
++}
++
++run_exempt_sweep
++
++if ! command -v dbus-monitor >/dev/null 2>&1; then
++  wait "$child_pid"
++  exit $?
++fi
++
++while IFS= read -r line; do
++  if ! kill -0 "$child_pid" 2>/dev/null; then
++    break
++  fi
++  case $line in
++    *member=PropertiesChanged*|*member=SessionNew*)
++      run_exempt_sweep
++      ;;
++  esac
++done < <(
++  dbus-monitor --system \
++    "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/UPower/PowerProfiles'" \
++    "type='signal',interface='org.freedesktop.login1.Manager',member='SessionNew'" \
++    2>/dev/null
++)
++
++wait "$child_pid"
+diff --git a/omarchy-mac/test/powerprofiles-floor-test.sh b/omarchy-mac/test/powerprofiles-floor-test.sh
+index e05c608..09ff111 100644
+--- a/omarchy-mac/test/powerprofiles-floor-test.sh
++++ b/omarchy-mac/test/powerprofiles-floor-test.sh
+@@ -29,13 +29,15 @@ echo 'disable *' >"$root/usr/lib/systemd/system-preset/99-default.preset"
+ floor() { PATH="$work/bin:$PATH" "$setup" "$root" 2>&1; }
+ 
+ [[ -f $root/usr/lib/systemd/system/$unit ]] || fail 'the package ships the floor unit'
+-grep -qx 'ExecStart=/usr/bin/omarchy-powerprofiles-floor monitor' "$root/usr/lib/systemd/system/$unit" ||
+-  fail 'the unit runs the runtime command'
++[[ -x $root/usr/lib/omarchy-mac/powerprofiles-floor-monitor ]] ||
++  fail 'the package ships the Apple Silicon floor monitor wrapper'
++grep -qx 'ExecStart=/usr/lib/omarchy-mac/powerprofiles-floor-monitor' "$root/usr/lib/systemd/system/$unit" ||
++  fail 'the unit runs the Apple Silicon floor monitor wrapper'
+ grep -qx 'ConditionPathExists=/usr/bin/omarchy-powerprofiles-floor' "$root/usr/lib/systemd/system/$unit" ||
+   fail 'the unit is skipped, not failed, without the runtime command'
+ grep -qx 'WantedBy=graphical.target' "$root/usr/lib/systemd/system/$unit" ||
+   fail 'the unit is wanted by graphical.target, after power-profiles-daemon, without a cycle'
+-pass 'the package ships a floor unit that runs the runtime command'
++pass 'the package ships a floor unit that runs the Apple Silicon floor monitor wrapper'
+ 
+ output=$(floor)
+ [[ ! -e $wants && ! -e $marker ]] || fail 'setup waits for a runtime with omarchy-powerprofiles-floor'
+@@ -98,3 +100,45 @@ elif probe=$(systemd-analyze --root="$other" verify --man=no /usr/lib/systemd/sy
+ else
+   pass 'systemd-analyze cannot verify units here; floor unit verification not run'
+ fi
++
++# Verify powerprofiles-floor-monitor --exempt-once resets only idle user daemons
++# (including owed, omarchy-hyprland*, omarchy-hw-laptop*, watchdog, pipewire)
++# while leaving root processes, Hyprland, interactive shells, and benchmarks untouched.
++mock_proc="$work/proc"
++uclamp_log="$work/uclampset.log"
++: >"$uclamp_log"
++cat >"$work/bin/uclampset" <<EOF
++#!/bin/bash
++printf '%s\n' "\$*" >>"$uclamp_log"
++EOF
++chmod +x "$work/bin/uclampset"
++
++add_mock_proc() {
++  local pid=$1 uid=$2
++  shift 2
++  mkdir -p "$mock_proc/$pid"
++  printf 'Name:\tproc\nUid:\t%s\t%s\t%s\t%s\n' "$uid" "$uid" "$uid" "$uid" >"$mock_proc/$pid/status"
++  printf '%s\0' "$@" >"$mock_proc/$pid/cmdline"
++}
++
++add_mock_proc 100 0    /usr/bin/owed
++add_mock_proc 200 1000 /usr/bin/python3 -u /usr/bin/omarchy-audio-watchdog
++add_mock_proc 201 1000 /usr/bin/pipewire
++add_mock_proc 202 1000 /usr/bin/owed
++add_mock_proc 203 1000 /bin/bash /usr/bin/omarchy-hyprland-monitor
++add_mock_proc 204 1000 /usr/bin/omarchy-hw-laptop-power
++add_mock_proc 205 1000 /usr/bin/env bash /usr/bin/omarchy-hw-laptop-closed
++add_mock_proc 206 1000 /usr/bin/Hyprland
++add_mock_proc 207 1000 /usr/local/bin/rb-S-linux cpun 5 10
++add_mock_proc 208 1000 /bin/bash /tmp/benchmark.sh
++add_mock_proc 209 1000 /usr/bin/grep owed /tmp/log
++
++PATH="$work/bin:$PATH" OMARCHY_PROC_ROOT="$mock_proc" OMARCHY_UCLAMPSET_BIN="$work/bin/uclampset" \
++  "$root/usr/lib/omarchy-mac/powerprofiles-floor-monitor" --exempt-once
++
++got_exempt=$(sort "$uclamp_log" | paste -sd ';' -)
++want_exempt='-m 0 -a -p 200;-m 0 -a -p 201;-m 0 -a -p 202;-m 0 -a -p 203;-m 0 -a -p 204;-m 0 -a -p 205'
++[[ $got_exempt == "$want_exempt" ]] ||
++  fail 'the floor monitor exempts only idle user background daemons' "got: $got_exempt"
++pass 'the floor monitor exempts idle user daemons while keeping Hyprland and benchmarks clamped'
++
+diff --git a/omarchy-mac/vendor/systemd/system/omarchy-mac-powerprofiles-floor.service b/omarchy-mac/vendor/systemd/system/omarchy-mac-powerprofiles-floor.service
+index 371e0ba..59115c9 100644
+--- a/omarchy-mac/vendor/systemd/system/omarchy-mac-powerprofiles-floor.service
++++ b/omarchy-mac/vendor/systemd/system/omarchy-mac-powerprofiles-floor.service
+@@ -5,7 +5,7 @@ ConditionPathExists=/usr/bin/omarchy-powerprofiles-floor
+ 
+ [Service]
+ ExecCondition=/usr/bin/omarchy-hw-apple-silicon
+-ExecStart=/usr/bin/omarchy-powerprofiles-floor monitor
++ExecStart=/usr/lib/omarchy-mac/powerprofiles-floor-monitor
+ ExecStopPost=/usr/bin/omarchy-powerprofiles-floor release
+ Restart=on-failure
+ RestartSec=2
+-- 
+2.55.0
+

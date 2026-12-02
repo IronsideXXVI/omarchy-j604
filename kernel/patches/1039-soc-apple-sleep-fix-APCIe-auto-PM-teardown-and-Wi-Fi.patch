@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 06:32:22 -0600
+Subject: [PATCH 1039/1042] soc: apple: sleep: fix APCIe auto-PM teardown and
+ Wi-Fi BAR0 SError on resume
+
+During repeated T8132 deep-sleep cycles with hardware AUTO_ENABLE active
+on apcie_sys_st and apcie_phy_sw, a wake failure left PCIe port 0
+(BCM4388 Wi-Fi, 0000:01:00.0) unlinked and triggered an asynchronous
+fabric SError on CPU 1 at BAR0 + 0x2000 (0xb82002000, PCIe2 core
+registers).
+
+Fix all three interacting defects along this path:
+
+1. drivers/soc/apple/sleep.c:
+   - In sleep_ps_wait_on(), wait for PS_ACTUAL to reach the full target
+     state rather than merely non-zero.
+   - Mask hardware-owned PS_BUSY in sleep_ps_lower_start() and
+     sleep_ps_lower_finish(), and make sleep_ps_lower() wait for the
+     domain to wake after clearing PS_AUTO_ENABLE before writing
+     PS_TARGET = 0, matching the two-step lowering rule to avoid
+     latching BUSY on auto-gated domains.
+   - In apple_sleep_lower_apcie(), clear PS_AUTO_ENABLE and wait for
+     full power on apcie_sys_st, apcie_sys_gp, and apcie_phy_sw before
+     stopping ports, powering off the PHY/clkgen, and disabling AXI
+     links, then lower each domain in order via sleep_ps_lower_finish().
+     This prevents skipped PHY/clkgen teardown when apcie_sys_st is
+     auto-gated (PS_ACTUAL = 0), mid-MMIO auto-gating races, and BUSY
+     latches.
+
+2. drivers/pci/controller/pcie-apple.c:
+   - Record each unmanaged relink port bus number at probe and return
+     NULL from apple_pcie_map_bus() for downstream buses while
+     port->link_failed is set, so config space reads cleanly report
+     absent endpoints instead of touching a dead link.
+   - Retry link training in apple_pcie_relink_port() with
+     apple_pcie_port_reset_endpoint() up to LINK_RESET_RETRIES (matching
+     probe and SD power-up), and clear port->link_failed on success.
+
+3. drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c:
+   - In brcmf_pcie_pm_enter_D3(), mark the device d3_suspended, drain
+     any running IRQ thread via synchronize_irq(), and mask mailboxmask
+     while leaving intmask intact for hot-resume detection.
+   - Guard brcmf_pcie_quick_check_isr() against replayed/spurious MSIs
+     while d3_suspended, and verify pci_device_is_present() in
+     brcmf_pcie_pm_leave_D3() before clearing d3_suspended or reading
+     BAR0 + 0x2000 (intmask), avoiding a fabric SError when a host port
+     fails to relink after deep sleep.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 16 ++++
+ drivers/pci/controller/pcie-apple.c           | 47 +++++++++---
+ drivers/soc/apple/sleep.c                     | 73 +++++++++++++------
+ 3 files changed, 104 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index f4ed5b23d..2880f4621 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -457,6 +457,7 @@ struct brcmf_pciedev_info {
+ 	struct brcmf_otp_params otp;
+ 	bool fwseed;
+ 	bool fw_dead;
++	bool d3_suspended;
+ 	u32 recoveries;
+ 	unsigned long recovery_window;
+ #ifdef DEBUG
+@@ -1227,6 +1228,9 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+ 
++	if (READ_ONCE(devinfo->d3_suspended))
++		return IRQ_NONE;
++
+ 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
+ 		brcmf_pcie_intr_disable(devinfo);
+ 		brcmf_dbg(PCIE, "Enter\n");
+@@ -3465,6 +3469,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	}
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	WRITE_ONCE(devinfo->d3_suspended, true);
++	if (devinfo->irq_allocated)
++		synchronize_irq(devinfo->pdev->irq);
++	brcmf_pcie_intr_disable(devinfo);
+ 	ret = apple_radio_sleep_endpoint_suspended(dev);
+ 	if (ret)
+ 		brcmf_pcie_pm_leave_D3(dev);
+@@ -3502,6 +3510,14 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 		return 0;
+ 	}
+ 
++	if (!pci_device_is_present(devinfo->pdev)) {
++		brcmf_err(bus, "PCIe device absent on resume, skipping BAR access\n");
++		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
++		return -ENODEV;
++	}
++	WRITE_ONCE(devinfo->d3_suspended, false);
++
+ 	/* Check if device is still up and running, if so we are ready */
+ 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+ 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 1f92eaebc..366a5cc08 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -621,6 +621,7 @@ struct apple_pcie_port {
+ 	/* Its link was up when a deep sleep began; clocked again after the wake */
+ 	bool			relink_up;
+ 	bool			relink_ok;
++	u8			relink_bus;
+ 	bool			needs_stop;
+ 	bool			link_failed;
+ 	bool			irq_disabled;
+@@ -4164,6 +4165,12 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
+ 		}
+ 		return NULL;
+ 	}
++	if (pcie->relink && bus->number != cfg->busr.start) {
++		list_for_each_entry(port, &pcie->ports, entry)
++			if (port->relink_bus && port->relink_bus == bus->number)
++				return READ_ONCE(port->link_failed) ? NULL :
++				       pci_ecam_map_bus(bus, devfn, where);
++	}
+ 	if (!pcie->hw->root_bus_only)
+ 		return pci_ecam_map_bus(bus, devfn, where);
+ 
+@@ -6327,10 +6334,18 @@ static struct apple_pcie_port *apple_pcie_relink_port_of(struct apple_pcie *pcie
+ static void apple_pcie_relink_probe(struct apple_pcie *pcie)
+ {
+ 	struct device *dev = pcie->dev;
++	struct apple_pcie_port *port;
+ 	const __be32 *map;
+ 	unsigned int i, j;
+ 	int len, ret = 0;
+ 
++	list_for_each_entry(port, &pcie->ports, entry) {
++		u32 start;
++
++		if (!of_property_read_u32_index(port->np, "bus-range", 0, &start))
++			port->relink_bus = start;
++	}
++
+ 	map = of_get_property(dev->of_node, "iommu-map", &len);
+ 	len = map ? len / sizeof(*map) : 0;
+ 	for (i = 0; !ret && i + 4 <= len; i += 4) {
+@@ -6415,7 +6430,7 @@ static int apple_pcie_relink_clock(struct apple_pcie *pcie, struct apple_pcie_po
+ static int apple_pcie_relink_port(struct apple_pcie *pcie, struct apple_pcie_port *port)
+ {
+ 	u32 stat;
+-	int i, ret;
++	int attempt, i, ret;
+ 
+ 	if (port->phy) {
+ 		rmw_clear(PHY_LANE_CFG_REFBUF_OFF, port->phy + PHY_LANE_CFG);
+@@ -6434,10 +6449,19 @@ static int apple_pcie_relink_port(struct apple_pcie *pcie, struct apple_pcie_por
+ 	apple_pcie_tunnel_restore_irq_hw(port);
+ 	for_each_set_bit(i, port->sid_map, port->sid_map_sz)
+ 		apple_pcie_rid2sid_write(port, i, port->saved_rid2sid[i]);
+-	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+-	ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
+-					 stat & PORT_LINKSTS_UP, 1000,
+-					 link_up_timeout * USEC_PER_MSEC);
++	for (attempt = 0; ; attempt++) {
++		apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++		ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
++						 stat & PORT_LINKSTS_UP, 1000,
++						 link_up_timeout * USEC_PER_MSEC);
++		if (!ret || !port->perst || attempt == LINK_RESET_RETRIES)
++			break;
++		dev_info(pcie->dev, "port %pOF relink down (LTSSM %#x), resetting endpoint\n",
++			 port->np, apple_pcie_port_ltssm(pcie, port));
++		ret = apple_pcie_port_reset_endpoint(pcie, port);
++		if (ret)
++			break;
++	}
+ 	if (ret)
+ 		return ret;
+ 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+@@ -6458,10 +6482,15 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 			err = port->relink_up ? apple_pcie_relink_port(pcie, port) :
+ 						apple_pcie_relink_clock(pcie, port);
+ 			port->relink_ok = !err;
+-			if (err && port->relink_up) {
+-				dev_err(pcie->dev, "port %pOF not back after deep sleep: %d\n",
+-					port->np, err);
+-				WRITE_ONCE(port->link_failed, true);
++			if (port->relink_up) {
++				if (err) {
++					dev_err(pcie->dev,
++						"port %pOF not back after deep sleep: %d\n",
++						port->np, err);
++					WRITE_ONCE(port->link_failed, true);
++				} else {
++					WRITE_ONCE(port->link_failed, false);
++				}
+ 			}
+ 			if (err)
+ 				ret = ret ?: err;
+diff --git a/drivers/soc/apple/sleep.c b/drivers/soc/apple/sleep.c
+index aac0e85fd..6bf3f6876 100644
+--- a/drivers/soc/apple/sleep.c
++++ b/drivers/soc/apple/sleep.c
+@@ -93,6 +93,7 @@ struct aura_s2r_mailbox {
+ /* PS word */
+ #define PS_AUTO_ENABLE		BIT(28)
+ #define PS_UNLATCH		BIT(12)
++#define PS_BUSY			BIT(11)
+ #define PS_DEV_DISABLE		BIT(10)
+ #define PS_FLAGS		GENMASK(9, 8)
+ #define PS_ACTUAL		GENMASK(7, 4)
+@@ -1341,7 +1342,7 @@ static u32 sleep_ps_lower_start(struct apple_sleep *s, u32 offset)
+ 	u32 val = readl(reg);
+ 
+ 	if (val & PS_AUTO_ENABLE) {
+-		val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
++		val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
+ 		writel(val, reg);
+ 	}
+ 
+@@ -1350,12 +1351,33 @@ static u32 sleep_ps_lower_start(struct apple_sleep *s, u32 offset)
+ 
+ static void sleep_ps_lower_finish(struct apple_sleep *s, u32 offset, u32 val)
+ {
+-	writel((val & ~PS_TARGET) | PS_FLAGS, s->ps + offset);
++	writel((val & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, s->ps + offset);
++}
++
++/* A domain the hardware idled under AUTO_ENABLE comes back once that's cleared. */
++static bool sleep_ps_wait_on(struct apple_sleep *s, u32 offset, u32 val)
++{
++	u32 target = FIELD_GET(PS_TARGET, val);
++
++	if (!target)
++		return false;
++
++	return !readl_poll_timeout_atomic(s->ps + offset, val,
++					  FIELD_GET(PS_ACTUAL, val) == target, 1,
++					  PS_OFF_TIMEOUT_US);
+ }
+ 
+ static void sleep_ps_lower(struct apple_sleep *s, u32 offset)
+ {
+-	sleep_ps_lower_finish(s, offset, sleep_ps_lower_start(s, offset));
++	void __iomem *reg = s->ps + offset;
++	u32 val = readl(reg);
++
++	if (val & PS_AUTO_ENABLE) {
++		val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
++		writel(val, reg);
++		sleep_ps_wait_on(s, offset, val);
++	}
++	sleep_ps_lower_finish(s, offset, val);
+ }
+ 
+ /*
+@@ -1390,16 +1412,6 @@ static int sleep_ps_raise(struct apple_sleep *s, u32 offset)
+ 	return ret;
+ }
+ 
+-/* A domain the hardware idled under AUTO_ENABLE comes back once that's cleared. */
+-static bool sleep_ps_wait_on(struct apple_sleep *s, u32 offset, u32 val)
+-{
+-	if (!FIELD_GET(PS_TARGET, val))
+-		return false;
+-
+-	return !readl_poll_timeout_atomic(s->ps + offset, val, FIELD_GET(PS_ACTUAL, val), 1,
+-					  PS_OFF_TIMEOUT_US);
+-}
+-
+ static int sleep_ps_wait_off(struct apple_sleep *s, u32 offset)
+ {
+ 	u32 val;
+@@ -1497,7 +1509,6 @@ EXPORT_SYMBOL_GPL(apple_sleep_domain_is_down);
+  * target 4 and 0, released with the domain off, then raised again, its DARTs' state kept. The
+  * caller has cleared the run bit, and starts the firmware after.
+  */
+-#define PS_BUSY			BIT(11)
+ #define PS_RESET		BIT(31)
+ #define PS_ENGINE_RESET_4	0x8f000244
+ #define PS_ENGINE_RESET_0	0x80000000
+@@ -2523,17 +2534,34 @@ static void sleep_apcie_clk_off(struct apple_sleep *s)
+ static void apple_sleep_lower_apcie(struct apple_sleep *s)
+ {
+ 	const struct apple_sleep_domains *d = &s->soc->ps;
+-	u32 val;
++	u32 st_val, gp_val, phy_val;
++	bool st_on, gp_on, phy_on;
+ 
+-	sleep_apcie_port_stop_once(s);
++	/*
++	 * Clear AUTO_ENABLE and wait for full power on apcie_sys_st,
++	 * apcie_sys_gp, and apcie_phy_sw before touching port, PHY, clkgen,
++	 * or AXI registers. Under hardware auto-PM an idle domain reads
++	 * PS_ACTUAL=0 (skipping PHY/clkgen teardown) or can auto-gate
++	 * mid-MMIO, and lowering directly from an auto-gated state can
++	 * latch BUSY.
++	 */
++	st_val = sleep_ps_lower_start(s, d->apcie_sys_st);
++	st_on = sleep_ps_wait_on(s, d->apcie_sys_st, st_val);
++	gp_val = sleep_ps_lower_start(s, d->apcie_sys_gp);
++	gp_on = sleep_ps_wait_on(s, d->apcie_sys_gp, gp_val);
++	phy_val = sleep_ps_lower_start(s, d->apcie_phy_sw);
++	phy_on = sleep_ps_wait_on(s, d->apcie_phy_sw, phy_val);
++
++	if (phy_on)
++		sleep_apcie_port_stop_once(s);
+ 	/* The PHY's registers need both domains on. */
+-	if (s->apcie_phy && sleep_ps_on(s, d->apcie_phy_sw) && sleep_ps_on(s, d->apcie_sys_st))
++	if (s->apcie_phy && phy_on && st_on)
+ 		sleep_apcie_phy_off(s);
+-	sleep_ps_lower(s, d->apcie_phy_sw);
++	sleep_ps_lower_finish(s, d->apcie_phy_sw, phy_val);
+ 
+-	if (s->apcie_clkgen && sleep_ps_on(s, d->apcie_sys_st))
++	if (s->apcie_clkgen && st_on)
+ 		sleep_apcie_clk_off(s);
+-	sleep_ps_lower(s, d->apcie_sys_st);
++	sleep_ps_lower_finish(s, d->apcie_sys_st, st_val);
+ 	sleep_ps_lower(s, d->apcie_st);
+ 
+ 	/*
+@@ -2541,12 +2569,11 @@ static void apple_sleep_lower_apcie(struct apple_sleep *s)
+ 	 * before clearing them: powered off with them set, SoC NI 1 latches a PCIe receive
+ 	 * link error once the block's last domain goes off.
+ 	 */
+-	val = sleep_ps_lower_start(s, d->apcie_sys_gp);
+-	if (s->apcie_axi && sleep_ps_wait_on(s, d->apcie_sys_gp, val)) {
++	if (s->apcie_axi && gp_on) {
+ 		writel(readl(s->apcie_axi + APCIE_AXI_EN0) & ~BIT(0), s->apcie_axi + APCIE_AXI_EN0);
+ 		writel(readl(s->apcie_axi + APCIE_AXI_EN1) & ~BIT(0), s->apcie_axi + APCIE_AXI_EN1);
+ 	}
+-	sleep_ps_lower_finish(s, d->apcie_sys_gp, val);
++	sleep_ps_lower_finish(s, d->apcie_sys_gp, gp_val);
+ 
+ 	sleep_ps_lower(s, d->apcie_gp);
+ 	sleep_ps_lower(s, d->ans);
