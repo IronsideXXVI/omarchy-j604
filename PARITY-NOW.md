@@ -4,11 +4,13 @@ INSTALLED-SET sha256 cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d89
 INSTALLED-SET-NOW sha256 3c7156179656de013171d8b297048472ede535a8ecefb1a911274b9f7dbfaa05 (close-row 2026-12-02T20:35Z)
 <!-- ITEM55-TABLE BEGIN v2 -->
 GOOD: 1.1687 (a0a4db3b52cf) + mesa 1.8323 + pw 1.6.11-2.604 + mlx 0.7.55-3 + audio 6.605 + omarchy-mac 2.44
-DATE: 2026-12-02 2035Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
+DATE: 2026-12-02 2235Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
 ISET: cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines; GAP4 l.90951)
 NOTE: set 3c7156179656de01 (956 pkgs); linux-aurora 1.1687 + mesa 1.8323 + pw 1:1.6.11-2.604 + omarchy-mlx 0.7.55-3.604 + aurora-audio 6.605 + omarchy-mac 0.2.7-2.44
 | Row | Name | Native | Ours | Unit | Dir | % | State | N | Note | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
+| 19 | Sleep: s2idle | 107.8 | 799.5 | mW asleep | lo | 13.5 | PROV | 10 | n 10/10; PROV-WHY: macOS has one sleep state (no separate s2idle); GAP 13.5 pct, less is better: Linux s2idle 300s median 799.5 mW (min 793 max 809, window 802.9 mW, awake 1.1 s, wifi 1.3 s, susp +10, 0 faults, charge_behaviour auto 10/10) on 1.1686 prev 0b7f9561 (l.664 Q-AG-READ-SLPU-AUTO) vs macOS 600s 92-sleepchie600 107.8 mW (min 63.1 max 141.2, window 151.7 mW, floor 3414.7 mW, asleep_s 595 s, 0 darkwakes, CHIE 0x00; 2-pt slope vs l.638 115s = 125.4 mW (E_trans 16.88 J)) | l.121669 l.122278 l.638 l.131126 l.664 l.681 l.682 l.131173 |
+| 53 | Sleep: asleep draw | 107.8 | 150.0 | mW asleep | lo | 71.9 | PCT | 10 | n 10/10; GAP 71.9 pct, less is better: Linux deep 600s median 150.0 mW (min 144 max 174, window 155.1 mW, awake 1.6 s, wifi 1.4 s, susp +10, 0 faults, charge_behaviour auto 10/10) on 1.1686 prev 0b7f9561 (l.664 Q-AG-READ-SLPU-AUTO) vs macOS 600s 92-sleepchie600 107.8 mW (min 63.1 max 141.2, window 151.7 mW, floor 3414.7 mW, asleep_s 595 s, lat_tick 2.0 s, 0 darkwakes, CHIE 0x00; 2-pt slope vs l.638 115s = 125.4 mW (E_trans 16.88 J)) | l.121669 l.122278 l.638 l.131126 l.664 l.681 l.682 l.131173 |
 | 23 | Ports idle power | 188.8 | 248.0 | mW PPSR | lo | 76.1 | PCT | 10 | n 10/10; n 10/10; GOOD 1.1687 + omarchy-mac 0.2.7-2.44 set 3c715617 (detached quiet 60s x 10, bl 140/140, tt ident, pcm1p closed, boot 45a90e92): PPSR 248.0 mW (pooled 600 samples, range 247.49..248.14 mW, 0 faults) vs native 188.8 mW -> 76.1 pct | l.109892 l.110007 l.131159 |
 | 2 | CPU idle wakeups | 92.85 | 112.44 | wakeups/s | lo | 82.6 | PCT | 10 | n 10/10; n 10/10; GOOD 1.1687 + omarchy-mac 0.2.7-2.44 set 3c715617 (detached W3..W12 quiet, boot 45a90e92): at_tot 112.44/s (min 94.92 max 190.85, W5..W8 steady 94.92..98.48/s, at_e 63.81, at_p 48.63, smc 2.76, ipi1 53.02, pmp_sc 4.90, admac 0.00, 0 faults) vs native 92.85/s -> 82.6 pct (+1.6 pts from 81.0 pct) | l.122589 l.131153 |
 | 9 | RAM latency + bw | 91.09 | 97.59 | ns | lo | 93.3 | PCT | 10 | n 10/10; GAP 93.3, full bar; re-read on 1.1661+mlx751 prev 49a93365 (l.581 ROW9READ, PLAIN n 10 min 97.25 max 98.81, was 98.26 / 92.7 on 1.1653); ledger v9 r20 | l.108059 l.130284 |
@@ -45,11 +47,9 @@ NOTE: set 3c7156179656de01 (956 pkgs); linux-aurora 1.1687 + mesa 1.8323 + pw 1:
 | 60 | Syscall energy | 0.2247 | 1.9733 | Mcalls/J PHPC | hi | 878.2 | PCT | 10 | n 10/10; AT OR ABOVE, DONE, full bar on the 1-thread leg (LEAD l.126886 B): macOS NB17A2 31-sysw1t10 0.2247 M calls/J n 10 (min 0.2100 max 0.2257, spread 7.0 pct), ours 1.9733 n 10 (l.452), same binary, 1 thread, PHPC; the all-thread 4.5644 vs 0.1326 x34.42 stays INFO with the METHOD line (l.116216 D1) | l.116090 l.116216 l.126876 l.126886 |
 | 50 | Storage: SD reader | - | - |  |  |  | NO-MATCH |  | 1 of 1, DIFFERS-BY-DESIGN (LEAD l.106618 C3): slot empty, port off; HANDS item SD card | l.106576 |
 | 11 | Display idle refresh | - | - | ms | lo |  | NO-READ |  | INSTRUMENT: macOS gives no idle refresh number, none was measured (FIN1 76-row11, GAP3 l.122645 B, LEAD l.122668 H2); INFO Linux 12.5 ms cadence; STEP1 HANDS, CHARTER list not | l.106244 l.122668 |
-| 19 | Sleep: s2idle | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB6 sleep job not armed, NO-DRAIN (l.115493); l.538 SLPU not run (l.121669 C4) | l.121669 l.122278 |
 | 31 | Camera stream | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB2 cam PRECOND rc 8, no user TCC.db (STEP1); l.431 CAM HOLD | l.106311 l.122278 |
 | 32 | Camera image + FOV | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB2 cam PRECOND rc 8 (STEP1); l.431 CAM HOLD | l.106311 l.122278 |
 | 33 | Camera ML noise | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB2 33-anecam PRECOND rc 8 (STEP1); Linux used 0 of 3 (l.109163) | l.109163 l.122278 |
-| 53 | Sleep: asleep draw | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NO-DRAIN label, no native value (l.115493); l.538 SLPU not run | l.121669 l.122278 |
 | 54 | Camera first frame | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB2 cam PRECOND rc 8 (STEP1); l.431 CAM HOLD | l.106311 l.122278 |
 | 55 | Camera formats | - | - | - |  |  | NO-READ |  | NATIVE-MISSING: NB2 cam PRECOND rc 8 (STEP1); l.431 CAM HOLD | l.106311 l.122278 |
 | 13 | Display calibration | - | - |  |  |  | MATCH |  | 1 of 1, max dxy 0.0006 tol 0.010 vs native ICC D65 | l.106576 |
