@@ -1,0 +1,1894 @@
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+index b9cc7bf6e466..3e7fb88aaf19 100644
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -14402,6 +14402,136 @@ agx3_coalesce_uniform_half_stores(agx_context *ctx)
+  * adjacent run of non-coherent loads with identical operation and base; SSA
+  * keeps their consumers attached to the correct result and no serialization
+  * is introduced. */
++/* Native AGX3 chips without a constant program (G15G/S/C, G16G; see
++ * agx_chip_native_preamble()): after scheduling, move
++ * float arithmetic computed only from uniforms ahead of the first
++ * pixel-ordering wait of its block, so it executes outside the ordered colour
++ * transaction instead of between WAIT_PIX and the tile store. Only fadd, fmul,
++ * ffma and mov_imm move, and only when every source is a uniform, an
++ * immediate, or the result of another such instruction. Moved instructions
++ * keep their relative order and their exact operations, modifiers and
++ * operands, so results are bit-identical.
++ *
++ * A moved instruction reads its uniforms earlier than scheduled, so it must not
++ * cross a write to the uniform file. The scan of a block stops at the first
++ * such write after the wait; nothing after it moves. */
++static bool
++agx_writes_uniform(const agx_instr *I)
++{
++   if (I->op == AGX_OPCODE_UNIFORM_STORE)
++      return true;
++   agx_foreach_dest(I, d) {
++      if (I->dest[d].type == AGX_INDEX_UNIFORM)
++         return true;
++   }
++   return false;
++}
++
++bool
++agx3_hoist_pixel_independent(agx_context *ctx)
++{
++   /* A chip with a constant program takes the uniform-only work there. The
++    * hoist has been run on G16G hardware only. */
++   const enum agx_chip chip = ctx->key->dev.chip;
++   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
++       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
++      return false;
++
++   /* Values computed only from uniforms and immediates by the movable ops,
++    * wherever they are in the block, that are available above the wait.
++    * Texture, varying and tile results never qualify, so per-pixel work keeps
++    * its scheduled place. */
++   BITSET_WORD *uniform = BITSET_CALLOC(ctx->alloc);
++   uint8_t *size16 = calloc(MAX2(ctx->alloc, 1), sizeof(uint8_t));
++   if (!uniform || !size16) {
++      free(uniform);
++      free(size16);
++      return false;
++   }
++
++   /* A moved value is live from the wait to its first use, so the move can
++    * raise register pressure. The pass runs before register allocation, so it
++    * takes the scheduler's estimate and the scheduler's growth rule
++    * (agx_occupancy_growth_cap): a block may grow up to the cap, inside the
++    * occupancy step the shader is in now. Where the rule allows no growth (too
++    * little headroom below the top of the step, or the last step, where
++    * crossing the top spills), a move may not raise its block's peak at all.
++    * A move past the limit is undone. A shader whose estimate is already past
++    * the register file is left alone. */
++   agx_compute_liveness(ctx);
++   agx_foreach_instr_global(ctx, I) {
++      agx_foreach_ssa_dest(I, d)
++         size16[I->dest[d].value] = agx_index_size_16(I->dest[d]);
++   }
++   signed program_peak = 0;
++   agx_foreach_block(ctx, block)
++      program_peak =
++         MAX2(program_peak, agx_block_peak_pressure(ctx, block, size16));
++   const signed reserved = agx_reserved_registers(ctx);
++   if (program_peak + reserved > (signed)agx_max_registers_for_occupancy(1)) {
++      free(uniform);
++      free(size16);
++      return false;
++   }
++   const signed cap = agx_occupancy_growth_cap(program_peak + reserved);
++
++   bool progress = false;
++   agx_foreach_block(ctx, block) {
++      const signed limit =
++         cap ? cap - reserved : agx_block_peak_pressure(ctx, block, size16);
++      agx_instr *wait = NULL;
++      agx_foreach_instr_in_block_safe(block, I) {
++         if (!wait && I->op == AGX_OPCODE_WAIT_PIX) {
++            wait = I;
++            continue;
++         }
++
++         if (wait && agx_writes_uniform(I))
++            break;
++
++         bool uniform_only = (I->op == AGX_OPCODE_FADD ||
++                              I->op == AGX_OPCODE_FMUL ||
++                              I->op == AGX_OPCODE_FFMA ||
++                              I->op == AGX_OPCODE_MOV_IMM) &&
++                             I->nr_dests == 1 &&
++                             I->dest[0].type == AGX_INDEX_NORMAL;
++         agx_foreach_src(I, s) {
++            const agx_index src = I->src[s];
++            if (src.type == AGX_INDEX_NORMAL) {
++               if (!BITSET_TEST(uniform, src.value))
++                  uniform_only = false;
++            } else if (src.type != AGX_INDEX_UNIFORM &&
++                       src.type != AGX_INDEX_IMMEDIATE &&
++                       src.type != AGX_INDEX_NULL) {
++               uniform_only = false;
++            }
++         }
++
++         if (!uniform_only)
++            continue;
++
++         if (wait) {
++            struct list_head *was_after = I->link.prev;
++            list_del(&I->link);
++            list_addtail(&I->link, &wait->link);
++            if (agx_block_peak_pressure(ctx, block, size16) > limit) {
++               /* Back to its place. Its value is not available above the
++                * wait, so nothing that reads it moves either. */
++               list_del(&I->link);
++               list_add(&I->link, was_after);
++               continue;
++            }
++            progress = true;
++         }
++         BITSET_SET(uniform, I->dest[0].value);
++      }
++   }
++
++   free(uniform);
++   free(size16);
++   return progress;
++}
++
+ static bool
+ agx3_order_fragment_device_loads(agx_context *ctx)
+ {
+@@ -16878,6 +17008,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
+    }
+ 
+    AGX_PASS(ctx, agx3_order_fragment_device_loads);
++   AGX_PASS(ctx, agx3_hoist_pixel_independent);
+ 
+    if (agx_should_dump(nir, AGX_DBG_SHADERS))
+       agx_print_shader(ctx, stdout);
+diff --git a/src/asahi/compiler/agx_compiler.h b/src/asahi/compiler/agx_compiler.h
+index 67c2b1827f9e..2f14a5430cd5 100644
+--- a/src/asahi/compiler/agx_compiler.h
++++ b/src/asahi/compiler/agx_compiler.h
+@@ -1378,6 +1378,7 @@ const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
+                                         const agx_instr *sample,
+                                         bool allow_interleaved);
+ bool agx3_fuse_fma_texture_publications(agx_context *ctx);
++bool agx3_hoist_pixel_independent(agx_context *ctx);
+ bool agx3_lower_scalar_texture_publications(agx_context *ctx);
+ bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
+ bool agx3_split_texture_coordinates(agx_context *ctx);
+@@ -1404,8 +1405,11 @@ void agx_dce(agx_context *ctx, bool partial);
+ void agx_pressure_schedule(agx_context *ctx);
+ void agx_hoist_loads(agx_context *ctx);
+ void agx_ilp_schedule(agx_context *ctx);
++int agx_occupancy_growth_cap(int program_peak);
+ int agx_ilp_m5_device_load_cap(int program_peak);
+ unsigned agx3_register_budget(agx_context *ctx);
++signed agx_block_peak_pressure(agx_context *ctx, agx_block *block,
++                               const uint8_t *size16);
+ bool agx3_lower_uniform_program(agx_context *ctx);
+ /* Success/refusal, not a progress flag. Call only for AGX3B preambles. */
+ bool agx3_lower_cprog_inputs(agx_context *ctx);
+diff --git a/src/asahi/compiler/agx_pressure_schedule.c b/src/asahi/compiler/agx_pressure_schedule.c
+index c82e9425cae8..6b95b363903a 100644
+--- a/src/asahi/compiler/agx_pressure_schedule.c
++++ b/src/asahi/compiler/agx_pressure_schedule.c
+@@ -2424,18 +2424,18 @@ ilp_agx3b_tile_read_sfu_block(const agx_context *ctx, const agx_block *block)
+  * in-flight device-load windows (at least this many). */
+ #define AGX_ILP_M5_LOAD_HEADROOM 16
+ 
+-/* Register count up to which an M5 compute block may grow to keep device
+- * loads in flight, for a program whose estimated peak is program_peak halves,
+- * or 0 when such blocks keep the issue-order schedule. The loads stay inside
+- * the occupancy step the program is in, AGX_ILP_M5_OCCUPANCY_MARGIN below its
+- * top, as register allocation lands a few halves above the estimate. A
+- * program with fewer than AGX_ILP_M5_LOAD_HEADROOM halves free below the top
+- * of its step keeps the issue-order schedule, since allocation can then cross
+- * into the next step even when the estimate does not grow; so does a program
+- * in the last step, where crossing the top spills.
++/* Register count up to which a pre-RA pass may raise the estimated pressure
++ * of a program whose estimated peak is program_peak halves, or 0 when it must
++ * not raise it. Growth stays inside the occupancy step the program is in,
++ * AGX_ILP_M5_OCCUPANCY_MARGIN below its top, as register allocation lands a
++ * few halves above the estimate. A program with fewer than
++ * AGX_ILP_M5_LOAD_HEADROOM halves free below the top of its step gets 0,
++ * since allocation can then cross into the next step even when the estimate
++ * does not grow; so does a program in the last step, where crossing the top
++ * spills.
+  */
+ int
+-agx_ilp_m5_device_load_cap(int program_peak)
++agx_occupancy_growth_cap(int program_peak)
+ {
+    if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > AGX_ILP_M5_MAX_HALVES)
+       return 0;
+@@ -2449,6 +2449,14 @@ agx_ilp_m5_device_load_cap(int program_peak)
+    return step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
+ }
+ 
++/* Register count up to which an M5 compute block may grow to keep device
++ * loads in flight, or 0 when such blocks keep the issue-order schedule. */
++int
++agx_ilp_m5_device_load_cap(int program_peak)
++{
++   return agx_occupancy_growth_cap(program_peak);
++}
++
+ /* Absolute peak register pressure of a block in source order, in halves:
+  * its live-out values plus the relative peak walking back from them. */
+ static signed
+@@ -2477,6 +2485,20 @@ ilp_block_peak(agx_context *ctx, agx_block *block, const uint8_t *size16,
+    return out + peak;
+ }
+ 
++/* ilp_block_peak() for passes that reorder inside a block after scheduling.
++ * The block's live-out set must be current (agx_compute_liveness()); moving
++ * instructions inside one block does not change it. size16 holds every SSA
++ * destination's agx_index_size_16(). */
++signed
++agx_block_peak_pressure(agx_context *ctx, agx_block *block,
++                        const uint8_t *size16)
++{
++   void *memctx = ralloc_context(NULL);
++   const signed peak = ilp_block_peak(ctx, block, size16, memctx);
++   ralloc_free(memctx);
++   return peak;
++}
++
+ static signed
+ ilp_static_compute_cap(const agx_context *ctx)
+ {
+diff --git a/src/asahi/compiler/meson.build b/src/asahi/compiler/meson.build
+index 024884db60a0..4b78ce5c283e 100644
+--- a/src/asahi/compiler/meson.build
++++ b/src/asahi/compiler/meson.build
+@@ -881,6 +881,7 @@ if with_tests
+          'test/test-agx3-integer-fusion.cpp',
+          'test/test-agx3-integer-lowering.cpp',
+          'test/test-agx3-unary-lowering.cpp',
++         'test/test-agx3-pixel-hoist.cpp',
+          'test/test-agx3-fsel-uniform.cpp',
+          'test/test-agx3-uniform-comparands.cpp',
+          'test/test-agx3-g17g-retry-select.cpp',
+diff --git a/src/asahi/compiler/test/test-agx3-pixel-hoist.cpp b/src/asahi/compiler/test/test-agx3-pixel-hoist.cpp
+new file mode 100644
+index 000000000000..3cc8bff26f66
+--- /dev/null
++++ b/src/asahi/compiler/test/test-agx3-pixel-hoist.cpp
+@@ -0,0 +1,304 @@
++/*
++ * Copyright 2026 Dylan Ironside
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <vector>
++#include <gtest/gtest.h>
++#include "agx_builder.h"
++#include "agx_test.h"
++
++/* agx3_hoist_pixel_independent runs after scheduling, so these cases pin
++ * its dependency rules and its gates directly. */
++
++namespace {
++
++struct hoist_case {
++   void *mem;
++   agx_shader_key key;
++   agx_builder *b;
++   agx_instr *wait;
++   agx_instr *mul;  /* uniform * uniform */
++   agx_instr *add;  /* mul + immediate */
++   agx_instr *fma;  /* add * uniform + mov_imm */
++   agx_instr *imm;  /* mov_imm */
++   agx_instr *tile; /* ld_tile */
++   agx_instr *mix;  /* tile * add: tile-dependent */
++   agx_instr *mix2; /* mix + uniform: depends on a tile-dependent value */
++};
++
++static void
++build(hoist_case &c, enum agx_chip chip, mesa_shader_stage stage,
++      bool preamble = false)
++{
++   c.mem = ralloc_context(nullptr);
++   c.key = {};
++   c.key.dev.chip = chip;
++   c.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
++   c.b = agx_test_builder(c.mem);
++   c.b->shader->key = &c.key;
++   c.b->shader->stage = stage;
++   c.b->shader->is_preamble = preamble;
++
++   agx_builder *b = c.b;
++   agx_context *ctx = b->shader;
++   const agx_index u0 = agx_uniform(4, AGX_SIZE_32);
++   const agx_index u1 = agx_uniform(6, AGX_SIZE_32);
++
++   c.wait = agx_wait_pix(b, 1);
++   c.tile = agx_ld_tile_to(b, agx_temp(ctx, AGX_SIZE_32), agx_immediate(0xff),
++                           agx_null(), AGX_FORMAT_I32, 1, 0, false, 0);
++   c.mul = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), u0, u1);
++   c.imm = agx_mov_imm_to(b, agx_temp(ctx, AGX_SIZE_32), 0x3f800000);
++   c.mix = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), c.tile->dest[0],
++                       c.mul->dest[0]);
++   c.add = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), c.mul->dest[0],
++                       agx_immediate_f(0.5f));
++   c.mix2 = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), c.mix->dest[0], u0);
++   c.fma = agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32), c.add->dest[0], u1,
++                       c.imm->dest[0]);
++}
++
++static std::vector<agx_instr *>
++order(agx_context *ctx)
++{
++   std::vector<agx_instr *> v;
++   agx_foreach_instr_global(ctx, I)
++      v.push_back(I);
++   return v;
++}
++
++static void
++expect_unchanged(enum agx_chip chip, mesa_shader_stage stage, bool preamble)
++{
++   hoist_case c;
++   build(c, chip, stage, preamble);
++   const std::vector<agx_instr *> before = order(c.b->shader);
++   EXPECT_FALSE(agx3_hoist_pixel_independent(c.b->shader));
++   EXPECT_EQ(order(c.b->shader), before);
++   ralloc_free(c.mem);
++}
++
++} /* namespace */
++
++/* The uniform-only chain mul -> add -> fma (with the mov_imm it reads) moves
++ * ahead of WAIT_PIX in its scheduled order. The tile load, the operation that
++ * reads it and the operation that reads that result keep their places after
++ * the wait, even though they also read uniforms. */
++TEST(Agx3PixelHoist, UniformChainMovesTileDependentStays)
++{
++   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C}) {
++   SCOPED_TRACE(chip);
++   hoist_case c;
++   build(c, chip, MESA_SHADER_FRAGMENT);
++
++   EXPECT_TRUE(agx3_hoist_pixel_independent(c.b->shader));
++   const std::vector<agx_instr *> expected = {
++      c.mul, c.imm, c.add, c.fma, c.wait, c.tile, c.mix, c.mix2,
++   };
++   EXPECT_EQ(order(c.b->shader), expected);
++
++   /* Nothing about the moved operations changes. */
++   EXPECT_EQ(c.add->src[0].value, c.mul->dest[0].value);
++   EXPECT_EQ(c.fma->src[2].value, c.imm->dest[0].value);
++
++   /* A second run finds nothing left to move. */
++   EXPECT_FALSE(agx3_hoist_pixel_independent(c.b->shader));
++   EXPECT_EQ(order(c.b->shader), expected);
++   ralloc_free(c.mem);
++   }
++}
++
++/* Uniform-only operations already ahead of the wait are not reordered, and a
++ * block without WAIT_PIX is left alone. */
++TEST(Agx3PixelHoist, NothingAfterWaitOrNoWait)
++{
++   void *mem = ralloc_context(nullptr);
++   agx_shader_key key = {};
++   key.dev.chip = AGX_CHIP_G15G;
++   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
++   agx_builder *b = agx_test_builder(mem);
++   b->shader->key = &key;
++   b->shader->stage = MESA_SHADER_FRAGMENT;
++   agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32),
++               agx_uniform(4, AGX_SIZE_32), agx_uniform(6, AGX_SIZE_32));
++   agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
++               agx_uniform(8, AGX_SIZE_32), agx_immediate_f(1.0f));
++
++   std::vector<agx_instr *> before = order(b->shader);
++   EXPECT_FALSE(agx3_hoist_pixel_independent(b->shader));
++   EXPECT_EQ(order(b->shader), before);
++
++   agx_wait_pix(b, 1);
++   before = order(b->shader);
++   EXPECT_FALSE(agx3_hoist_pixel_independent(b->shader));
++   EXPECT_EQ(order(b->shader), before);
++   ralloc_free(mem);
++}
++
++/* Only fragment main programs on native chips without a constant program
++ * are touched. */
++TEST(Agx3PixelHoist, OtherChipsStagesAndPreamblesUnchanged)
++{
++   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
++                              AGX_CHIP_G14X, AGX_CHIP_G16G, AGX_CHIP_G17P})
++      expect_unchanged(chip, MESA_SHADER_FRAGMENT, false);
++   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_COMPUTE, false);
++   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_VERTEX, false);
++   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_FRAGMENT, true);
++}
++
++/* A uniform write after the wait stops the scan: nothing after it reads its
++ * uniforms earlier than scheduled. */
++TEST(Agx3PixelHoist, StopsAtUniformWrite)
++{
++   hoist_case c;
++   build(c, AGX_CHIP_G15G, MESA_SHADER_FRAGMENT);
++   agx_builder sb = agx_init_builder(c.b->shader, agx_after_instr(c.wait));
++   agx_uniform_store(&sb, agx_immediate(0), agx_immediate(4), 0x3);
++   const std::vector<agx_instr *> before = order(c.b->shader);
++   EXPECT_FALSE(agx3_hoist_pixel_independent(c.b->shader));
++   EXPECT_EQ(order(c.b->shader), before);
++   ralloc_free(c.mem);
++}
++
++static signed
++peak_halves(agx_context *ctx)
++{
++   agx_compute_liveness(ctx);
++   std::vector<uint8_t> size16(MAX2(ctx->alloc, 1), 0);
++   agx_foreach_instr_global(ctx, I) {
++      agx_foreach_ssa_dest(I, d)
++         size16[I->dest[d].value] = agx_index_size_16(I->dest[d]);
++   }
++   signed peak = 0;
++   agx_foreach_block(ctx, block)
++      peak = MAX2(peak, agx_block_peak_pressure(ctx, block, size16.data()));
++   return peak;
++}
++
++/* Hoisting a uniform-only value makes it live from the wait to its use. Here
++ * each of 64 products is read right after it is computed, so the scheduled
++ * order needs a few registers, while hoisting all of them would keep 128
++ * halves live at the wait, past the first occupancy step (104 halves). The
++ * pass moves a prefix of them, in order, and stops where the scheduler's
++ * growth rule stops (agx_occupancy_growth_cap), 8 halves below the step. */
++TEST(Agx3PixelHoist, StaysInsideOccupancyStep)
++{
++   void *mem = ralloc_context(nullptr);
++   agx_shader_key key = {};
++   key.dev.chip = AGX_CHIP_G15G;
++   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
++   agx_builder *b = agx_test_builder(mem);
++   b->shader->key = &key;
++   b->shader->stage = MESA_SHADER_FRAGMENT;
++   agx_context *ctx = b->shader;
++
++   agx_instr *wait = agx_wait_pix(b, 1);
++   agx_instr *tile =
++      agx_ld_tile_to(b, agx_temp(ctx, AGX_SIZE_32), agx_immediate(0xff),
++                     agx_null(), AGX_FORMAT_I32, 1, 0, false, 0);
++   agx_index sum = tile->dest[0];
++   std::vector<agx_instr *> products;
++   for (unsigned i = 0; i < 64; ++i) {
++      agx_instr *p = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32),
++                                 agx_uniform(4 + 2 * (i % 8), AGX_SIZE_32),
++                                 agx_uniform(20 + 2 * (i % 4), AGX_SIZE_32));
++      products.push_back(p);
++      sum = agx_fadd(b, sum, p->dest[0]);
++   }
++   agx_st_tile(b, sum, agx_immediate(0xff), agx_null(), AGX_FORMAT_I32, 1, 0,
++               false, 0);
++
++   const signed before = peak_halves(ctx);
++   ASSERT_LE(before, 104 - 8);
++
++   EXPECT_TRUE(agx3_hoist_pixel_independent(ctx));
++   EXPECT_LE(peak_halves(ctx), 104 - 8);
++
++   /* The moved products are the first ones, in their order, ahead of the
++    * wait; the rest keep their place after it. */
++   const std::vector<agx_instr *> after = order(ctx);
++   unsigned moved = 0;
++   while (moved < after.size() && after[moved] != wait)
++      ++moved;
++   ASSERT_LT(moved, after.size());
++   EXPECT_GT(moved, 0u);
++   EXPECT_LT(moved, products.size());
++   for (unsigned i = 0; i < moved; ++i)
++      EXPECT_EQ(after[i], products[i]);
++   EXPECT_EQ(after[moved + 1], tile);
++
++   /* A second run moves nothing more. */
++   EXPECT_FALSE(agx3_hoist_pixel_independent(ctx));
++   EXPECT_EQ(order(ctx), after);
++   ralloc_free(mem);
++}
++
++/* The growth rule the pass shares with the scheduler: growth up to 8 halves
++ * below the top of the occupancy step, and none with fewer than 16 halves
++ * free below the top or in the last step. */
++TEST(Agx3PixelHoist, GrowthCapFollowsScheduler)
++{
++   EXPECT_EQ(agx_occupancy_growth_cap(40), 104 - 8);
++   EXPECT_EQ(agx_occupancy_growth_cap(88), 104 - 8);
++   EXPECT_EQ(agx_occupancy_growth_cap(89), 0);
++   EXPECT_EQ(agx_occupancy_growth_cap(185), 208 - 8);
++   EXPECT_EQ(agx_occupancy_growth_cap(193), 0);
++   EXPECT_EQ(agx_occupancy_growth_cap(233), 0);
++   EXPECT_EQ(agx_occupancy_growth_cap(250), 0);
++}
++
++/* The same 64 products as above, with 44 values defined ahead of the wait
++ * and read at the end, so the shader sits fewer than 16 halves below the top
++ * of its step. The pass may move only what does not raise the peak. */
++TEST(Agx3PixelHoist, NoGrowthWithoutHeadroom)
++{
++   void *mem = ralloc_context(nullptr);
++   agx_shader_key key = {};
++   key.dev.chip = AGX_CHIP_G15G;
++   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
++   agx_builder *b = agx_test_builder(mem);
++   b->shader->key = &key;
++   b->shader->stage = MESA_SHADER_FRAGMENT;
++   agx_context *ctx = b->shader;
++
++   std::vector<agx_index> pinned;
++   for (unsigned i = 0; i < 44; ++i) {
++      pinned.push_back(agx_mov_imm_to(b, agx_temp(ctx, AGX_SIZE_32),
++                                      0x3f800000 + i)
++                          ->dest[0]);
++   }
++   agx_instr *wait = agx_wait_pix(b, 1);
++   agx_instr *tile =
++      agx_ld_tile_to(b, agx_temp(ctx, AGX_SIZE_32), agx_immediate(0xff),
++                     agx_null(), AGX_FORMAT_I32, 1, 0, false, 0);
++   agx_index sum = tile->dest[0];
++   for (unsigned i = 0; i < 64; ++i) {
++      agx_instr *p = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32),
++                                 agx_uniform(4 + 2 * (i % 8), AGX_SIZE_32),
++                                 agx_uniform(20 + 2 * (i % 4), AGX_SIZE_32));
++      sum = agx_fadd(b, sum, p->dest[0]);
++   }
++   for (agx_index v : pinned)
++      sum = agx_fadd(b, sum, v);
++   agx_st_tile(b, sum, agx_immediate(0xff), agx_null(), AGX_FORMAT_I32, 1, 0,
++               false, 0);
++
++   const signed before = peak_halves(ctx);
++   ASSERT_GT(before + agx_reserved_registers(ctx) + 16, 104);
++   ASSERT_LE(before + agx_reserved_registers(ctx), 104);
++   ASSERT_EQ(agx_occupancy_growth_cap(before + agx_reserved_registers(ctx)), 0);
++
++   agx3_hoist_pixel_independent(ctx);
++   EXPECT_LE(peak_halves(ctx), before);
++
++   /* Far fewer products move than with headroom. */
++   const std::vector<agx_instr *> after = order(ctx);
++   unsigned at = 0;
++   while (at < after.size() && after[at] != wait)
++      ++at;
++   ASSERT_LT(at, after.size());
++   EXPECT_LE(at, pinned.size() + 2);
++   ralloc_free(mem);
++}
+diff --git a/src/asahi/lib/agx_linker.c b/src/asahi/lib/agx_linker.c
+index ed324e6ba282..ab1a1c54481b 100644
+--- a/src/asahi/lib/agx_linker.c
++++ b/src/asahi/lib/agx_linker.c
+@@ -70,6 +70,11 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
+    }
+    key->m5_coverage = agx_chip_g17_m5(chip);
+    key->g17p_tile_formats = g17p || agx_chip_g17_m5(chip);
++   /* Without a constant program the source products are computed per pixel;
++    * writing the destination term first keeps them off the dependency chain
++    * of the tile load (agx3_hoist_pixel_independent()). */
++   key->blend_dst_first =
++      agx_chip_native_agx3(chip) && !agx_chip_native_preamble(chip);
+ }
+ 
+ bool
+diff --git a/src/asahi/lib/agx_linker.h b/src/asahi/lib/agx_linker.h
+index 240eb05a7075..f1327e758e7a 100644
+--- a/src/asahi/lib/agx_linker.h
++++ b/src/asahi/lib/agx_linker.h
+@@ -473,6 +473,9 @@ struct agx_fs_epilog_key {
+     * on the ISP background shader surviving covered tiles or partial renders. */
+    uint16_t clear_fill_rt;
+ 
++   /* Emit the blend destination term first (nir_lower_blend_rt::dst_term_first). */
++   bool blend_dst_first;
++
+    /* Render targets whose tile value must be stored back unchanged (colour
+     * write disabled while raster coverage still makes the tile nonempty).
+     * Independent of blending, so it also holds for pure-integer formats. */
+diff --git a/src/asahi/lib/agx_nir_prolog_epilog.c b/src/asahi/lib/agx_nir_prolog_epilog.c
+index b524712f7d3f..3591c09be85f 100644
+--- a/src/asahi/lib/agx_nir_prolog_epilog.c
++++ b/src/asahi/lib/agx_nir_prolog_epilog.c
+@@ -906,6 +906,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
+             .alpha.dst_factor = blend.alpha_dst_factor,
+             .alpha.func = blend.alpha_func,
+ 
++            .dst_term_first = key->blend_dst_first,
+             .colormask = key->blend.rt[i].colormask,
+          };
+       }
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.c b/src/asahi/vulkan/hk_cmd_buffer.c
+index 57e16afc7693..593791a8affd 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -3490,7 +3490,20 @@ hk_g17p_graphics_uniform_ranges(
+             .size_halfs = 4, .address = pointer,
+          };
+       }
+-      if (hk_cmd_uses_blend_constant(cmd)) {
++      if (linked && linked->g16_host.n_out) {
++         /* A G16G inline-blend program with host-evaluated uniforms reads
++          * them in halves [0, 2 * n_out), which only the spill table and the
++          * blend constants otherwise use: it is built for neither (an inline
++          * program refuses epilogs reading blend constants). */
++         if (native_spills || !root_ptr)
++            return hk_g17p_graphics_ranges_refused(range_count, count);
++         sources[count] = HK_G17P_RANGE_SOURCE_ROOT;
++         ranges[count++] = (struct agx3_ioto_uniform_range){
++            .start_halfs = 0,
++            .size_halfs = 2 * linked->g16_host.n_out,
++            .address = root_ptr + hk_root_descriptor_offset(g16_host_unif),
++         };
++      } else if (hk_cmd_uses_blend_constant(cmd)) {
+          /* The non-monolithic blend epilog reads the four constants from
+           * the base selected by its linked key. It is half4 for the standard
+           * ABI and moves beyond the main shader footprint when HAL200 native
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.h b/src/asahi/vulkan/hk_cmd_buffer.h
+index e29e5d73b994..bc8b7449c82a 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -369,6 +369,11 @@ struct hk_root_descriptor_table {
+    /* G17P and M5 mesh draws whose shader spills its outputs
+     * (hk_mesh_info::spill_B): the command buffer's slot pool. */
+    struct agx_mesh_spill_root mesh_spill;
++
++   /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
++    * published to uniform halves [0, 2 * n_out). Must stay the last field
++    * (asserted below), so no earlier offset depends on it. */
++   uint32_t g16_host_unif[HK_G16_HOST_MAX_OUT];
+ };
+ 
+ /* The graphics arm is the larger of the two, so everything after the union --
+@@ -383,6 +388,19 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
+ #define hk_root_descriptor_offset(member)                                      \
+    offsetof(struct hk_root_descriptor_table, member)
+ 
++/* g16_host_unif follows every other field, so the push constants, dynamic
++ * buffers, printf address and the rest of the shared tail keep the offsets
++ * they have without it, on every chip; only the size of the table grows. */
++static_assert(hk_root_descriptor_offset(g16_host_unif) ==
++                 hk_root_descriptor_offset(mesh_spill) +
++                    sizeof(((struct hk_root_descriptor_table *)0)->mesh_spill),
++              "g16_host_unif must directly follow the last shared root field");
++static_assert(sizeof(struct hk_root_descriptor_table) <
++                 hk_root_descriptor_offset(g16_host_unif) +
++                    sizeof(((struct hk_root_descriptor_table *)0)->g16_host_unif) +
++                    8,
++              "g16_host_unif must be the last root field");
++
+ /* Counts only these CPU upload paths, enabled by ASAHI_MESA_DEBUG=perf. */
+ struct hk_upload_stats {
+    uint64_t draws, descriptor_binds, descriptor_noops;
+@@ -3782,6 +3800,13 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
+ {
+    const size_t full = sizeof(struct hk_root_descriptor_table);
+    const struct hk_graphics_state *gfx = &cmd->state.gfx;
++
++   /* A G16G fragment program with host-evaluated uniforms reads them from
++    * g16_host_unif, the last root field, through a uniform range that the
++    * NIR root-size scan does not see. */
++   const struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
++   if (linked_fs && linked_fs->g16_host.n_out)
++      return full;
+    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+        gfx->shaders[MESA_SHADER_GEOMETRY] ||
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index 2fcf3bf52f03..bd4196eb05ca 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include <assert.h>
++#include <fenv.h>
+ #include "agx_abi.h"
+ #include "agx_bg_eot.h"
+ #include "agx_bo.h"
+@@ -42,6 +43,7 @@
+ #include "hk_cmd_buffer.h"
+ #include "hk_native_vertex_template.h"
+ #include "hk_frame_anatomy.h"
++#include "hk_g16_host_use.h"
+ #include "asahi/lib/agx_vdm_mesh_core.h"
+ #include "asahi/lib/agx_chip_caps.h"
+ #include "hk_descriptor_set.h"
+@@ -9165,16 +9167,36 @@ hk_part_disk_get(struct hk_device *dev, const cache_key disk_key, void *mem_ctx)
+    return part;
+ }
+ 
++/* A monolithic fragment program with host evaluation is stored with its
++ * hk_g16_host_prog after the binary (hk_mono_part_from_blob()). The copy is
++ * rebuilt field by field so no padding byte reaches the cache. */
+ static void
+ hk_part_disk_put(struct hk_device *dev, const cache_key disk_key,
+-                 const struct agx_shader_part *part)
++                 const struct agx_shader_part *part,
++                 const struct hk_g16_host_prog *host)
+ {
+-   const size_t size = sizeof(part->info) + part->info.binary_size;
++   const size_t part_size = sizeof(part->info) + part->info.binary_size;
++   const size_t size = part_size + (host ? sizeof(*host) : 0);
+    uint8_t *data = malloc(size);
+    if (!data)
+       return;
+    memcpy(data, &part->info, sizeof(part->info));
+    memcpy(data + sizeof(part->info), part->binary, part->info.binary_size);
++   if (host) {
++      struct hk_g16_host_prog h;
++      memset(&h, 0, sizeof(h));
++      h.n_ops = host->n_ops;
++      h.n_out = host->n_out;
++      memcpy(h.out, host->out, sizeof(h.out));
++      for (unsigned i = 0; i < host->n_ops; ++i) {
++         h.ops[i].opcode = host->ops[i].opcode;
++         for (unsigned j = 0; j < ARRAY_SIZE(h.ops[i].src); ++j) {
++            h.ops[i].src[j].kind = host->ops[i].src[j].kind;
++            h.ops[i].src[j].value = host->ops[i].src[j].value;
++         }
++      }
++      memcpy(data + part_size, &h, sizeof(h));
++   }
+    disk_cache_put(dev->vk.physical->disk_cache, disk_key, data, size, NULL);
+    free(data);
+ }
+@@ -9360,7 +9382,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
+    }
+ 
+    if (disk)
+-      hk_part_disk_put(dev, disk_key, part);
++      hk_part_disk_put(dev, disk_key, part, NULL);
+    return part;
+ }
+ 
+@@ -9764,8 +9786,8 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
+    if (partitions)
+       memcpy(parts, partitions, sizeof(parts));
+ 
+-   /* Bumped when the admission changes: refusals are cached as well. */
+-   const char magic[8] = "hkmono8";
++   /* Host-uniform metadata follows a cached shader part. */
++   const char magic[8] = "hkmono9";
+    const uint8_t preopt_flag = shader->g17p_mono_preoptimized ? 1 : 0;
+    const size_t rodata_size =
+       shader->b.binary ? shader->b.info.rodata.size_16 * 2 : 0;
+@@ -9799,10 +9821,368 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
+    return true;
+ }
+ 
++static bool
++hk_g16_host_eval_allowed(const struct hk_device *dev,
++                         const struct agx_fs_epilog_key *ekey)
++{
++   /* Only worth it where no constant program takes uniform-only work. Run on
++    * G16G hardware only. */
++   const enum agx_chip chip = dev->dev.chip;
++   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
++       ekey->native_spills)
++      return false;
++   /* hk_g16_host_eval flushes fp32 denormals like the GPU, so host and GPU
++    * differ at most in NaN payloads. hk_g16_host_lower() lets only float ALU
++    * sources read a host result, and no UNORM store can observe a payload. */
++   for (unsigned rt = 0; rt < ARRAY_SIZE(ekey->rt_formats); ++rt) {
++      const enum pipe_format f = ekey->rt_formats[rt];
++      if (f != PIPE_FORMAT_NONE &&
++          (!util_format_is_unorm(f) || util_format_is_srgb(f)))
++         return false;
++   }
++   return true;
++}
++
++/* Root byte offset of the 32-bit push constant the main's root uniform DMA
++ * places at uniform half `half`. */
++static bool
++hk_g16_host_root_offset(const struct hk_shader *shader, unsigned half,
++                        uint32_t *offset_B)
++{
++   for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
++      const struct agx3_uniform_dma_span *s = &shader->b.info.agx3_uniform_dma[i];
++      if (s->source != AGX3_UNIFORM_DMA_POINTER ||
++          s->pointer != shader->info.agx3_root_uniform || half < s->dest ||
++          half + 2 > s->dest + s->halfs)
++         continue;
++      const uint32_t o = s->offset_B + (half - s->dest) * 2;
++      if ((o & 3) || o < hk_root_descriptor_offset(push) ||
++          o + 4 > hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE)
++         return false;
++      *offset_B = o;
++      return true;
++   }
++   return false;
++}
++
++static bool
++hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
++                     nir_scalar s, struct hk_g16_host_src *out)
++{
++   if (s.def->bit_size != 32)
++      return false;
++   struct hash_entry *he = _mesa_hash_table_search(temps, s.def);
++   if (he) {
++      if (s.comp != 0)
++         return false;
++      *out = (struct hk_g16_host_src){HK_G16_HOST_TEMP,
++                                      (uint32_t)(uintptr_t)he->data - 1};
++      return true;
++   }
++   if (nir_scalar_is_const(s)) {
++      *out = (struct hk_g16_host_src){HK_G16_HOST_IMM,
++                                      (uint32_t)nir_scalar_as_uint(s)};
++      return true;
++   }
++   nir_instr *parent = nir_def_instr(s.def);
++   if (parent->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
++   uint32_t offset_B;
++   if (intr->intrinsic == nir_intrinsic_load_preamble) {
++      if (!hk_g16_host_root_offset(shader,
++                                   nir_intrinsic_base(intr) + 2 * s.comp,
++                                   &offset_B))
++         return false;
++   } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
++      /* Push constants before the backend moves them to the root uniform
++       * DMA: a load through the root pointer at a constant offset. */
++      nir_scalar a = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
++      uint64_t off = 0;
++      if (nir_scalar_is_alu(a) && nir_scalar_alu_op(a) == nir_op_iadd) {
++         nir_scalar x = nir_scalar_chase_alu_src(a, 0);
++         nir_scalar y = nir_scalar_chase_alu_src(a, 1);
++         if (nir_scalar_is_const(x)) {
++            nir_scalar t = x;
++            x = y;
++            y = t;
++         }
++         if (!nir_scalar_is_const(y))
++            return false;
++         off = nir_scalar_as_uint(y);
++         a = x;
++      }
++      nir_instr *base = nir_def_instr(a.def);
++      if (a.def->bit_size != 64 || base->type != nir_instr_type_intrinsic ||
++          nir_instr_as_intrinsic(base)->intrinsic !=
++             nir_intrinsic_load_preamble ||
++          nir_intrinsic_base(nir_instr_as_intrinsic(base)) !=
++             shader->info.agx3_root_uniform)
++         return false;
++      off += 4 * s.comp;
++      if ((off & 3) || off < hk_root_descriptor_offset(push) ||
++          off + 4 > hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE)
++         return false;
++      offset_B = off;
++   } else {
++      return false;
++   }
++   *out = (struct hk_g16_host_src){HK_G16_HOST_ROOT, offset_B};
++   return true;
++}
++
++/* Take the uniform-only exact fp32 arithmetic of `nir` into `prog` and have
++ * the program load its results from uniform halves [0, 2 * prog->n_out).
++ * Returns false, leaving the program's instructions as they were, when there
++ * is nothing to take, the halves are not free, or a result is read other than
++ * as a float ALU source (hk_g16_host_float_use()). */
++static bool
++hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
++                  struct hk_g16_host_prog *prog)
++{
++   memset(prog, 0, sizeof(*prog));
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   const unsigned reserved = 2 * HK_G16_HOST_MAX_OUT;
++
++   if (shader->info.agx3_indexed_sampler_valid ||
++       shader->info.agx3_combined_sampler_valid ||
++       shader->info.agx3_gen1_fragment_rq ||
++       shader->b.info.push_count < reserved)
++      return false;
++   for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
++      if (shader->b.info.agx3_uniform_dma[i].dest < reserved)
++         return false;
++   }
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic &&
++             nir_instr_as_intrinsic(instr)->intrinsic ==
++                nir_intrinsic_load_preamble &&
++             nir_intrinsic_base(nir_instr_as_intrinsic(instr)) < reserved)
++            return false;
++      }
++   }
++
++   nir_divergence_analysis(nir);
++   struct hash_table *temps = _mesa_pointer_hash_table_create(NULL);
++   if (!temps)
++      return false;
++   nir_def *defs[HK_G16_HOST_MAX_OPS];
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         int opcode;
++         switch (alu->op) {
++         case nir_op_fsat: opcode = HK_G16_HOST_FSAT; break;
++         case nir_op_fmul: opcode = HK_G16_HOST_FMUL; break;
++         case nir_op_fadd: opcode = HK_G16_HOST_FADD; break;
++         case nir_op_fneg: opcode = HK_G16_HOST_FNEG; break;
++         case nir_op_fabs: opcode = HK_G16_HOST_FABS; break;
++         case nir_op_mov: opcode = HK_G16_HOST_MOV; break;
++         default: continue;
++         }
++         if (alu->def.bit_size != 32 || alu->def.num_components != 1 ||
++             alu->def.divergent || prog->n_ops >= HK_G16_HOST_MAX_OPS)
++            continue;
++         struct hk_g16_host_op op = {.opcode = opcode};
++         bool ok = true;
++         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs && ok; ++i)
++            ok = hk_g16_host_classify(
++               shader, temps,
++               nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]),
++               &op.src[i]);
++         if (!ok)
++            continue;
++         defs[prog->n_ops] = &alu->def;
++         prog->ops[prog->n_ops] = op;
++         _mesa_hash_table_insert(temps, &alu->def,
++                                 (void *)(uintptr_t)(prog->n_ops + 1));
++         prog->n_ops++;
++      }
++   }
++
++   /* Results some program instruction still reads. Each such read must be a
++    * float ALU source: any other reader would observe the exact bits,
++    * including a NaN payload the host need not reproduce, so refuse the whole
++    * program rather than take part of it. */
++   for (unsigned i = 0; i < prog->n_ops; ++i) {
++      bool frontier = false;
++      nir_foreach_use_including_if(use, defs[i]) {
++         if (!nir_src_is_if(use)) {
++            nir_instr *user = nir_src_use_instr(use);
++            if (user->type == nir_instr_type_alu &&
++                _mesa_hash_table_search(temps, &nir_instr_as_alu(user)->def))
++               continue;
++         }
++         frontier = true;
++         if (!hk_g16_host_float_use(use)) {
++            _mesa_hash_table_destroy(temps, NULL);
++            memset(prog, 0, sizeof(*prog));
++            return false;
++         }
++      }
++      if (!frontier)
++         continue;
++      if (prog->n_out >= HK_G16_HOST_MAX_OUT) {
++         _mesa_hash_table_destroy(temps, NULL);
++         memset(prog, 0, sizeof(*prog));
++         return false;
++      }
++      prog->out[prog->n_out++] = i;
++   }
++   _mesa_hash_table_destroy(temps, NULL);
++   if (!prog->n_out) {
++      memset(prog, 0, sizeof(*prog));
++      return false;
++   }
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   for (unsigned k = 0; k < prog->n_out; ++k) {
++      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 2 * k);
++      nir_def_rewrite_uses(defs[prog->out[k]], u);
++   }
++   nir_progress(true, impl, nir_metadata_none);
++   return true;
++}
++
++/* The GPU flushes fp32 denormals in arithmetic: hk exposes
++ * shaderDenormFlushToZeroFloat32 and no fp32 denormal preservation, so every
++ * fadd, fmul and fsat sees denormal operands as zero and returns zero for a
++ * denormal result. The host must do the same, or a tiny intermediate that the
++ * GPU flushes can be scaled back into range by a later multiply. Results are
++ * flushed after rounding to fp32; the zero keeps the sign. */
++static inline float
++hk_g16_host_ftz(float f)
++{
++   return fpclassify(f) == FP_SUBNORMAL ? copysignf(0.0f, f) : f;
++}
++
++static unsigned
++hk_g16_host_num_srcs(uint8_t opcode)
++{
++   return opcode == HK_G16_HOST_FMUL || opcode == HK_G16_HOST_FADD ? 2 : 1;
++}
++
++/* Bit-exact host counterpart of the taken GPU operations: each result is
++ * rounded to fp32 on its own (volatile: no contraction across operations),
++ * to nearest even like the GPU, whatever rounding mode the calling thread
++ * has set.
++ * fneg, fabs and mov only change or copy bits and flush nothing; whatever
++ * consumes their result on the GPU flushes it there. */
++static void
++hk_g16_host_eval(const struct hk_g16_host_prog *p, const uint8_t *root,
++                 uint32_t *out)
++{
++   volatile float t[HK_G16_HOST_MAX_OPS];
++   const int caller_round = fegetround();
++   if (caller_round != FE_TONEAREST)
++      fesetround(FE_TONEAREST);
++   for (unsigned i = 0; i < p->n_ops; ++i) {
++      float s[2] = {0.0f, 0.0f};
++      /* Unused sources are zero-filled TEMP 0: never read them. */
++      const unsigned n_src = hk_g16_host_num_srcs(p->ops[i].opcode);
++      for (unsigned j = 0; j < n_src; ++j) {
++         const struct hk_g16_host_src *src = &p->ops[i].src[j];
++         uint32_t u = 0;
++         if (src->kind == HK_G16_HOST_TEMP) {
++            s[j] = t[src->value];
++            continue;
++         }
++         if (src->kind == HK_G16_HOST_IMM)
++            u = src->value;
++         else
++            memcpy(&u, root + src->value, sizeof(u));
++         memcpy(&s[j], &u, sizeof(u));
++      }
++      float r;
++      switch (p->ops[i].opcode) {
++      case HK_G16_HOST_FSAT: {
++         /* nir fsat: util_min_num(util_max_num(x, 0.0), 1.0), so NaN and
++          * -0.0 both give +0.0. */
++         const float x = hk_g16_host_ftz(s[0]);
++         r = isnan(x) ? 0.0f : x <= 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
++         break;
++      }
++      case HK_G16_HOST_FMUL:
++         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) * hk_g16_host_ftz(s[1]));
++         break;
++      case HK_G16_HOST_FADD:
++         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) + hk_g16_host_ftz(s[1]));
++         break;
++      case HK_G16_HOST_FNEG: r = -s[0]; break;
++      case HK_G16_HOST_FABS: r = fabsf(s[0]); break;
++      default: r = s[0]; break;
++      }
++      t[i] = r;
++   }
++   if (caller_round != FE_TONEAREST)
++      fesetround(caller_round);
++   for (unsigned k = 0; k < p->n_out; ++k) {
++      const float f = t[p->out[k]];
++      memcpy(&out[k], &f, sizeof(f));
++   }
++}
++
++/* A host program read back from the disk cache is only used if it is one
++ * hk_g16_host_lower() could have built: every index in range, temporaries
++ * read only before they are written, root reads inside the push constants. */
++static bool
++hk_g16_host_prog_valid(const struct hk_g16_host_prog *p)
++{
++   if (p->n_ops > HK_G16_HOST_MAX_OPS || p->n_out > HK_G16_HOST_MAX_OUT ||
++       (!p->n_out && p->n_ops))
++      return false;
++   for (unsigned k = 0; k < p->n_out; ++k) {
++      if (p->out[k] >= p->n_ops)
++         return false;
++   }
++   const uint32_t push = hk_root_descriptor_offset(push);
++   for (unsigned i = 0; i < p->n_ops; ++i) {
++      if (p->ops[i].opcode > HK_G16_HOST_MOV)
++         return false;
++      for (unsigned j = 0; j < hk_g16_host_num_srcs(p->ops[i].opcode); ++j) {
++         const struct hk_g16_host_src *s = &p->ops[i].src[j];
++         if (s->kind == HK_G16_HOST_TEMP ? s->value >= i
++             : s->kind == HK_G16_HOST_ROOT
++                ? (s->value & 3) || s->value < push ||
++                     s->value + 4 > push + HK_MAX_PUSH_SIZE
++                : s->kind != HK_G16_HOST_IMM)
++            return false;
++      }
++   }
++   return true;
++}
++
++/* Inverse of hk_part_disk_put(): with `host`, the blob must end in a valid
++ * hk_g16_host_prog; anything else is a miss. */
++static struct agx_shader_part *
++hk_mono_part_from_blob(const uint8_t *data, size_t size,
++                       struct hk_g16_host_prog *host)
++{
++   if (host) {
++      if (size < sizeof(*host))
++         return NULL;
++      size -= sizeof(*host);
++      memcpy(host, data + size, sizeof(*host));
++      if (!hk_g16_host_prog_valid(host)) {
++         memset(host, 0, sizeof(*host));
++         return NULL;
++      }
++   }
++   struct agx_shader_part *part = hk_part_from_blob(data, size, NULL);
++   if (!part && host)
++      memset(host, 0, sizeof(*host));
++   return part;
++}
++
+ static struct agx_shader_part *
+ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
+                            const struct agx_fs_epilog_key *ekey,
+-                           const BITSET_WORD *partitions, bool uniform_blend)
++                           const BITSET_WORD *partitions, bool uniform_blend,
++                           struct hk_g16_host_prog *host)
+ {
+    /* A refusal of these inputs is final: remember it with the programs. */
+ #define HK_MONO_REFUSE(why)                                                    \
+@@ -9836,6 +10216,12 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
+        !samples)
+       HK_MONO_REFUSE("epilog shape");
+ 
++   /* Whether host evaluation is allowed depends only on what the disk key
++    * hashes (chip and epilog key), so an entry is either always or never
++    * followed by its host program (hk_part_disk_put()). */
++   memset(host, 0, sizeof(*host));
++   const bool host_eval = !inline_samples &&
++                          hk_g16_host_eval_allowed(dev, ekey);
+    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, disk_key);
+    if (disk) {
+       size_t size = 0;
+@@ -9844,7 +10230,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
+       if (data) {
+          const bool refused = size == sizeof(refused_marker) &&
+                               !memcmp(data, refused_marker, size);
+-         part = refused ? NULL : hk_part_from_blob(data, size, NULL);
++         part = refused ? NULL
++                        : hk_mono_part_from_blob(data, size,
++                                                 host_eval ? host : NULL);
+          free(data);
+          if (refused)
+             HK_MONO_FAIL("refused before");
+@@ -10107,6 +10495,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
+       nir->info.fs.uses_sample_shading = false;
+    }
+ 
++   if (host_eval && hk_g16_host_lower(nir, shader, host))
++      NIR_PASS(_, nir, nir_opt_dce);
++
+    struct agx_shader_key key = shader->g17p_mono_key;
+    key.fs.nr_samples = samples;
+    if (inline_samples)
+@@ -10196,7 +10587,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
+    part->info.color_rts_written = epilog_res.color_rts_written;
+ 
+    if (disk)
+-      hk_part_disk_put(dev, disk_key, part);
++      hk_part_disk_put(dev, disk_key, part, host_eval ? host : NULL);
+    ralloc_free(mem);
+    return part;
+ 
+@@ -10546,7 +10937,7 @@ hk_g17p_local_read_inline_epilog_part(
+       HK_LR_REFUSE(part_refusal);
+ 
+    if (disk)
+-      hk_part_disk_put(dev, disk_key, part);
++      hk_part_disk_put(dev, disk_key, part, NULL);
+    ralloc_free(mem);
+    return part;
+ 
+@@ -10681,8 +11072,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+         (agx_chip_native_or_m5(dev->dev.chip) &&
+          (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
+        !prolog && key->nr_samples_shaded == 0 && shader->g17p_mono_nir) {
++      struct hk_g16_host_prog host;
+       struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
+-         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend);
++         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host);
+       if (mono) {
+          /* An M5 uniform-colour blend variant links with its own launch
+           * source. Any other program with its own constant program brings
+@@ -10717,6 +11109,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+                key->epilog.blend_constant_base;
+             mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
+             mono_linked->g17p_prolog_uses_root = key->prolog.statistics;
++            mono_linked->g16_host = host;
+             mono_linked->fs_color_written =
+                hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
+             mono_linked->partial_mrt_opaque_eligible =
+@@ -15800,6 +16193,18 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+       }
+    }
+ 
++   /* G16G host-evaluated fragment uniforms follow the push constants and the
++    * linked program; both reach here before the root upload. */
++   if (linked_fs && linked_fs->g16_host.n_out) {
++      uint32_t v[HK_G16_HOST_MAX_OUT];
++      const size_t size = linked_fs->g16_host.n_out * sizeof(v[0]);
++      hk_g16_host_eval(&linked_fs->g16_host, (const uint8_t *)&desc->root, v);
++      if (memcmp(desc->root.g16_host_unif, v, size)) {
++         memcpy(desc->root.g16_host_unif, v, size);
++         hk_root_mark_dirty(desc);
++      }
++   }
++
+    /* Root must be uploaded after the above, which touch the root. */
+    if (agx_chip_native_or_m5(dev->dev.chip) &&
+        hk_root_upload_needs_growth(gfx->descriptors.uploaded_root_size,
+@@ -16140,6 +16545,11 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+    if (!linked_vs || !linked_fs || linked_vs->sw_indexing)
+       return false;
+ 
++   /* Host-evaluated G16G fragment uniforms follow the push constants and are
++    * evaluated by hk_flush_dynamic_state_slow() before the root upload. */
++   if (linked_fs->g16_host.n_out)
++      return false;
++
+    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+    struct hk_shader *fs = hk_bound_fs(cmd);
+diff --git a/src/asahi/vulkan/hk_g16_host_use.c b/src/asahi/vulkan/hk_g16_host_use.c
+new file mode 100644
+index 000000000000..8d653dbc4f21
+--- /dev/null
++++ b/src/asahi/vulkan/hk_g16_host_use.c
+@@ -0,0 +1,207 @@
++/*
++ * Copyright 2026 Dylan Ironside
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "hk_g16_host_use.h"
++
++/* Depth to which hk_g16_host_float_use() follows readers that may still fold
++ * into a copy of a host result. Deeper chains are refused.
++ *
++ * The check runs before agx_compile_shader_nir(), whose nir_opt_algebraic
++ * passes can still remove a reader and hand its readers the host result
++ * itself. It assumes these rules of nir_opt_algebraic.py are the ones that do
++ * so, each through fcanonicalize(a), which lines 161-163 drop when fp32
++ * denormals need not be flushed:
++ *
++ *   fmul a, 1.0                                  (292)
++ *   fadd a, -0.0 and fadd(nsz) a, 0.0            (236-237)
++ *   ffma(nsz,nnan) +-0.0, a, b                   (305-306)
++ *   flrp(nnan,nsz) a, b, +-0.0 and a, b, 1.0     (317-319)
++ *   ~flrp a, a, b                                (320)
++ *   ~fadd(fneg(a), fadd(a, b))                   (271-272)
++ *   fexp2(flog2 a) and flog2(fexp2 a)            (1878-1879)
++ *   fpow a, 1.0 and fpow(fpow(a, 2.2), 0.454545) (1893, 1898; AGX lowers fpow
++ *                                                to fexp2 and flog2 first)
++ *   frcp(frcp a)                                 (1917)
++ *   f2f32(f2f64 a)                               (1293)
++ *   fmul(bcsel(c, -1.0, 1.0), b)                 (2493, hands b to a bcsel)
++ *
++ * and, for readers the check refuses outright, fneg(fneg a) (230), fmin and
++ * fmax a, a and the range forms (991-992, 1019-1022). fsat(nsz) a (1130) and
++ * ffloor, fceil, ftrunc and ffract (2017-2028) need a range fact about the
++ * operand that a value loaded from the uniforms never has.
++ *
++ * A reader becomes one of these identities only when certain other sources
++ * fold to constants. nir_opt_algebraic also folds arithmetic on values that
++ * vary across the draw to constants (fmul(nsz,nnan) a, 0.0 at 277,
++ * fadd(fneg a, a) at 266-267), so only a source that varies across the draw
++ * and is read from outside the arithmetic (an input, a texture or a load), or
++ * is fmul, fadd or ffma of such sources alone, is known never to become one.
++ *
++ * tests/test-hk-g16-host-use.c builds chains from these rules, runs the real
++ * passes with the AGX options and fails if a host result accepted here still
++ * reaches a reader that sees its bits, so a new rule that does so shows up
++ * there. */
++#define HK_G16_HOST_FOLD_DEPTH 4
++
++static bool hk_g16_host_float_use_depth(const nir_src *use, unsigned depth);
++
++/* Whether `s` varies across the draw in a way nir_opt_algebraic never turns
++ * into a constant: read, through moves only, from an intrinsic or a texture,
++ * or computed by fmul, fadd or ffma from such values alone. No rule folds
++ * those to a constant; the ones that fold arithmetic on varying values need a
++ * constant operand or an fneg of the other one. */
++static bool
++hk_g16_host_scalar_varies(nir_scalar s, unsigned depth)
++{
++   s = nir_scalar_chase_movs(s);
++   if (!s.def->divergent)
++      return false;
++   const nir_instr *instr = nir_def_instr(s.def);
++   if (instr->type == nir_instr_type_intrinsic ||
++       instr->type == nir_instr_type_tex)
++      return true;
++   if (instr->type != nir_instr_type_alu || depth >= HK_G16_HOST_FOLD_DEPTH)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_fmul && alu->op != nir_op_fadd &&
++       alu->op != nir_op_ffma)
++      return false;
++   for (unsigned j = 0; j < nir_op_infos[alu->op].num_inputs; ++j) {
++      if (!hk_g16_host_scalar_varies(nir_scalar_chase_alu_src(s, j),
++                                     depth + 1))
++         return false;
++   }
++   return true;
++}
++
++/* Whether every component of source `i` of `alu` passes
++ * hk_g16_host_scalar_varies(). */
++static bool
++hk_g16_host_src_varies(const nir_alu_instr *alu, unsigned i)
++{
++   for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c) {
++      if (!hk_g16_host_scalar_varies(
++             nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[c]), 0))
++         return false;
++   }
++   return true;
++}
++
++/* nir_opt_algebraic also turns fadd(fneg(a), fadd(a, b)) into b (inexact), so
++ * `sum` = fadd(a, b), where b is the host result read through `use`, hands b
++ * on unchanged to every reader of an fadd that adds fneg(a) to it. Those
++ * readers must pass hk_g16_host_float_use() as well. */
++static bool
++hk_g16_host_cancel_ok(nir_alu_instr *sum, const nir_src *use, unsigned depth)
++{
++   const nir_def *a = sum->src[&sum->src[0].src == use ? 1 : 0].src.ssa;
++   nir_foreach_use(next, &sum->def) {
++      nir_instr *instr = nir_src_use_instr(next);
++      if (instr->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *outer = nir_instr_as_alu(instr);
++      if (outer->op != nir_op_fadd)
++         continue;
++      const nir_def *x =
++         outer->src[&outer->src[0].src == next ? 1 : 0].src.ssa;
++      nir_alu_instr *neg = nir_def_as_alu_or_null(x);
++      if (!neg || neg->op != nir_op_fneg || neg->src[0].src.ssa != a)
++         continue;
++      if (depth >= HK_G16_HOST_FOLD_DEPTH)
++         return false;
++      nir_foreach_use_including_if(reader, &outer->def) {
++         if (!hk_g16_host_float_use_depth(reader, depth + 1))
++            return false;
++      }
++   }
++   return true;
++}
++
++/* Whether `alu`, reading the host result as source `u`, can never be folded
++ * into a copy of it: some source that every identity above needs to be a
++ * constant varies across the draw (hk_g16_host_src_varies()), or the op has
++ * no such identity. */
++static bool
++hk_g16_host_reader_kept(const nir_alu_instr *alu, unsigned u)
++{
++   switch (alu->op) {
++   case nir_op_fmul:
++   case nir_op_fmulz:
++   case nir_op_fadd:
++      return hk_g16_host_src_varies(alu, 1 - u);
++   case nir_op_ffma:
++   case nir_op_ffmaz:
++      /* Multiplicand: needs the other one to be 1.0 and the addend -0.0.
++       * Addend: needs either multiplicand to be 0.0. */
++      if (u < 2)
++         return hk_g16_host_src_varies(alu, 1 - u) ||
++                hk_g16_host_src_varies(alu, 2);
++      return hk_g16_host_src_varies(alu, 0) && hk_g16_host_src_varies(alu, 1);
++   case nir_op_flrp:
++      /* a or b: needs t to be 0.0 or 1.0, or a and b to be the same value. */
++      return u == 2 || hk_g16_host_src_varies(alu, 2);
++   case nir_op_fpow:
++      /* Base: needs the exponent to be a constant. */
++      return u == 1 || hk_g16_host_src_varies(alu, 1);
++   case nir_op_fexp2:
++   case nir_op_flog2:
++   case nir_op_frcp:
++   case nir_op_f2f64:
++      /* Its own reader may undo it. */
++      return false;
++   default:
++      return true;
++   }
++}
++
++static bool
++hk_g16_host_float_use_depth(const nir_src *use, unsigned depth)
++{
++   if (nir_src_is_if(use))
++      return false;
++   nir_instr *user = nir_src_use_instr(use);
++   if (user->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(user);
++   switch (alu->op) {
++   case nir_op_fneg:
++   case nir_op_fabs:
++   case nir_op_fcsel:
++   case nir_op_fcsel_gt:
++   case nir_op_fcsel_ge:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_fcanonicalize:
++      return false;
++   default:
++      break;
++   }
++   const nir_op_info *info = &nir_op_infos[alu->op];
++   unsigned u = info->num_inputs;
++   for (unsigned i = 0; i < info->num_inputs; ++i) {
++      if (&alu->src[i].src == use)
++         u = i;
++   }
++   if (u == info->num_inputs ||
++       nir_alu_type_get_base_type(info->input_types[u]) != nir_type_float)
++      return false;
++   if (alu->op == nir_op_fadd && !hk_g16_host_cancel_ok(alu, use, depth))
++      return false;
++   if (hk_g16_host_reader_kept(alu, u))
++      return true;
++   if (depth >= HK_G16_HOST_FOLD_DEPTH)
++      return false;
++   nir_foreach_use_including_if(next, &alu->def) {
++      if (!hk_g16_host_float_use_depth(next, depth + 1))
++         return false;
++   }
++   return true;
++}
++
++bool
++hk_g16_host_float_use(const nir_src *use)
++{
++   return hk_g16_host_float_use_depth(use, 0);
++}
+diff --git a/src/asahi/vulkan/hk_g16_host_use.h b/src/asahi/vulkan/hk_g16_host_use.h
+new file mode 100644
+index 000000000000..a0e46038e820
+--- /dev/null
++++ b/src/asahi/vulkan/hk_g16_host_use.h
+@@ -0,0 +1,13 @@
++/*
++ * Copyright 2026 Dylan Ironside
++ * SPDX-License-Identifier: MIT
++ */
++
++#pragma once
++
++#include "nir.h"
++
++/* Whether `use` of a value the host evaluates for a G16 draw reads it in a
++ * way that does not depend on the host matching the GPU's NaN payloads and
++ * signed zeros bit for bit. Needs divergence information. */
++bool hk_g16_host_float_use(const nir_src *use);
+diff --git a/src/asahi/vulkan/hk_shader.h b/src/asahi/vulkan/hk_shader.h
+index ce3b715a7eb7..f93630a1ee8b 100644
+--- a/src/asahi/vulkan/hk_shader.h
++++ b/src/asahi/vulkan/hk_shader.h
+@@ -845,6 +845,48 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
+     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
+     AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
+ 
++/* Native AGX3 chips without a constant program (G15G/S/C, G16G; see
++ * agx_chip_native_preamble()): uniform-only fp32 arithmetic of an
++ * inline-blend fragment program, evaluated on the host for each draw and
++ * delivered in uniform halves [0, 2 * n_out) from the root's g16_host_unif.
++ * With no constant program to take it, every pixel would otherwise
++ * recompute these values. Only exact IEEE fp32
++ * operations are taken: fused multiply-add stays on the GPU
++ * (agx_chip_exact_fma32()). */
++#define HK_G16_HOST_MAX_OPS 24
++#define HK_G16_HOST_MAX_OUT 6
++
++enum hk_g16_host_src_kind {
++   HK_G16_HOST_TEMP,
++   HK_G16_HOST_IMM,
++   HK_G16_HOST_ROOT,
++};
++
++enum hk_g16_host_opcode {
++   HK_G16_HOST_FSAT,
++   HK_G16_HOST_FMUL,
++   HK_G16_HOST_FADD,
++   HK_G16_HOST_FNEG,
++   HK_G16_HOST_FABS,
++   HK_G16_HOST_MOV,
++};
++
++struct hk_g16_host_src {
++   uint8_t kind;   /* enum hk_g16_host_src_kind */
++   uint32_t value; /* temp index, immediate bits or root byte offset */
++};
++
++struct hk_g16_host_op {
++   uint8_t opcode; /* enum hk_g16_host_opcode */
++   struct hk_g16_host_src src[2];
++};
++
++struct hk_g16_host_prog {
++   uint8_t n_ops, n_out;
++   uint8_t out[HK_G16_HOST_MAX_OUT];
++   struct hk_g16_host_op ops[HK_G16_HOST_MAX_OPS];
++};
++
+ struct hk_linked_shader {
+    struct agx_linked_shader b;
+ 
+@@ -900,6 +942,9 @@ struct hk_linked_shader {
+    bool partial_mrt_opaque_eligible;
+    uint8_t partial_mrt_written_mask;
+ 
++   /* See struct hk_g16_host_prog; n_out == 0 when unused. */
++   struct hk_g16_host_prog g16_host;
++
+    /* An inline-blend fragment program that forms its own constant program
+     * (hk_g17p_inline_epilog_part()) has its own uniform layout: this shader
+     * describes it, and the draw takes the program's launch (uniform ranges,
+diff --git a/src/asahi/vulkan/meson.build b/src/asahi/vulkan/meson.build
+index de72b56676f6..836c68ff042a 100644
+--- a/src/asahi/vulkan/meson.build
++++ b/src/asahi/vulkan/meson.build
+@@ -26,6 +26,7 @@ hk_files = files(
+   'hk_cmd_dispatch.c',
+   'hk_gen1_query_state.c',
+   'hk_cmd_draw.c',
++  'hk_g16_host_use.c',
+   'hk_cmd_meta.c',
+   'hk_cmd_trace_rays.c',
+   'hk_cmd_pool.c',
+@@ -292,6 +293,12 @@ if with_tests
+     include_directories : [include_directories('.'), inc_include, inc_src],
+     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+ 
++  test('hk_g16_host_use', executable('hk_g16_host_use_test',
++    files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
++    include_directories : [include_directories('.'), inc_include, inc_src,
++                           inc_asahi],
++    dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
++
+   test('hk_shared_zero_init', executable('hk_shared_zero_init_test',
+     files('tests/test-hk-shared-zero-init.c', 'hk_nir_shared_zero_init.c'),
+     include_directories : [include_directories('.'), inc_include, inc_src],
+diff --git a/src/asahi/vulkan/tests/test-hk-g16-host-use.c b/src/asahi/vulkan/tests/test-hk-g16-host-use.c
+new file mode 100644
+index 000000000000..ece5ac1597d4
+--- /dev/null
++++ b/src/asahi/vulkan/tests/test-hk-g16-host-use.c
+@@ -0,0 +1,290 @@
++/*
++ * Copyright 2026 Dylan Ironside
++ * SPDX-License-Identifier: MIT
++ */
++
++/* hk_g16_host_float_use() refuses host results that nir_opt_algebraic could
++ * hand on unchanged to a reader that sees their bits as they are, and its
++ * rule list mirrors nir_opt_algebraic.py. This test builds chains from a host
++ * result h out of the folds it knows about and out of ordinary arithmetic,
++ * ends each chain in one reader, and asks hk_g16_host_float_use() about every
++ * use of h. It then runs the real algebraic passes to a fixed point with the
++ * AGX options. Whenever every use of h was accepted, the bits of h must not
++ * reach anything but a float ALU source that computes a new value, through
++ * ops that pass an operand on unchanged, so a new identity rule that reopens
++ * the hole fails here. */
++
++#include "hk_g16_host_use.h"
++#include "nir_builder.h"
++#include "compiler/agx_compile.h"
++#include <stdio.h>
++
++enum step {
++   S_MUL1,   /* fmul(x, 1.0) */
++   S_ADDM0,  /* fadd(x, -0.0) */
++   S_ADD0,   /* fadd(x, 0.0), folds under nsz */
++   S_FMA1M0, /* ffma(x, 1.0, -0.0) */
++   S_CANCU,  /* fadd(fneg(u), fadd(u, x)) */
++   S_CANCV,  /* fadd(fneg(v), fadd(v, x)) */
++   S_LRPU0,  /* flrp(x, u, 0.0), folds under nnan and nsz */
++   S_LRPV0,  /* flrp(x, v, 0.0), folds under nnan and nsz */
++   S_EXPLOG, /* fexp2(flog2(x)) */
++   S_RCPRCP, /* frcp(frcp(x)) */
++   S_POW1,   /* fpow(x, 1.0) */
++   S_MULU,   /* fmul(x, u) */
++   S_ADDU,   /* fadd(x, u) */
++   S_FMAU,   /* ffma(x, u, u2) */
++   S_MULV,   /* fmul(x, v) */
++   S_ADDV,   /* fadd(x, v) */
++   S_ADDV0,  /* fadd(x, fmul(v, 0.0)), folds under nsz and nnan */
++   S_FMAV0,  /* ffma(fmul(v, 0.0), v2, x), folds under nsz and nnan */
++   S_ADDVV,  /* fadd(x, fadd(fneg(v), v)), folds under nnan and nsz */
++   S_MULB,   /* fmul(bcsel(v < 0, -1.0, 1.0), x) */
++   S_ADDW,   /* fadd(x, fmul(v, v2)) */
++   S_COUNT,
++   S_IDENT = S_LRPU0, /* the long chains use the steps before this one */
++};
++
++enum reader {
++   R_FNEG,
++   R_FABS,
++   R_FCSEL,
++   R_BCSEL,
++   R_FMIN,
++   R_FMAX,
++   R_FCANON,
++   R_STORE,
++   R_IADD,
++   R_FSIN,
++   R_FMULV,
++   R_COUNT,
++};
++
++struct vals {
++   nir_def *u, *u2, *v, *v2;
++};
++
++static nir_def *
++apply(nir_builder *b, enum step s, nir_def *x, const struct vals *in)
++{
++   nir_def *u = in->u, *u2 = in->u2, *v = in->v, *v2 = in->v2;
++   switch (s) {
++   case S_MUL1:   return nir_fmul_imm(b, x, 1.0);
++   case S_ADDM0:  return nir_fadd(b, x, nir_imm_float(b, -0.0f));
++   case S_ADD0:   return nir_fadd(b, x, nir_imm_float(b, 0.0f));
++   case S_FMA1M0: return nir_ffma(b, x, nir_imm_float(b, 1.0f),
++                                  nir_imm_float(b, -0.0f));
++   case S_CANCU:  return nir_fadd(b, nir_fneg(b, u), nir_fadd(b, u, x));
++   case S_CANCV:  return nir_fadd(b, nir_fneg(b, v), nir_fadd(b, v, x));
++   case S_LRPU0:  return nir_flrp(b, x, u, nir_imm_float(b, 0.0f));
++   case S_LRPV0:  return nir_flrp(b, x, v, nir_imm_float(b, 0.0f));
++   case S_EXPLOG: return nir_fexp2(b, nir_flog2(b, x));
++   case S_RCPRCP: return nir_frcp(b, nir_frcp(b, x));
++   case S_POW1:   return nir_fpow(b, x, nir_imm_float(b, 1.0f));
++   case S_MULU:   return nir_fmul(b, x, u);
++   case S_ADDU:   return nir_fadd(b, x, u);
++   case S_FMAU:   return nir_ffma(b, x, u, u2);
++   case S_MULV:   return nir_fmul(b, x, v);
++   case S_ADDV:   return nir_fadd(b, x, v);
++   case S_ADDV0:  return nir_fadd(b, x, nir_fmul_imm(b, v, 0.0));
++   case S_FMAV0:  return nir_ffma(b, nir_fmul_imm(b, v, 0.0), v2, x);
++   case S_ADDVV:  return nir_fadd(b, x, nir_fadd(b, nir_fneg(b, v), v));
++   case S_MULB:
++      return nir_fmul(b,
++                      nir_bcsel(b, nir_flt_imm(b, v, 0.0),
++                                nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f)),
++                      x);
++   case S_ADDW:   return nir_fadd(b, x, nir_fmul(b, v, v2));
++   default:       return x;
++   }
++}
++
++static nir_def *
++emit_reader(nir_builder *b, enum reader r, nir_def *x, nir_def *v, nir_def *v2)
++{
++   switch (r) {
++   case R_FNEG:   return nir_fneg(b, x);
++   case R_FABS:   return nir_fabs(b, x);
++   case R_FCSEL:  return nir_fcsel(b, v, x, v2);
++   case R_BCSEL:  return nir_bcsel(b, nir_flt_imm(b, v, 0.0), x, v2);
++   case R_FMIN:   return nir_fmin(b, x, v);
++   case R_FMAX:   return nir_fmax(b, x, v);
++   case R_FCANON: return nir_fcanonicalize(b, x);
++   case R_IADD:   return nir_iadd_imm(b, x, 1);
++   case R_FSIN:   return nir_fsin(b, x);
++   case R_FMULV:  return nir_fmul(b, x, v);
++   default:       return x;
++   }
++}
++
++/* Whether the bits of `def` reach anything other than a float source of an
++ * ALU instruction that computes a new value, following the ops that pass an
++ * operand on unchanged or with only its sign changed. */
++static bool
++bits_escape(nir_def *def, unsigned depth)
++{
++   if (depth > 8)
++      return true;
++   nir_foreach_use_including_if(use, def) {
++      if (nir_src_is_if(use))
++         return true;
++      nir_instr *instr = nir_src_use_instr(use);
++      if (instr->type != nir_instr_type_alu)
++         return true;
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      const nir_op_info *info = &nir_op_infos[alu->op];
++      unsigned i = 0;
++      while (i < info->num_inputs && &alu->src[i].src != use)
++         ++i;
++      if (i == info->num_inputs)
++         return true;
++      bool passes;
++      switch (alu->op) {
++      case nir_op_fneg:
++      case nir_op_fabs:
++      case nir_op_fmin:
++      case nir_op_fmax:
++      case nir_op_fcanonicalize:
++         passes = true;
++         break;
++      case nir_op_bcsel:
++      case nir_op_fcsel:
++      case nir_op_fcsel_gt:
++      case nir_op_fcsel_ge:
++         passes = i != 0;
++         break;
++      default:
++         passes = nir_op_is_vec_or_mov(alu->op);
++         break;
++      }
++      if (passes) {
++         if (bits_escape(&alu->def, depth + 1))
++            return true;
++      } else if (nir_alu_type_get_base_type(info->input_types[i]) !=
++                 nir_type_float) {
++         return true;
++      }
++   }
++   return false;
++}
++
++static void
++optimize(nir_shader *s)
++{
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, s, nir_opt_copy_prop);
++      NIR_PASS(progress, s, nir_opt_algebraic);
++      NIR_PASS(progress, s, nir_opt_constant_folding);
++      NIR_PASS(progress, s, nir_opt_cse);
++      NIR_PASS(progress, s, nir_opt_dce);
++   } while (progress);
++   do {
++      progress = false;
++      NIR_PASS(progress, s, nir_opt_algebraic_late);
++      NIR_PASS(progress, s, nir_opt_copy_prop);
++      NIR_PASS(progress, s, nir_opt_constant_folding);
++      NIR_PASS(progress, s, nir_opt_cse);
++      NIR_PASS(progress, s, nir_opt_dce);
++   } while (progress);
++}
++
++struct tally {
++   unsigned cases, accepted, holes, refused_would_leak;
++};
++
++static void
++check(const enum step *steps, unsigned n, enum reader r, uint32_t fp_ctrl,
++      struct tally *t)
++{
++   nir_builder b = nir_builder_init_simple_shader(
++      MESA_SHADER_FRAGMENT, &agx_nir_options, "g16-host-use");
++   b.fp_math_ctrl = fp_ctrl;
++   nir_def *h = nir_load_preamble(&b, 1, 32, .base = 0);
++   nir_def *coord = nir_load_frag_coord(&b);
++   const struct vals in = {
++      .u = nir_load_preamble(&b, 1, 32, .base = 8),
++      .u2 = nir_load_preamble(&b, 1, 32, .base = 10),
++      .v = nir_channel(&b, coord, 0),
++      .v2 = nir_channel(&b, coord, 1),
++   };
++   nir_def *x = h;
++   for (unsigned i = 0; i < n; ++i)
++      x = apply(&b, steps[i], x, &in);
++   x = emit_reader(&b, r, x, in.v, in.v2);
++   nir_store_global(&b, x, nir_imm_int64(&b, 0), .align_mul = 4);
++
++   nir_divergence_analysis(b.shader);
++   bool accepted = true;
++   nir_foreach_use_including_if(use, h) {
++      if (!hk_g16_host_float_use(use))
++         accepted = false;
++   }
++
++   optimize(b.shader);
++   bool leaks = bits_escape(h, 0);
++
++   t->cases++;
++   t->accepted += accepted;
++   t->refused_would_leak += !accepted && leaks;
++   if (accepted && leaks) {
++      t->holes++;
++      if (t->holes <= 4) {
++         fprintf(stderr, "hole: fp_math_ctrl=0x%x reader=%u steps=", fp_ctrl,
++                 r);
++         for (unsigned i = 0; i < n; ++i)
++            fprintf(stderr, "%s%u", i ? "," : "", steps[i]);
++         fprintf(stderr, "\n");
++         nir_print_shader(b.shader, stderr);
++      }
++   }
++   ralloc_free(b.shader);
++}
++
++/* Every chain of `len` steps drawn from the first `alphabet` steps. */
++static void
++enumerate(unsigned len, unsigned alphabet, uint32_t fp_ctrl, struct tally *t)
++{
++   enum step steps[8];
++   unsigned total = 1;
++   for (unsigned i = 0; i < len; ++i)
++      total *= alphabet;
++   for (unsigned code = 0; code < total; ++code) {
++      unsigned c = code;
++      for (unsigned i = 0; i < len; ++i) {
++         steps[i] = c % alphabet;
++         c /= alphabet;
++      }
++      for (unsigned r = 0; r < R_COUNT; ++r)
++         check(steps, len, r, fp_ctrl, t);
++   }
++}
++
++int
++main(void)
++{
++   static const uint32_t ctrls[] = {nir_fp_fast_math,
++                                    nir_fp_preserve_sz_inf_nan};
++   struct tally t = {0};
++   for (unsigned i = 0; i < ARRAY_SIZE(ctrls); ++i) {
++      struct tally m = {0};
++      for (unsigned len = 0; len <= 3; ++len)
++         enumerate(len, S_COUNT, ctrls[i], &m);
++      /* Identity chains past HK_G16_HOST_FOLD_DEPTH. */
++      for (unsigned len = 4; len <= 6; ++len)
++         enumerate(len, S_IDENT, ctrls[i], &m);
++      printf("fp_math_ctrl=0x%x cases=%u accepted=%u holes=%u "
++             "refused_would_leak=%u\n",
++             ctrls[i], m.cases, m.accepted, m.holes, m.refused_would_leak);
++      t.cases += m.cases;
++      t.accepted += m.accepted;
++      t.holes += m.holes;
++      t.refused_would_leak += m.refused_would_leak;
++   }
++
++   printf("cases=%u accepted=%u holes=%u refused_would_leak=%u\n", t.cases,
++          t.accepted, t.holes, t.refused_would_leak);
++   /* Some refused chain must have leaked, or the test checks nothing. */
++   return t.holes || !t.refused_would_leak || !t.accepted;
++}
+diff --git a/src/compiler/nir/nir_lower_blend.c b/src/compiler/nir/nir_lower_blend.c
+index a5099116af4c..7f6e5a001f21 100644
+--- a/src/compiler/nir/nir_lower_blend.c
++++ b/src/compiler/nir/nir_lower_blend.c
+@@ -51,11 +51,11 @@ static nir_def *
+ nir_blend_func(
+    nir_builder *b,
+    enum pipe_blend_func func,
+-   nir_def *src, nir_def *dst)
++   nir_def *src, nir_def *dst, bool dst_first)
+ {
+    switch (func) {
+    case PIPE_BLEND_ADD:
+-      return nir_fadd(b, src, dst);
++      return dst_first ? nir_fadd(b, dst, src) : nir_fadd(b, src, dst);
+    case PIPE_BLEND_SUBTRACT:
+       return nir_fsub(b, src, dst);
+    case PIPE_BLEND_REVERSE_SUBTRACT:
+@@ -1006,7 +1006,8 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
+             chan.dst_factor, rt->format);
+       }
+ 
+-      channels[c] = nir_blend_func(b, chan.func, psrc, pdst);
++      channels[c] = nir_blend_func(b, chan.func, psrc, pdst,
++                                   rt->dst_term_first);
+    }
+ 
+    return nir_vec(b, channels, 4);
+diff --git a/src/compiler/nir/nir_lower_blend.h b/src/compiler/nir/nir_lower_blend.h
+index bc979a79efc9..f5b865337a5f 100644
+--- a/src/compiler/nir/nir_lower_blend.h
++++ b/src/compiler/nir/nir_lower_blend.h
+@@ -53,6 +53,12 @@ typedef struct {
+    bool src_premultiplied;
+    bool dst_premultiplied;
+    enum pipe_blend_overlap_mode overlap;
++
++   /* Emit the destination term first in additive blending, so contraction
++    * fuses dst * dst_factor into the final multiply-add and the source
++    * product stays a separate multiply that does not depend on the
++    * destination. */
++   bool dst_term_first;
+ } nir_lower_blend_rt;
+ 
+ typedef struct {

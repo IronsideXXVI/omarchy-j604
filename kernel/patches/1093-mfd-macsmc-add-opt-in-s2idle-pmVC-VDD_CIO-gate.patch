@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 05:01:02 -0600
+Subject: [PATCH] mfd: macsmc: add opt-in s2idle pmVC VDD_CIO gate
+
+Add a runtime-writable (0644, default off) macsmc.s2idle_pmvc module
+parameter to write the board sleep pmVC mask (0x100 on J604, gating
+VDD_CIO) during PM_SUSPEND_TO_IDLE noirq suspend without touching MBSE,
+WKTP, or the RTKit AP power notice, and restore pmVC to 0 on noirq
+resume (with rollback on write error and fallback restore in .complete).
+
+Add KUnit coverage verifying that MBSE and WKTP are untouched in s2idle
+and that pmVC is always restored on resume and write error.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/mfd/macsmc-test.c  | 77 ++++++++++++++++++++++++++++++++++++--
+ drivers/mfd/macsmc.c       | 57 +++++++++++++++++++++++++++-
+ include/linux/mfd/macsmc.h |  2 +
+ 3 files changed, 131 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mfd/macsmc-test.c b/drivers/mfd/macsmc-test.c
+index a2dc3531a..dc9f18716 100644
+--- a/drivers/mfd/macsmc-test.c
++++ b/drivers/mfd/macsmc-test.c
+@@ -11,6 +11,7 @@ struct macsmc_test_context {
+ 	bool require_sram_lock;
+ 	/* What the sleep tests saw, in order: keys read, values written, notices. */
+ 	u32 seen[8];
++	u32 seen_keys[8];
+ 	unsigned int seen_count;
+ 	int ap_power_result;
+ 	u64 record;
+@@ -26,9 +27,11 @@ static int macsmc_test_command(struct apple_smc *smc, u64 cmd, u64 arg,
+ 
+ 	KUNIT_EXPECT_TRUE(kunit_get_current_test(), mutex_is_locked(&smc->mutex));
+ 	ctx->calls++;
+-	if (ctx->seen_count < ARRAY_SIZE(ctx->seen))
++	if (ctx->seen_count < ARRAY_SIZE(ctx->seen)) {
++		ctx->seen_keys[ctx->seen_count] = arg;
+ 		ctx->seen[ctx->seen_count++] = cmd == SMC_MSG_WRITE_KEY ?
+ 			get_unaligned((u32 *)ctx->shmem) : arg;
++	}
+ 	if (ret_data && ctx->result >= 0)
+ 		*ret_data = ctx->data;
+ 	return ctx->result;
+@@ -236,8 +239,8 @@ static void macsmc_sleep_order_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, ctx->smc.ap_notified);
+ 	KUNIT_EXPECT_FALSE(test, ctx->smc.sleep_warned);
+ 
+-	/* As in the trace, values included. */
+-	KUNIT_ASSERT_EQ(test, ctx->seen_count, 7U);
++	/* As in the trace, values included (followed by MSLD lid read). */
++	KUNIT_ASSERT_EQ(test, ctx->seen_count, 8U);
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[0], SMC_KEY(slpw));
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_KEY(slpa));
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[2], (u32)MACSMC_TEST_AP_IDLE);
+@@ -245,6 +248,7 @@ static void macsmc_sleep_order_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[4], SMC_KEY(MBSE));
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[5], SMC_KEY(MBSW));
+ 	KUNIT_EXPECT_EQ(test, ctx->seen[6], SMC_KEY(waka));
++	KUNIT_EXPECT_EQ(test, ctx->seen[7], SMC_KEY(MSLD));
+ }
+ 
+ static void macsmc_test_outbox_poll(struct apple_smc *smc, const char *after,
+@@ -385,6 +389,72 @@ static void macsmc_port_reasons_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, apple_smc_port_reasons_only(&ctx->smc, BIT_ULL(43)));
+ }
+ 
++static void macsmc_s2idle_pmvc_test(struct kunit *test)
++{
++	struct macsmc_test_context *ctx = test->priv;
++	const smc_key pmvc_key = __SMC_KEY('p', 'm', 'V', 'C');
++	bool saved_s2idle_pmvc = READ_ONCE(s2idle_pmvc);
++	int saved_override = READ_ONCE(sleep_pmvc_override);
++	unsigned int i;
++
++	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
++	ctx->smc.sleep_pmvc_set = true;
++	ctx->smc.sleep_pmvc = 0x100;
++	ctx->result = 0;
++	WRITE_ONCE(sleep_pmvc_override, -1);
++
++	/* Default off: no SMC writes at all. */
++	WRITE_ONCE(s2idle_pmvc, false);
++	KUNIT_EXPECT_EQ(test, apple_smc_s2idle_pmvc_enter(&ctx->smc), 0);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.s2idle_pmvc_active);
++	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
++
++	/* Opt-in on: writes pmVC=0x100 only (no MBSE/WKTP/ap_power) and restores pmVC=0. */
++	WRITE_ONCE(s2idle_pmvc, true);
++	KUNIT_EXPECT_EQ(test, apple_smc_s2idle_pmvc_enter(&ctx->smc), 0);
++	KUNIT_EXPECT_TRUE(test, ctx->smc.s2idle_pmvc_active);
++	KUNIT_ASSERT_EQ(test, ctx->seen_count, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->seen_keys[0], pmvc_key);
++	KUNIT_EXPECT_EQ(test, ctx->seen[0], 0x100U);
++
++	/* Even if knob is turned off before wake, resume still restores pmVC=0. */
++	WRITE_ONCE(s2idle_pmvc, false);
++	apple_smc_s2idle_pmvc_exit(&ctx->smc);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.s2idle_pmvc_active);
++	KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
++	KUNIT_EXPECT_EQ(test, ctx->seen_keys[1], pmvc_key);
++	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_PMVC_AWAKE);
++
++	/* Write error must attempt rollback to pmVC=0 and leave active cleared. */
++	ctx->seen_count = 0;
++	ctx->result = -EIO;
++	WRITE_ONCE(s2idle_pmvc, true);
++	KUNIT_EXPECT_EQ(test, apple_smc_s2idle_pmvc_enter(&ctx->smc), -EIO);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.s2idle_pmvc_active);
++	KUNIT_ASSERT_EQ(test, ctx->seen_count, 2U);
++	KUNIT_EXPECT_EQ(test, ctx->seen_keys[0], pmvc_key);
++	KUNIT_EXPECT_EQ(test, ctx->seen[0], 0x100U);
++	KUNIT_EXPECT_EQ(test, ctx->seen_keys[1], pmvc_key);
++	KUNIT_EXPECT_EQ(test, ctx->seen[1], SMC_PMVC_AWAKE);
++
++	/* Verify MBSE and WKTP were never touched in any s2idle pmVC path. */
++	for (i = 0; i < ctx->seen_count; i++) {
++		KUNIT_EXPECT_NE(test, ctx->seen_keys[i], SMC_KEY(MBSE));
++		KUNIT_EXPECT_NE(test, ctx->seen_keys[i], SMC_KEY(WKTP));
++	}
++
++	/* Without apple,sleep-pmvc configured, s2idle_pmvc is a no-op. */
++	ctx->seen_count = 0;
++	ctx->result = 0;
++	ctx->smc.sleep_pmvc_set = false;
++	KUNIT_EXPECT_EQ(test, apple_smc_s2idle_pmvc_enter(&ctx->smc), 0);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.s2idle_pmvc_active);
++	KUNIT_EXPECT_EQ(test, ctx->seen_count, 0U);
++
++	WRITE_ONCE(s2idle_pmvc, saved_s2idle_pmvc);
++	WRITE_ONCE(sleep_pmvc_override, saved_override);
++}
++
+ static struct kunit_case macsmc_parser_cases[] = {
+ 	KUNIT_CASE(macsmc_key_info_lock_test),
+ 	KUNIT_CASE(macsmc_key_index_test),
+@@ -402,6 +472,7 @@ static struct kunit_case macsmc_parser_cases[] = {
+ 	KUNIT_CASE(macsmc_lid_wake_test),
+ 	KUNIT_CASE(macsmc_wake_reason_test),
+ 	KUNIT_CASE(macsmc_port_reasons_test),
++	KUNIT_CASE(macsmc_s2idle_pmvc_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/mfd/macsmc.c b/drivers/mfd/macsmc.c
+index d006012ee..1f35ccdbd 100644
+--- a/drivers/mfd/macsmc.c
++++ b/drivers/mfd/macsmc.c
+@@ -593,12 +593,19 @@ static atomic64_t apple_smc_bind_gen;
+  */
+ #define SMC_WKTP_AWAKE		0U
+ #define SMC_WKTP_SLEEP		2U
++#define SMC_PMVC_AWAKE		0U
++#define SMC_KEY_PMVC		__SMC_KEY('p', 'm', 'V', 'C')
+ 
+ static int sleep_pmvc_override = -1;
+ module_param(sleep_pmvc_override, int, 0644);
+ MODULE_PARM_DESC(sleep_pmvc_override,
+ 		 "Override SMC pmVC sleep value (-1 = DT default, 0 = skip write, 0x100..0x1ff = mask)");
+ 
++static bool s2idle_pmvc;
++module_param(s2idle_pmvc, bool, 0644);
++MODULE_PARM_DESC(s2idle_pmvc,
++		 "Write SMC pmVC sleep mask during suspend-to-idle without MBSE=slpa (default off)");
++
+ static bool apple_smc_sleep_pmvc_val(const struct apple_smc *smc, u32 *val)
+ {
+ 	int ov = READ_ONCE(sleep_pmvc_override);
+@@ -1109,12 +1116,47 @@ static int apple_smc_prepare(struct device *dev)
+ 	return 0;
+ }
+ 
++/* Opt-in VDD_CIO gate during suspend-to-idle without touching MBSE or WKTP. */
++static int apple_smc_s2idle_pmvc_enter(struct apple_smc *smc)
++{
++	u32 pmvc;
++	int ret;
++
++	if (!READ_ONCE(s2idle_pmvc) || !apple_smc_sleep_pmvc_val(smc, &pmvc))
++		return 0;
++
++	ret = apple_smc_write_u32(smc, SMC_KEY_PMVC, pmvc);
++	if (ret) {
++		dev_err(smc->dev, "Failed to write s2idle pmVC = %#x: %d\n", pmvc, ret);
++		apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
++		return ret;
++	}
++	smc->s2idle_pmvc_active = true;
++	dev_info(smc->dev, "s2idle pmVC = %#x written (VDD_CIO gated)\n", pmvc);
++	return 0;
++}
++
++static void apple_smc_s2idle_pmvc_exit(struct apple_smc *smc)
++{
++	int ret;
++
++	if (!smc->s2idle_pmvc_active)
++		return;
++	smc->s2idle_pmvc_active = false;
++	ret = apple_smc_write_u32(smc, SMC_KEY_PMVC, SMC_PMVC_AWAKE);
++	if (ret)
++		dev_err(smc->dev, "Failed to restore s2idle pmVC = %#x: %d\n",
++			SMC_PMVC_AWAKE, ret);
++}
++
+ /* Warned, and a refusal came before the notice: tell it the sleep is off. */
+ static void apple_smc_complete(struct device *dev)
+ {
+ 	struct apple_smc *smc = dev_get_drvdata(dev);
+ 
+ 	smc->sleep_warn_late = false;
++	if (smc->s2idle_pmvc_active)
++		apple_smc_s2idle_pmvc_exit(smc);
+ 	if (smc->sleep_warned) {
+ 		apple_smc_write_mbse(smc, SMC_KEY(waka));
+ 		smc->sleep_warned = false;
+@@ -1178,8 +1220,14 @@ static int apple_smc_suspend_noirq(struct device *dev)
+ 	struct apple_smc *smc = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	if (!smc->sleep_warned && !smc->sleep_warn_late)
+-		return 0;
++	if (!smc->sleep_warned && !smc->sleep_warn_late) {
++		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++			return 0;
++		apple_smc_set_polled(smc, true);
++		ret = apple_smc_s2idle_pmvc_enter(smc);
++		apple_smc_set_polled(smc, false);
++		return ret;
++	}
+ 
+ 	apple_smc_set_polled(smc, true);
+ 	ret = apple_smc_sleep_enter(smc);
+@@ -1197,6 +1245,11 @@ static int apple_smc_resume_noirq(struct device *dev)
+ 		apple_smc_sleep_wake(smc);
+ 		apple_smc_set_polled(smc, false);
+ 	}
++	if (smc->s2idle_pmvc_active) {
++		apple_smc_set_polled(smc, true);
++		apple_smc_s2idle_pmvc_exit(smc);
++		apple_smc_set_polled(smc, false);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/include/linux/mfd/macsmc.h b/include/linux/mfd/macsmc.h
+index fb56509b8..b24c21c07 100644
+--- a/include/linux/mfd/macsmc.h
++++ b/include/linux/mfd/macsmc.h
+@@ -128,6 +128,8 @@ struct apple_smc {
+ 	/* apple,sleep-pmvc: when set, the pmVC value written at the sleep commit. */
+ 	bool sleep_pmvc_set;
+ 	u32 sleep_pmvc;
++	/* pmVC was written during s2idle and must be restored to 0 on resume. */
++	bool s2idle_pmvc_active;
+ 	/* To be told at the noirq suspend, after the debug link's cut. */
+ 	bool sleep_warn_late;
+ 	/* In a noirq phase: replies are polled for. */

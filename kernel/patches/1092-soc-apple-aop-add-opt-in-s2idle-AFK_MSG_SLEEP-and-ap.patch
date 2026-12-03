@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 04:59:35 -0600
+Subject: [PATCH] soc: apple: aop: add opt-in s2idle AFK_MSG_SLEEP and
+ ap_power(false)
+
+During firmware-driven deep sleep, the AOP keeps running without a
+firmware restart: aop_suspend_late() stops started AFK endpoints with
+AFK_MSG_SLEEP and sends ap_power(false), and aop_resume() unconditionally
+reverses that with ap_power(true) and AFK_MSG_START.
+
+Expose pm_suspend_no_platform() to Rust and add runtime-writable (0644,
+default off) s2idle_sleep module parameters to aop and snd_soc_aop so
+suspend-to-idle can opt into the same zero-firmware-restart endpoint
+sleep and AP idle notice. When aop.s2idle_sleep is enabled, snd_soc_aop
+automatically quiesces open audio streams during suspend before
+aop_suspend_late() stops AFK endpoints, and aop_resume() restores AOP
+before child audio drivers resume.
+
+Add Rust KUnit tests for the AOP and AOP audio s2idle gating predicates.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/aop.rs     | 165 ++++++++++++++++++++++++++++-
+ rust/helpers/suspend.c       |   5 +
+ rust/kernel/soc/apple/aop.rs |   6 ++
+ sound/soc/apple/aop_audio.rs | 197 +++++++++++++++++++++++++++++++++--
+ sound/soc/apple/aop_t8140.rs |   4 +
+ 5 files changed, 363 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/soc/apple/aop.rs b/drivers/soc/apple/aop.rs
+index 2452ae503..2dea21096 100644
+--- a/drivers/soc/apple/aop.rs
++++ b/drivers/soc/apple/aop.rs
+@@ -8,10 +8,12 @@
+ use core::{
+     arch::asm,
+     cmp,
++    ffi::c_char,
+     marker::Unpin,
+     mem,
+     ptr::{self, NonNull},
+-    slice, //
++    slice,
++    sync::atomic::{AtomicBool, Ordering}, //
+ };
+ 
+ use kernel::{
+@@ -2275,6 +2277,9 @@ impl AOP for AopData {
+         }
+         Ok(ring)
+     }
++    fn s2idle_sleep_enabled(&self) -> bool {
++        s2idle_sleep_enabled()
++    }
+     /// Takes the AOP down: from unbind, from a failed probe, or as a fallback
+     /// from Drop. Only the first call does anything.
+     fn remove(&self) {
+@@ -3049,17 +3054,147 @@ unsafe fn aop_from_dev<'a>(dev: *mut bindings::device) -> &'a AopData {
+     unsafe { &*data.cast::<AopData>() }
+ }
+ 
++/// Opt-in AOP endpoint sleep (`AFK_MSG_SLEEP` + `ap_power(false)`) during
++/// suspend-to-idle. Default off (`N`); runtime-writable (`0644`) via
++/// `/sys/module/aop/parameters/s2idle_sleep`.
++static S2IDLE_SLEEP: AtomicBool = AtomicBool::new(false);
++
++fn s2idle_sleep_enabled() -> bool {
++    S2IDLE_SLEEP.load(Ordering::Acquire)
++}
++
++fn should_sleep_enter(via_firmware: bool, no_platform: bool, s2idle_sleep: bool) -> bool {
++    via_firmware || (no_platform && s2idle_sleep)
++}
++
++/// `set` of `aop.s2idle_sleep`: boolean (`0`/`1`/`N`/`Y`/`false`/`true`, or no value).
++///
++/// # Safety
++///
++/// Called by the module-parameter core with `val` NULL or a NUL-terminated string.
++unsafe extern "C" fn s2idle_sleep_set(
++    val: *const c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let enable = if val.is_null() {
++        true
++    } else {
++        // SAFETY: `val` is a non-null NUL-terminated string per the function contract.
++        let Ok(text) = unsafe { core::ffi::CStr::from_ptr(val) }.to_str() else {
++            return EINVAL.to_errno();
++        };
++        let Ok(v) = kernel::str::kstrtobool_bytes(text.trim().as_bytes()) else {
++            return EINVAL.to_errno();
++        };
++        v
++    };
++    S2IDLE_SLEEP.store(enable, Ordering::Release);
++    0
++}
++
++/// `get` of `aop.s2idle_sleep`.
++///
++/// # Safety
++///
++/// `buffer` is the module-parameter core's PAGE_SIZE output buffer.
++unsafe extern "C" fn s2idle_sleep_get(
++    buffer: *mut c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let ch = if s2idle_sleep_enabled() { b'Y' } else { b'N' };
++    // SAFETY: the buffer holds PAGE_SIZE bytes; three are written.
++    unsafe {
++        *buffer.cast::<u8>() = ch;
++        *buffer.cast::<u8>().add(1) = b'\n';
++        *buffer.cast::<u8>().add(2) = 0;
++    }
++    2
++}
++
++static S2IDLE_SLEEP_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
++    flags: bindings::KERNEL_PARAM_OPS_FL_NOARG as u32,
++    set: Some(s2idle_sleep_set),
++    get: Some(s2idle_sleep_get),
++    free: None,
++};
++
++#[link_section = "__param"]
++#[used(compiler)]
++static S2IDLE_SLEEP_PARAM: kernel::module_param::KernelParam =
++    kernel::module_param::KernelParam::new(bindings::kernel_param {
++        name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
++            c_str!("s2idle_sleep")
++        } else {
++            c_str!("aop.s2idle_sleep")
++        }),
++        // `__this_module` is constructed by the kernel at load time and is not freed until the
++        // module is unloaded.
++        #[cfg(MODULE)]
++        mod_: (&raw const bindings::__this_module).cast_mut(),
++        #[cfg(not(MODULE))]
++        mod_: ptr::null_mut(),
++        ops: ptr::from_ref(&S2IDLE_SLEEP_OPS),
++        perm: 0o644,
++        level: -1,
++        flags: 0,
++        __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
++            arg: ptr::from_ref(&S2IDLE_SLEEP).cast_mut().cast(),
++        },
++    });
++
++const fn modinfo_bytes<const N: usize>(text: &[u8]) -> [u8; N] {
++    let mut out = [0u8; N];
++    let mut i = 0;
++    while i < N {
++        out[i] = text[i];
++        i += 1;
++    }
++    out
++}
++
++#[cfg(MODULE)]
++const S2IDLE_SLEEP_PARMTYPE: &[u8] = b"parmtype=s2idle_sleep:bool\0";
++#[cfg(MODULE)]
++const S2IDLE_SLEEP_PARM: &[u8] =
++    b"parm=s2idle_sleep:Send AFK_MSG_SLEEP + ap_power(false) in s2idle (default N; 0644)\0";
++#[cfg(not(MODULE))]
++const S2IDLE_SLEEP_PARMTYPE: &[u8] = b"aop.parmtype=s2idle_sleep:bool\0";
++#[cfg(not(MODULE))]
++const S2IDLE_SLEEP_PARM: &[u8] =
++    b"aop.parm=s2idle_sleep:Send AFK_MSG_SLEEP + ap_power(false) in s2idle (default N; 0644)\0";
++
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static S2IDLE_SLEEP_MODINFO_TYPE: [u8; S2IDLE_SLEEP_PARMTYPE.len()] =
++    modinfo_bytes(S2IDLE_SLEEP_PARMTYPE);
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static S2IDLE_SLEEP_MODINFO_DESC: [u8; S2IDLE_SLEEP_PARM.len()] =
++    modinfo_bytes(S2IDLE_SLEEP_PARM);
++
+ /// # Safety
+ ///
+ /// Called by the PM core with a bound AOP device.
+ unsafe extern "C" fn aop_suspend_late(dev: *mut bindings::device) -> c_int {
+-    // SAFETY: only reads a flag.
+-    if !unsafe { bindings::pm_suspend_via_firmware() } {
++    // SAFETY: these helpers only read PM flags.
++    let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
++    // SAFETY: these helpers only read PM flags.
++    let no_platform = unsafe { bindings::pm_suspend_no_platform() };
++    if !should_sleep_enter(via_fw, no_platform, s2idle_sleep_enabled()) {
+         return 0;
+     }
+     // SAFETY: by this function's contract.
+-    match unsafe { aop_from_dev(dev) }.sleep_enter() {
+-        Ok(()) => 0,
++    let aop = unsafe { aop_from_dev(dev) };
++    match aop.sleep_enter() {
++        Ok(()) => {
++            if !via_fw {
++                dev_info!(
++                    aop.dev,
++                    "AOP endpoints stopped and ap_power(false) sent for s2idle\n"
++                );
++            }
++            0
++        }
+         Err(e) => e.to_errno(),
+     }
+ }
+@@ -3221,3 +3356,23 @@ module_platform_driver! {
+     description: "AOP driver",
+     license: "Dual MIT/GPL",
+ }
++
++#[kunit_tests(apple_aop_s2idle)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_should_sleep_enter() {
++        // Firmware-driven deep sleep always enters AOP sleep.
++        assert!(should_sleep_enter(true, false, false));
++        assert!(should_sleep_enter(true, false, true));
++
++        // s2idle only enters AOP sleep when s2idle_sleep is enabled.
++        assert!(!should_sleep_enter(false, true, false));
++        assert!(should_sleep_enter(false, true, true));
++
++        // Non-firmware, non-s2idle states never enter AOP sleep.
++        assert!(!should_sleep_enter(false, false, false));
++        assert!(!should_sleep_enter(false, false, true));
++    }
++}
+diff --git a/rust/helpers/suspend.c b/rust/helpers/suspend.c
+index a616907ec..2a82c5867 100644
+--- a/rust/helpers/suspend.c
++++ b/rust/helpers/suspend.c
+@@ -11,3 +11,8 @@ __rust_helper bool rust_helper_pm_resume_via_firmware(void)
+ {
+ 	return pm_resume_via_firmware();
+ }
++
++__rust_helper bool rust_helper_pm_suspend_no_platform(void)
++{
++	return pm_suspend_no_platform();
++}
+diff --git a/rust/kernel/soc/apple/aop.rs b/rust/kernel/soc/apple/aop.rs
+index f7bcccfc6..acee345f1 100644
+--- a/rust/kernel/soc/apple/aop.rs
++++ b/rust/kernel/soc/apple/aop.rs
+@@ -142,6 +142,12 @@ pub trait AOP: Send + Sync {
+         size: usize,
+         bind: &mut dyn FnMut(u64, u64) -> Result<()>,
+     ) -> Result<Arc<SourceRing>>;
++    /// Returns whether AOP suspend-to-idle sleep (`AFK_MSG_SLEEP` +
++    /// `ap_power(false)`) is enabled so child audio drivers can quiesce open
++    /// streams before endpoints stop.
++    fn s2idle_sleep_enabled(&self) -> bool {
++        false
++    }
+     /// Internal method to detach the device.
+     fn remove(&self);
+ }
+diff --git a/sound/soc/apple/aop_audio.rs b/sound/soc/apple/aop_audio.rs
+index ec8d9246a..064813ca6 100644
+--- a/sound/soc/apple/aop_audio.rs
++++ b/sound/soc/apple/aop_audio.rs
+@@ -22,9 +22,11 @@
+ 
+ use core::fmt;
+ use core::{
++    ffi::c_char,
+     mem,
+     ptr,
+-    slice, //
++    slice,
++    sync::atomic::{AtomicBool, Ordering}, //
+ };
+ 
+ use kernel::{
+@@ -1051,6 +1053,12 @@ impl SndSocAopDriver {
+ }
+ 
+ impl SndSocAopDriver {
++    fn aop_s2idle_sleep_enabled(&self) -> bool {
++        self.data
++            .as_ref()
++            .is_some_and(|data| data.adata.s2idle_sleep_enabled())
++    }
++
+     /// A firmware-driven sleep. The AOP firmware keeps running, but the AP's DMA does not: stop
+     /// the array's streams the ALSA way, so userspace sees them suspended and prepares them
+     /// again afterwards (the PCM cannot resume), and take the array from 'pwrd' to 'pw1 ', as
+@@ -1159,15 +1167,146 @@ kernel::of_device_table!(
+     ]
+ );
+ 
+-/// A system sleep with a firmware behind it. The firmware keeps running, so what it runs for
+-/// the streams has to stop first. Other variants' firmware isn't traced around a sleep.
++/// Opt-in AOP audio stream quiesce during suspend-to-idle. Default off (`N`);
++/// runtime-writable (`0644`) via `/sys/module/snd_soc_aop/parameters/s2idle_sleep`.
++/// Also activated automatically when the parent `aop` module has `s2idle_sleep=Y`.
++static S2IDLE_SLEEP: AtomicBool = AtomicBool::new(false);
++
++fn s2idle_sleep_enabled() -> bool {
++    S2IDLE_SLEEP.load(Ordering::Acquire)
++}
++
++fn should_audio_sleep_stop(
++    via_fw: bool,
++    no_platform: bool,
++    local_s2idle: bool,
++    aop_s2idle: bool,
++    pdm_restart: bool,
++    is_t8140: bool,
++) -> bool {
++    if via_fw {
++        return is_t8140 || pdm_restart;
++    }
++    no_platform && (local_s2idle || aop_s2idle)
++}
++
++/// `set` of `snd_soc_aop.s2idle_sleep`: boolean (`0`/`1`/`N`/`Y`/`false`/`true`, or no value).
++///
++/// # Safety
++///
++/// Called by the module-parameter core with `val` NULL or a NUL-terminated string.
++unsafe extern "C" fn s2idle_sleep_set(
++    val: *const c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let enable = if val.is_null() {
++        true
++    } else {
++        // SAFETY: `val` is a non-null NUL-terminated string per the function contract.
++        let Ok(text) = unsafe { core::ffi::CStr::from_ptr(val) }.to_str() else {
++            return EINVAL.to_errno();
++        };
++        let Ok(v) = kernel::str::kstrtobool_bytes(text.trim().as_bytes()) else {
++            return EINVAL.to_errno();
++        };
++        v
++    };
++    S2IDLE_SLEEP.store(enable, Ordering::Release);
++    0
++}
++
++/// `get` of `snd_soc_aop.s2idle_sleep`.
++///
++/// # Safety
++///
++/// `buffer` is the module-parameter core's PAGE_SIZE output buffer.
++unsafe extern "C" fn s2idle_sleep_get(
++    buffer: *mut c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let ch = if s2idle_sleep_enabled() { b'Y' } else { b'N' };
++    // SAFETY: the buffer holds PAGE_SIZE bytes; three are written.
++    unsafe {
++        *buffer.cast::<u8>() = ch;
++        *buffer.cast::<u8>().add(1) = b'\n';
++        *buffer.cast::<u8>().add(2) = 0;
++    }
++    2
++}
++
++static S2IDLE_SLEEP_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
++    flags: bindings::KERNEL_PARAM_OPS_FL_NOARG as u32,
++    set: Some(s2idle_sleep_set),
++    get: Some(s2idle_sleep_get),
++    free: None,
++};
++
++#[link_section = "__param"]
++#[used(compiler)]
++static S2IDLE_SLEEP_PARAM: kernel::module_param::KernelParam =
++    kernel::module_param::KernelParam::new(bindings::kernel_param {
++        name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
++            c_str!("s2idle_sleep")
++        } else {
++            c_str!("snd_soc_aop.s2idle_sleep")
++        }),
++        // `__this_module` is constructed by the kernel at load time and is not freed until the
++        // module is unloaded.
++        #[cfg(MODULE)]
++        mod_: (&raw const bindings::__this_module).cast_mut(),
++        #[cfg(not(MODULE))]
++        mod_: ptr::null_mut(),
++        ops: ptr::from_ref(&S2IDLE_SLEEP_OPS),
++        perm: 0o644,
++        level: -1,
++        flags: 0,
++        __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
++            arg: ptr::from_ref(&S2IDLE_SLEEP).cast_mut().cast(),
++        },
++    });
++
++const fn modinfo_bytes<const N: usize>(text: &[u8]) -> [u8; N] {
++    let mut out = [0u8; N];
++    let mut i = 0;
++    while i < N {
++        out[i] = text[i];
++        i += 1;
++    }
++    out
++}
++
++#[cfg(MODULE)]
++const S2IDLE_SLEEP_PARMTYPE: &[u8] = b"parmtype=s2idle_sleep:bool\0";
++#[cfg(MODULE)]
++const S2IDLE_SLEEP_PARM: &[u8] =
++    b"parm=s2idle_sleep:Quiesce AOP audio streams during s2idle (default N; 0644)\0";
++#[cfg(not(MODULE))]
++const S2IDLE_SLEEP_PARMTYPE: &[u8] = b"snd_soc_aop.parmtype=s2idle_sleep:bool\0";
++#[cfg(not(MODULE))]
++const S2IDLE_SLEEP_PARM: &[u8] =
++    b"snd_soc_aop.parm=s2idle_sleep:Quiesce AOP audio streams during s2idle (default N; 0644)\0";
++
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static S2IDLE_SLEEP_MODINFO_TYPE: [u8; S2IDLE_SLEEP_PARMTYPE.len()] =
++    modinfo_bytes(S2IDLE_SLEEP_PARMTYPE);
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static S2IDLE_SLEEP_MODINFO_DESC: [u8; S2IDLE_SLEEP_PARM.len()] =
++    modinfo_bytes(S2IDLE_SLEEP_PARM);
++
++/// A system sleep with a firmware behind it, or an opt-in s2idle where AOP stops its endpoints.
++/// The firmware keeps running, so what it runs for the streams has to stop first.
+ ///
+ /// # Safety
+ ///
+ /// Called by the PM core with a live device of this driver.
+ unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+-    // SAFETY: the helper only reads a flag.
+-    if !unsafe { bindings::pm_suspend_via_firmware() } {
++    // SAFETY: these helpers only read PM flags.
++    let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
++    // SAFETY: these helpers only read PM flags.
++    let no_platform = unsafe { bindings::pm_suspend_no_platform() };
++    if !via_fw && !no_platform {
+         return 0;
+     }
+     // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
+@@ -1176,13 +1315,34 @@ unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
+     if driver.is_null() {
+         return 0;
+     }
++    let local_s2idle = s2idle_sleep_enabled();
++    let pdm_restart = module_parameters::pdm_sleep_restart.value() != 0;
+     // SAFETY: this driver stored it at probe, and it stays until unbind.
+     match unsafe { &*driver } {
+-        AopAudio::T8140(driver) => driver.sleep_stop(),
+-        AopAudio::Pdm { driver } if module_parameters::pdm_sleep_restart.value() != 0 => {
+-            driver.sleep_stop()
++        AopAudio::T8140(driver) => {
++            if should_audio_sleep_stop(
++                via_fw,
++                no_platform,
++                local_s2idle,
++                driver.aop_s2idle_sleep_enabled(),
++                pdm_restart,
++                true,
++            ) {
++                driver.sleep_stop();
++            }
++        }
++        AopAudio::Pdm { driver } => {
++            if should_audio_sleep_stop(
++                via_fw,
++                no_platform,
++                local_s2idle,
++                driver.aop_s2idle_sleep_enabled(),
++                pdm_restart,
++                false,
++            ) {
++                driver.sleep_stop();
++            }
+         }
+-        AopAudio::Pdm { .. } => {}
+     }
+     0
+ }
+@@ -1383,3 +1543,22 @@ module_platform_driver! {
+         },
+     },
+ }
++
++#[kunit_tests(snd_soc_apple_aop_s2idle)]
++mod s2idle_tests {
++    use super::*;
++
++    #[test]
++    fn test_should_audio_sleep_stop() {
++        // Firmware-driven deep sleep preserves existing T8140/PDM gating.
++        assert!(should_audio_sleep_stop(true, false, false, false, false, true));
++        assert!(!should_audio_sleep_stop(true, false, false, false, false, false));
++        assert!(should_audio_sleep_stop(true, false, false, false, true, false));
++
++        // s2idle stops streams only when either local or parent AOP s2idle_sleep is set.
++        assert!(!should_audio_sleep_stop(false, true, false, false, false, false));
++        assert!(should_audio_sleep_stop(false, true, true, false, false, false));
++        assert!(should_audio_sleep_stop(false, true, false, true, false, false));
++        assert!(should_audio_sleep_stop(false, true, false, true, false, true));
++    }
++}
+diff --git a/sound/soc/apple/aop_t8140.rs b/sound/soc/apple/aop_t8140.rs
+index 751cde0c4..3acabea57 100644
+--- a/sound/soc/apple/aop_t8140.rs
++++ b/sound/soc/apple/aop_t8140.rs
+@@ -2850,6 +2850,10 @@ impl SndSocT8140AopDriver {
+     /// A system sleep: stop the card's own streams, then whatever the firmware runs for them
+     /// and for the sound card's. Userspace prepares its streams again afterwards, since none
+     /// of them can resume.
++    pub(crate) fn aop_s2idle_sleep_enabled(&self) -> bool {
++        self.data.adata.s2idle_sleep_enabled()
++    }
++
+     pub(crate) fn sleep_stop(&self) {
+         for pcm in self.pcms.iter().copied().filter(|pcm| !pcm.is_null()) {
+             // SAFETY: the PCMs live as long as the card, and the driver core keeps

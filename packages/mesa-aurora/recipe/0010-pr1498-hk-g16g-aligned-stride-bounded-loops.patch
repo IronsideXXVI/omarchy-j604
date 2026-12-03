@@ -1,0 +1,1524 @@
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index 414b6aa948b..c3b0867fb00 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -3210,6 +3210,7 @@ struct g16_ub_ctx {
+    struct hash_table *ub_cache;
+    struct set *nowrap_checked;
+    struct util_dynarray pending_nowrap;
++   bool nowrap_flushed;
+    nir_def *valid_cond;
+    bool failed;
+ };
+@@ -3619,11 +3620,28 @@ g16_check_u32_no_wrap(nir_builder *b, struct g16_ub_ctx *ctx, nir_def *v64)
+    }
+    if (g16_u64_is_u32_bounded(v64, ctx, 0))
+       return;
+-   if (ctx->nowrap_checked)
++   if (!ctx->nowrap_flushed && ctx->nowrap_checked)
+       _mesa_set_add(ctx->nowrap_checked, v64);
+    util_dynarray_append(&ctx->pending_nowrap, v64);
+ }
+ 
++static void
++g16_flush_pending_nowrap(nir_builder *b, struct g16_ub_ctx *ctx,
++                         unsigned start_idx)
++{
++   unsigned np = util_dynarray_num_elements(&ctx->pending_nowrap, nir_def *);
++   nir_def **plist = util_dynarray_begin(&ctx->pending_nowrap);
++   for (unsigned i = start_idx; i < np; i++) {
++      nir_def *v = plist[i];
++      if (!g16_u64_is_u32_bounded(v, ctx, 0)) {
++         g16_and_cond(b, ctx, nir_uge(b, nir_imm_int64(b, UINT32_MAX), v));
++         if (ctx->nowrap_checked)
++            _mesa_set_add(ctx->nowrap_checked, v);
++      }
++   }
++   ctx->pending_nowrap.size = start_idx * sizeof(nir_def *);
++}
++
+ static bool
+ g16_block_is_single_break(nir_block *blk)
+ {
+@@ -4161,6 +4179,152 @@ g16_buf_record_end(nir_builder *b, struct g16_buf_req *br, nir_def *end64)
+    br->max_end64 = br->max_end64 ? g16_u64_max(b, br->max_end64, end64) : end64;
+ }
+ 
++struct g16_aligned_stride_idx {
++   nir_def *idx;
++   nir_def *row_off;
++   nir_def *row_mul;
++   nir_scalar row_arg;
++   nir_def *row_base;
++   uint32_t row_delta;
++   bool row_factored;
++   nir_def *k_a;
++   nir_def *k_b; /* optional second term when idx = (k_a + row_off) + k_b */
++   nir_scalar stride_u;
++   nir_def *stride_pre;
++   uint8_t sh;
++   uint8_t B;
++};
++
++static bool
++g16_match_row_stride_off(nir_def *def, struct g16_ub_ctx *ctx,
++                         nir_scalar *stride_out, uint8_t *sh_out,
++                         nir_def **row_mul_out, nir_scalar *row_arg_out,
++                         nir_def **row_base_out, uint32_t *row_delta_out)
++{
++   nir_scalar s = nir_scalar_resolved(def, 0);
++   uint8_t sh = 0;
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ushr) {
++      nir_scalar sh_s = nir_scalar_chase_alu_src(s, 1);
++      if (!nir_scalar_is_const(sh_s))
++         return false;
++      uint32_t k = (uint32_t)nir_scalar_as_uint(sh_s);
++      if (k == 0 || k > 4)
++         return false;
++      sh = (uint8_t)k;
++      s = nir_scalar_chase_alu_src(s, 0);
++   }
++   if (!nir_scalar_is_alu(s))
++      return false;
++   nir_op op = nir_scalar_alu_op(s);
++   if (op != nir_op_imul && op != nir_op_amul)
++      return false;
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar cand = nir_scalar_chase_alu_src(s, i);
++      if (!nir_scalar_is_const(cand) && cand.def->bit_size == 32 &&
++          g16_is_wg_uniform(cand.def, ctx->loop_blocks, 8)) {
++         nir_scalar r = nir_scalar_chase_alu_src(s, 1 - i);
++         *stride_out = cand;
++         *sh_out = sh;
++         *row_mul_out = s.def;
++         *row_arg_out = r;
++         *row_base_out = NULL;
++         *row_delta_out = 0;
++         if (r.def->bit_size == 32 && r.def->num_components == 1) {
++            if (nir_scalar_is_alu(r) && nir_scalar_alu_op(r) == nir_op_iadd) {
++               for (unsigned j = 0; j < 2; j++) {
++                  nir_scalar c_s = nir_scalar_chase_alu_src(r, j);
++                  nir_scalar b_s = nir_scalar_chase_alu_src(r, 1 - j);
++                  if (nir_scalar_is_const(c_s) && b_s.def->bit_size == 32 &&
++                      b_s.def->num_components == 1 &&
++                      !_mesa_set_search(ctx->loop_blocks,
++                                        nir_def_instr(b_s.def)->block)) {
++                     *row_base_out = b_s.def;
++                     *row_delta_out = (uint32_t)nir_scalar_as_uint(c_s);
++                     break;
++                  }
++               }
++            }
++            if (!*row_base_out &&
++                !_mesa_set_search(ctx->loop_blocks,
++                                  nir_def_instr(r.def)->block)) {
++               *row_base_out = r.def;
++               *row_delta_out = 0;
++            }
++         }
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Match 2-term (row_off + k_a) or 3-term ((k_a + row_off) + k_b) sum. */
++static bool
++g16_match_stride_idx_sum(nir_alu_instr *alu, struct g16_ub_ctx *ctx,
++                         nir_def **row_off_out, nir_def **row_mul_out,
++                         nir_scalar *row_arg_out, nir_def **row_base_out,
++                         uint32_t *row_delta_out, nir_def **k_a_out,
++                         nir_def **k_b_out, nir_scalar *stride_out,
++                         uint8_t *sh_out)
++{
++   nir_def *s0 = alu->src[0].src.ssa;
++   nir_def *s1 = alu->src[1].src.ssa;
++   if (s0->num_components != 1 || s1->num_components != 1)
++      return false;
++   if (g16_match_row_stride_off(s0, ctx, stride_out, sh_out, row_mul_out,
++                                row_arg_out, row_base_out, row_delta_out)) {
++      *row_off_out = s0;
++      *k_a_out = s1;
++      *k_b_out = NULL;
++      return true;
++   }
++   if (g16_match_row_stride_off(s1, ctx, stride_out, sh_out, row_mul_out,
++                                row_arg_out, row_base_out, row_delta_out)) {
++      *row_off_out = s1;
++      *k_a_out = s0;
++      *k_b_out = NULL;
++      return true;
++   }
++   /* Try one level of nested iadd: (a + b) + other. */
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *inner = i == 0 ? s0 : s1;
++      nir_def *outer = i == 0 ? s1 : s0;
++      nir_instr *ii = nir_def_instr(inner);
++      if (ii->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *ia = nir_instr_as_alu(ii);
++      if (ia->op != nir_op_iadd || ia->def.bit_size != 32 ||
++          ia->def.num_components != 1)
++         continue;
++      nir_def *a = ia->src[0].src.ssa;
++      nir_def *b = ia->src[1].src.ssa;
++      if (a->num_components != 1 || b->num_components != 1)
++         continue;
++      if (g16_match_row_stride_off(a, ctx, stride_out, sh_out, row_mul_out,
++                                   row_arg_out, row_base_out, row_delta_out)) {
++         *row_off_out = a;
++         *k_a_out = b;
++         *k_b_out = outer;
++         return true;
++      }
++      if (g16_match_row_stride_off(b, ctx, stride_out, sh_out, row_mul_out,
++                                   row_arg_out, row_base_out, row_delta_out)) {
++         *row_off_out = b;
++         *k_a_out = a;
++         *k_b_out = outer;
++         return true;
++      }
++   }
++   return false;
++}
++
++static nir_def *
++g16_remap_def(struct hash_table *remap, nir_def *def)
++{
++   struct hash_entry *he = _mesa_hash_table_search(remap, def);
++   return he ? (nir_def *)he->data : def;
++}
++
+ static bool
+ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+                              nir_loop *loop, const struct set *loop_blocks)
+@@ -4246,6 +4410,7 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+    nir_def *limit_def = NULL;
+    bool trip_signed = false;
+    bool found_trip = false;
++   bool bottom_tested = false;
+ 
+    nir_cf_node *after_hdr = nir_cf_node_next(&header->cf_node);
+    if (after_hdr && after_hdr->type == nir_cf_node_if) {
+@@ -4258,6 +4423,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+          found_trip = g16_match_break_if(nir_cf_node_as_if(before_latch), &ctx,
+                                          true, &trip_iv, &limit_def,
+                                          &trip_signed);
++         if (found_trip)
++            bottom_tested = true;
+       }
+    }
+    if (!found_trip) {
+@@ -4266,6 +4433,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+          found_trip = g16_match_break_if(nir_cf_node_as_if(last_cf), &ctx,
+                                          true, &trip_iv, &limit_def,
+                                          &trip_signed);
++         if (found_trip)
++            bottom_tested = true;
+       }
+    }
+ 
+@@ -4277,7 +4446,9 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+       return false;
+    }
+ 
+-   /* Collect candidate bounded loads with invariant WG-uniform bounds. */
++   /* Collect candidate bounded loads with invariant WG-uniform bounds.
++    * In a top-tested loop, the header block runs on the exit iteration
++    * (t_max + 1), outside the proved IV upper bound, so skip it. */
+    struct util_dynarray ploads;
+    util_dynarray_init(&ploads, NULL);
+    struct g16_buf_req bufs[6];
+@@ -4285,6 +4456,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+    bool too_many_bufs = false;
+ 
+    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      if (!bottom_tested && block == header)
++         continue;
+       nir_foreach_instr(instr, block) {
+          if (instr->type != nir_instr_type_intrinsic)
+             continue;
+@@ -4482,6 +4655,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+                          nir_uge(&b, nir_imm_int64(&b, UINT32_MAX), v));
+          }
+       }
++      util_dynarray_clear(&ctx.pending_nowrap);
++      ctx.nowrap_flushed = true;
+    }
+ 
+    unsigned n_proved =
+@@ -4541,6 +4716,209 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+       return false;
+    }
+ 
++   /* Detect multi-row uniform-stride index patterns inside the fast loop:
++    *   idx_r = ushr(imul(row_r, uniform_S), sh) + k_col
++    * used by ushr(idx_r, B) and low-bit masks (< 2^B). Guarding on the single
++    * workgroup-uniform condition (uniform_S & ((1 << (B + sh)) - 1)) == 0
++    * guarantees every row_off_r has its low B bits identically zero, so all
++    * rows share one low-bit decode of k_col and split (row_off_r >> B) from
++    * (k_col >> B) without carry (when idx_r is already proved non-wrapping). */
++   struct util_dynarray stride_idxs;
++   util_dynarray_init(&stride_idxs, NULL);
++   {
++      struct util_dynarray cands;
++      util_dynarray_init(&cands, NULL);
++      set_foreach(loop_blocks, entry) {
++         nir_block *blk = (nir_block *)entry->key;
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
++                alu->def.num_components != 1)
++               continue;
++
++            nir_def *row_off = NULL, *row_mul = NULL, *row_base = NULL;
++            nir_scalar row_arg = {0};
++            nir_def *k_a = NULL, *k_b = NULL;
++            uint32_t row_delta = 0;
++            nir_scalar stride_u = {0};
++            uint8_t sh = 0;
++            if (!g16_match_stride_idx_sum(alu, &ctx, &row_off, &row_mul,
++                                          &row_arg, &row_base, &row_delta,
++                                          &k_a, &k_b, &stride_u, &sh))
++               continue;
++
++            /* Find block-shift B (4 <= B <= 10, B + sh <= 12) from a
++             * ushr(idx, B) user paired with at least one low-bit (< B) user. */
++            uint8_t best_B = 0;
++            nir_foreach_use(use, &alu->def) {
++               nir_instr *ui = nir_src_use_instr(use);
++               if (ui->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *ualu = nir_instr_as_alu(ui);
++               if (ualu->op != nir_op_ushr || ualu->src[0].src.ssa != &alu->def)
++                  continue;
++               nir_scalar b_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
++               if (!nir_scalar_is_const(b_s))
++                  continue;
++               uint32_t bv = (uint32_t)nir_scalar_as_uint(b_s);
++               if (bv < 4 || bv > 10 || bv + sh > 12)
++                  continue;
++               if (bv > best_B)
++                  best_B = (uint8_t)bv;
++            }
++            if (!best_B)
++               continue;
++            bool has_low_use = false;
++            uint32_t lm = (1u << best_B) - 1u;
++            nir_foreach_use(use, &alu->def) {
++               nir_instr *ui = nir_src_use_instr(use);
++               if (ui->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *ualu = nir_instr_as_alu(ui);
++               if (ualu->op == nir_op_iand) {
++                  unsigned o = ualu->src[0].src.ssa == &alu->def ? 1 : 0;
++                  nir_scalar ms = nir_scalar_resolved(ualu->src[o].src.ssa, 0);
++                  if (nir_scalar_is_const(ms) && nir_scalar_as_uint(ms) <= lm)
++                     has_low_use = true;
++               } else if (ualu->op == nir_op_ushr && ualu->src[0].src.ssa == &alu->def) {
++                  nir_scalar ks = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
++                  if (nir_scalar_is_const(ks) && nir_scalar_as_uint(ks) < best_B)
++                     has_low_use = true;
++               }
++            }
++            if (!has_low_use)
++               continue;
++
++            struct g16_aligned_stride_idx item = {
++               .idx = &alu->def,
++               .row_off = row_off,
++               .row_mul = row_mul,
++               .row_arg = row_arg,
++               .row_base = row_base,
++               .row_delta = row_delta,
++               .k_a = k_a,
++               .k_b = k_b,
++               .stride_u = stride_u,
++               .sh = sh,
++               .B = best_B,
++            };
++            util_dynarray_append(&cands, item);
++         }
++      }
++
++      unsigned nc = util_dynarray_num_elements(&cands, struct g16_aligned_stride_idx);
++      struct g16_aligned_stride_idx *ca = cands.data;
++      bool emitted_guard = false;
++      nir_scalar guard_stride = {0};
++      nir_def *guard_stride_pre = NULL;
++      uint32_t guard_mask = 0;
++      for (unsigned i = 0; i < nc; i++) {
++         unsigned cnt = 0;
++         unsigned base_cnt = 0;
++         for (unsigned j = 0; j < nc; j++) {
++            if (ca[j].stride_u.def == ca[i].stride_u.def &&
++                ca[j].stride_u.comp == ca[i].stride_u.comp &&
++                ca[j].sh == ca[i].sh && ca[j].B == ca[i].B &&
++                ca[j].k_a == ca[i].k_a && ca[j].k_b == ca[i].k_b) {
++               cnt++;
++               if (ca[i].row_base && ca[j].row_base == ca[i].row_base)
++                  base_cnt++;
++            }
++         }
++         if (cnt < 2)
++            continue;
++         uint32_t mask = (1u << (ca[i].B + ca[i].sh)) - 1u;
++         if (emitted_guard &&
++             (ca[i].stride_u.def != guard_stride.def ||
++              ca[i].stride_u.comp != guard_stride.comp ||
++              mask != guard_mask))
++            continue;
++
++         nir_def *u_pre = guard_stride_pre;
++         if (!emitted_guard) {
++            nir_def *u_vec = g16_emit_wg_uniform(&b, ca[i].stride_u.def, &ctx);
++            if (!u_vec || ctx.failed) {
++               ctx.failed = false;
++               continue;
++            }
++            u_pre = u_vec->num_components == 1
++                       ? u_vec
++                       : nir_channel(&b, u_vec, ca[i].stride_u.comp);
++         }
++
++         /* Verify idx_r = row_off + k_a (+ k_b) has a 32-bit non-wrapping upper
++          * bound in explicit 64-bit arithmetic so workgroup-uniform sums cannot
++          * bypass wrap checks via u2u64() of the already-wrapped sum. */
++         unsigned saved_pending =
++            util_dynarray_num_elements(&ctx.pending_nowrap, nir_def *);
++         nir_def *ub_row_off =
++            g16_build_ub64(&b, nir_get_scalar(ca[i].row_off, 0), &ctx, 0);
++         nir_def *ub_ka =
++            g16_build_ub64(&b, nir_get_scalar(ca[i].k_a, 0), &ctx, 0);
++         nir_def *ub_kb =
++            ca[i].k_b ? g16_build_ub64(&b, nir_get_scalar(ca[i].k_b, 0), &ctx, 0)
++                      : NULL;
++         if (!ub_row_off || !ub_ka || (ca[i].k_b && !ub_kb) || ctx.failed) {
++            ctx.pending_nowrap.size = saved_pending * sizeof(nir_def *);
++            ctx.failed = false;
++            continue;
++         }
++         g16_check_u32_no_wrap(&b, &ctx, ub_row_off);
++         g16_check_u32_no_wrap(&b, &ctx, ub_ka);
++         if (ub_kb)
++            g16_check_u32_no_wrap(&b, &ctx, ub_kb);
++         nir_def *ub_idx = g16_u64_add(&b, ub_row_off, ub_ka);
++         if (ub_kb)
++            ub_idx = g16_u64_add(&b, ub_idx, ub_kb);
++         g16_check_u32_no_wrap(&b, &ctx, ub_idx);
++         if (ctx.failed) {
++            ctx.pending_nowrap.size = saved_pending * sizeof(nir_def *);
++            ctx.failed = false;
++            continue;
++         }
++         g16_flush_pending_nowrap(&b, &ctx, saved_pending);
++
++         /* For row-factored indexing ((row * S) >> (B + sh) -> row * s_blk),
++          * emit an explicit 64-bit row_ub * u2u64(S) <= UINT32_MAX guard so
++          * workgroup-uniform row * S products cannot skip wrap checking. */
++         if (base_cnt >= 2 && ca[i].row_mul && ca[i].row_base &&
++             ca[i].row_arg.def) {
++            unsigned mul_pending =
++               util_dynarray_num_elements(&ctx.pending_nowrap, nir_def *);
++            nir_def *row_ub = g16_build_ub64(&b, ca[i].row_arg, &ctx, 0);
++            if (row_ub && !ctx.failed) {
++               g16_check_u32_no_wrap(&b, &ctx, row_ub);
++               nir_def *prod64 = g16_u64_mul(&b, row_ub, nir_u2u64(&b, u_pre));
++               g16_check_u32_no_wrap(&b, &ctx, prod64);
++               if (!ctx.failed) {
++                  g16_flush_pending_nowrap(&b, &ctx, mul_pending);
++                  ca[i].row_factored = true;
++               } else {
++                  ctx.pending_nowrap.size = mul_pending * sizeof(nir_def *);
++                  ctx.failed = false;
++               }
++            } else {
++               ctx.pending_nowrap.size = mul_pending * sizeof(nir_def *);
++               ctx.failed = false;
++            }
++         }
++
++         if (!emitted_guard) {
++            g16_and_cond(&b, &ctx,
++                         nir_ieq_imm(&b, nir_iand_imm(&b, u_pre, mask), 0));
++            emitted_guard = true;
++            guard_stride = ca[i].stride_u;
++            guard_stride_pre = u_pre;
++            guard_mask = mask;
++         }
++         ca[i].stride_pre = guard_stride_pre;
++         util_dynarray_append(&stride_idxs, ca[i]);
++      }
++      util_dynarray_fini(&cands);
++   }
++
+    /* Version loop: fast path runs proved loads unbounded; else runs original. */
+    nir_cf_list loop_cf;
+    nir_cf_extract(&loop_cf, nir_before_cf_node(&loop->cf_node),
+@@ -4554,6 +4932,131 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
+    nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
+    nir_pop_if(&b, nif);
+ 
++   /* Rewrite aligned-stride index users inside the cloned fast loop only.
++    * Place workgroup-uniform stride multiples (s_blk, delta * s_blk * C)
++    * BEFORE the if so agx_nir_opt_preamble hoists them into u-regs (0 GPRs). */
++   nir_builder ub = nir_builder_at(nir_before_cf_node(&nif->cf_node));
++   nir_builder pb = nir_builder_at(nir_before_cf_list(&nif->then_list));
++   util_dynarray_foreach(&stride_idxs, struct g16_aligned_stride_idx, si) {
++      nir_def *c_idx = g16_remap_def(remap, si->idx);
++      nir_def *c_row = g16_remap_def(remap, si->row_off);
++      nir_def *c_ka = g16_remap_def(remap, si->k_a);
++      nir_def *c_kb = si->k_b ? g16_remap_def(remap, si->k_b) : NULL;
++      if (c_idx == si->idx)
++         continue;
++      const uint32_t low_mask = (1u << si->B) - 1u;
++      nir_builder ib = nir_builder_at(nir_after_def(c_idx));
++      nir_def *c_k = c_kb ? nir_iadd(&ib, c_ka, c_kb) : c_ka;
++      nir_def *split_ushr_B = NULL;
++      nir_def *s_blk = NULL;
++      nir_def *ib_0 = NULL;
++
++      nir_foreach_use_safe(use, c_idx) {
++         nir_instr *ui = nir_src_use_instr(use);
++         if (ui->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *ualu = nir_instr_as_alu(ui);
++
++         if (ualu->op == nir_op_iand) {
++            unsigned other = ualu->src[0].src.ssa == c_idx ? 1 : 0;
++            nir_scalar m_s = nir_scalar_resolved(ualu->src[other].src.ssa, 0);
++            if (nir_scalar_is_const(m_s) &&
++                (uint32_t)nir_scalar_as_uint(m_s) <= low_mask) {
++               nir_src_rewrite(use, c_k);
++               continue;
++            }
++         } else if (ualu->op == nir_op_ubitfield_extract &&
++                    ualu->src[0].src.ssa == c_idx) {
++            nir_scalar off_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
++            nir_scalar bits_s = nir_scalar_resolved(ualu->src[2].src.ssa, 0);
++            if (nir_scalar_is_const(off_s) && nir_scalar_is_const(bits_s) &&
++                nir_scalar_as_uint(off_s) + nir_scalar_as_uint(bits_s) <= si->B) {
++               nir_src_rewrite(use, c_k);
++               continue;
++            }
++         } else if (ualu->op == nir_op_ushr && ualu->src[0].src.ssa == c_idx) {
++            nir_scalar k_s = nir_scalar_resolved(ualu->src[1].src.ssa, 0);
++            if (!nir_scalar_is_const(k_s))
++               continue;
++            uint32_t kv = (uint32_t)nir_scalar_as_uint(k_s);
++            if (kv == si->B) {
++               if (!split_ushr_B) {
++                  if (si->row_factored) {
++                     s_blk = nir_ushr_imm(&ub, si->stride_pre, si->B + si->sh);
++                     nir_def *r0_hi = nir_imul(&pb, si->row_base, s_blk);
++                     nir_def *k_hi = nir_ushr_imm(&ib, c_k, si->B);
++                     ib_0 = nir_iadd(&ib, r0_hi, k_hi);
++                     if (si->row_delta == 0) {
++                        split_ushr_B = ib_0;
++                     } else {
++                        nir_def *u_delta =
++                           nir_imul_imm(&ub, s_blk, si->row_delta);
++                        split_ushr_B = nir_iadd(&ib, ib_0, u_delta);
++                     }
++                  } else {
++                     nir_def *r_hi = nir_ushr_imm(&ib, c_row, si->B);
++                     nir_def *k_hi = nir_ushr_imm(&ib, c_k, si->B);
++                     split_ushr_B = nir_iadd(&ib, r_hi, k_hi);
++                  }
++               }
++               /* Distribute const multiply (e.g. * 144 / * 210) across
++                * ib_r = ib_0 + delta_r * s_blk so (ib_0 * C) CSEs ONCE across
++                * all rows and (s_blk * (delta_r * C)) hoists to a uniform reg! */
++               if (si->row_factored && si->row_delta != 0) {
++                  nir_foreach_use_safe(mu, &ualu->def) {
++                     nir_instr *mi = nir_src_use_instr(mu);
++                     if (mi->type != nir_instr_type_alu)
++                        continue;
++                     nir_alu_instr *malu = nir_instr_as_alu(mi);
++                     if (malu->op != nir_op_imul && malu->op != nir_op_amul)
++                        continue;
++                     unsigned mo = malu->src[0].src.ssa == &ualu->def ? 1 : 0;
++                     nir_scalar c_s = nir_scalar_resolved(malu->src[mo].src.ssa, 0);
++                     if (!nir_scalar_is_const(c_s))
++                        continue;
++                     uint32_t cv = (uint32_t)nir_scalar_as_uint(c_s);
++                     nir_builder mb = nir_builder_at(nir_before_instr(&malu->instr));
++                     nir_def *base_mul =
++                        malu->op == nir_op_amul
++                           ? nir_amul(&mb, ib_0, nir_imm_int(&mb, cv))
++                           : nir_imul_imm(&mb, ib_0, cv);
++                     nir_def *u_delta_mul =
++                        nir_imul_imm(&ub, s_blk, (uint32_t)(si->row_delta * cv));
++                     nir_def_replace(&malu->def,
++                                     nir_iadd(&mb, base_mul, u_delta_mul));
++                  }
++               }
++               nir_def_replace(&ualu->def, split_ushr_B);
++               continue;
++            } else if (kv > 0 && kv < si->B) {
++               uint32_t rem_mask = (1u << (si->B - kv)) - 1u;
++               bool all_masked = true;
++               nir_foreach_use(u2, &ualu->def) {
++                  nir_instr *u2i = nir_src_use_instr(u2);
++                  if (u2i->type != nir_instr_type_alu ||
++                      nir_instr_as_alu(u2i)->op != nir_op_iand) {
++                     all_masked = false;
++                     break;
++                  }
++                  nir_alu_instr *u2a = nir_instr_as_alu(u2i);
++                  unsigned o2 = u2a->src[0].src.ssa == &ualu->def ? 1 : 0;
++                  nir_scalar m2 = nir_scalar_resolved(u2a->src[o2].src.ssa, 0);
++                  if (!nir_scalar_is_const(m2) ||
++                      (uint32_t)nir_scalar_as_uint(m2) > rem_mask) {
++                     all_masked = false;
++                     break;
++                  }
++               }
++               if (all_masked) {
++                  nir_src_rewrite(use, c_k);
++                  continue;
++               }
++            }
++         }
++      }
++   }
++   util_dynarray_fini(&stride_idxs);
++
+    util_dynarray_foreach(&proved, struct g16_proved_load, pl) {
+       struct hash_entry *he = _mesa_hash_table_search(remap, &pl->intr->def);
+       if (!he)
+@@ -4619,6 +5122,7 @@ g16_version_aligned_robust_loops(
+    util_dynarray_foreach(&loops, nir_loop *, loop_ptr) {
+       nir_loop *loop = *loop_ptr;
+       nir_index_ssa_defs(impl);
++      _mesa_hash_table_clear(ranges, NULL);
+       nir_index_instrs(impl);
+       nir_index_blocks(impl);
+       nir_divergence_analysis_impl(
+@@ -4747,7 +5251,8 @@ g16_version_aligned_robust_loops(
+          }
+          reqs[r].bound_val = bound_val;
+          if (util_is_power_of_two_nonzero(reqs[r].stride)) {
+-            reqs[r].n_blocks = NULL;
++            reqs[r].n_blocks =
++               nir_ushr_imm(&b, bound_val, ffs(reqs[r].stride) - 1);
+             nir_def *aligned = nir_ieq_imm(
+                &b, nir_iand_imm(&b, bound_val, reqs[r].stride - 1), 0);
+             all_aligned =
+@@ -4785,6 +5290,7 @@ g16_version_aligned_robust_loops(
+       }
+       assert(fast_loop != NULL);
+       nir_index_ssa_defs(impl);
++      _mesa_hash_table_clear(ranges, NULL);
+       nir_index_instrs(impl);
+       nir_index_blocks(impl);
+       nir_divergence_analysis_impl(
+@@ -4845,11 +5351,12 @@ g16_version_aligned_robust_loops(
+                nir_builder fb = nir_builder_at(nir_before_instr(&first->instr));
+                nir_def *ib_val = nir_mov_scalar(&fb, arr[g].ib);
+                const uint32_t stride = arr[g].stride;
+-               /* With bound % stride == 0 and non-wrapping amul(ib, stride),
+-                * amul(ib, stride) < bound is exact and compares directly
+-                * against the uniform descriptor bound (zero extra live GPR). */
++               /* With bound == n_blocks * stride (guaranteed by all_aligned),
++                * ib < n_blocks proves ib * stride <= bound - stride without
++                * 32-bit multiply wrap, so every field in [0, stride - size]
++                * stays strictly within bound. */
+                nir_def *valid =
+-                  nir_ult(&fb, arr[g].amul_def, arr[g].intr->src[2].ssa);
++                  nir_ult(&fb, ib_val, reqs[arr[g].req_idx].n_blocks);
+                nir_def *vbase =
+                   nir_bcsel(&fb, valid, arr[g].base,
+                             nir_imm_int64(&fb, AGX_ZERO_PAGE_ADDRESS));
+@@ -7494,7 +8001,7 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
+          /* Reads of one descriptor share its base and size only after CSE. */
+          if (!global_loads.fold_field)
+             NIR_PASS(_, nir, nir_opt_cse);
+-         if (dev->dev.chip == AGX_CHIP_G16G) {
++         if (isa_enc == AGX_ISA_ENCODING_AGX3B) {
+             bool versioned = false;
+             NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
+                      rs->storage_buffers, rs->uniform_buffers);
+diff --git a/src/asahi/vulkan/tests/test-hk-aligned-robust-loop.c b/src/asahi/vulkan/tests/test-hk-aligned-robust-loop.c
+index c5b39d9a39c..a34426fd72a 100644
+--- a/src/asahi/vulkan/tests/test-hk-aligned-robust-loop.c
++++ b/src/asahi/vulkan/tests/test-hk-aligned-robust-loop.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "hk_shader.h"
++#include "asahi/lib/agx_abi.h"
+ #include "compiler/nir/nir_builder.h"
+ #include <stdio.h>
+ 
+@@ -166,6 +167,278 @@ run_case(const char *name, enum desc_uniformity kind, bool expect_versioned)
+    return ok;
+ }
+ 
++/* Verify that the struct fast loop compares block index ib < n_blocks
++ * (not amul(ib, stride) < bound), so an ib whose 32-bit product wraps into
++ * [0, bound) (e.g. stride=48, bound=48, ib=0x05555556 -> ib*48 = 32 < 48)
++ * folds valid=false and redirects every field load to AGX_ZERO_PAGE_ADDRESS. */
++static bool
++run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
++                 uint32_t wrap_ib)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "%s", name);
++   b.shader->info.workgroup_size[0] = 64;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
++   nir_def *base = nir_load_global_constant_offset(
++      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
++      .align_mul = 8);
++   nir_def *bound = nir_imm_int(&b, bound_val);
++   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   /* Load ib from memory so g16_try_version_bounded_loop cannot prove an upper
++    * bound and the struct fast-loop path handles this loop. */
++   nir_def *idx_buf = nir_imm_int64(&b, 0x300000000ULL);
++
++   nir_loop *loop = nir_push_loop(&b);
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *header = nir_loop_first_block(loop);
++
++   nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
++   nir_phi_instr_add_src(iv_phi, preheader, zero);
++   nir_def *iv = &iv_phi->def;
++
++   nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   /* Load ib directly from memory so g16_try_version_bounded_loop skips this
++    * loop and the struct fast-loop path versions it. After versioning we plug
++    * in wrap_ib for raw_ib to evaluate the emitted fast-loop bounds check. */
++   nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
++   nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, stride));
++   nir_def *sum = zero;
++   for (unsigned f = 0; f < 5; f++) {
++      nir_def *off = f ? nir_iadd_imm(&b, rec_off, f * 4) : rec_off;
++      nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
++                                           .align_mul = 4);
++      sum = nir_iadd(&b, sum, v);
++   }
++   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
++
++   nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
++   nir_block *latch = nir_cursor_current_block(b.cursor);
++   nir_phi_instr_add_src(iv_phi, latch, iv_next);
++   b.cursor = nir_before_block(header);
++   nir_builder_instr_insert(&b, &iv_phi->instr);
++   nir_pop_loop(&b, loop);
++
++   nir_validate_shader(b.shader, "before wrap_ib");
++   bool changed = hk_nir_g16_version_aligned_robust_loops(
++      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
++   nir_validate_shader(b.shader, "after wrap_ib");
++
++   /* Plug in wrap_ib for the runtime index load inside the versioned fast loop,
++    * then fold constants/algebraic to evaluate the fast-loop check. */
++   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
++   nir_if *top_if = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
++      if (node->type == nir_cf_node_if) {
++         top_if = nir_cf_node_as_if(node);
++         break;
++      }
++   }
++   if (!top_if) {
++      fprintf(stderr, "FAIL %s: missing versioned if\n", name);
++      ralloc_free(b.shader);
++      return false;
++   }
++   foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++      nir_foreach_block_in_cf_node(blk, cn) {
++         nir_foreach_instr_safe(instr, blk) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_load_global &&
++                intr->src[0].ssa == idx_buf) {
++               nir_builder rb = nir_builder_at(nir_before_instr(instr));
++               nir_def_replace(&intr->def, nir_imm_int(&rb, wrap_ib));
++            }
++         }
++      }
++   }
++
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
++      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
++      NIR_PASS(progress, b.shader, nir_opt_algebraic);
++      NIR_PASS(progress, b.shader, nir_opt_dce);
++   } while (progress);
++   nir_validate_shader(b.shader, "after wrap_ib fold");
++
++   bool ok = changed;
++   nir_scalar cond = nir_scalar_resolved(top_if->condition.ssa, 0);
++   if (!nir_scalar_is_const(cond) || !nir_scalar_as_bool(cond)) {
++      fprintf(stderr, "FAIL %s: expected aligned guard to fold TRUE\n", name);
++      ok = false;
++   }
++
++   /* Inside the fast (then) loop, every lowered load_global address must fold
++    * onto AGX_ZERO_PAGE_ADDRESS (valid == false for wrapping ib). */
++   unsigned fast_raw = 0;
++   foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++      nir_foreach_block_in_cf_node(blk, cn) {
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_global)
++               continue;
++            fast_raw++;
++            nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
++            if (!nir_scalar_is_const(addr) ||
++                nir_scalar_as_uint(addr) < AGX_ZERO_PAGE_ADDRESS ||
++                nir_scalar_as_uint(addr) >=
++                   AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
++               fprintf(stderr,
++                       "FAIL %s: wrapping ib load did not fold to zero page "
++                       "(is_const=%d val=0x%llx)\n",
++                       name, nir_scalar_is_const(addr),
++                       nir_scalar_is_const(addr)
++                          ? (unsigned long long)nir_scalar_as_uint(addr)
++                          : 0ULL);
++               ok = false;
++            }
++         }
++      }
++   }
++   if (fast_raw != 5) {
++      fprintf(stderr, "FAIL %s: expected 5 fast raw loads, got %u\n", name,
++              fast_raw);
++      ok = false;
++   }
++
++   ralloc_free(b.shader);
++   return ok;
++}
++
++/* Verify that clearing the ranges hash table after nir_index_ssa_defs()
++ * prevents a stale small upper bound from an earlier loop from leaking onto an
++ * unrelated SSA def with the same index in a second loop. */
++static bool
++run_two_loops_ranges_reset_case(void)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "two_loops_ranges_reset");
++   b.shader->info.workgroup_size[0] = 64;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
++   nir_def *base = nir_load_global_constant_offset(
++      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
++      .align_mul = 8);
++   nir_def *bound = nir_load_global_constant_offset(
++      &b, 1, 32, ds, nir_imm_int(&b, 8), .access = ACCESS_CAN_SPECULATE,
++      .align_mul = 4);
++   nir_def *idx_buf = nir_imm_int64(&b, 0x300000000ULL);
++   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   /* Loop 1: struct-versioned loop with a bounded local term (ib*32 + (x&3)*4). */
++   {
++      nir_loop *loop = nir_push_loop(&b);
++      nir_block *preheader = nir_loop_predecessor_block(loop);
++      nir_block *header = nir_loop_first_block(loop);
++      nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
++      nir_phi_instr_add_src(iv_phi, preheader, zero);
++      nir_def *iv = &iv_phi->def;
++
++      nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++
++      nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
++      nir_def *small_local = nir_ishl_imm(&b, nir_iand_imm(&b, ib, 3), 2);
++      nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, 32));
++      nir_def *sum = zero;
++      for (unsigned f = 0; f < 5; f++) {
++         nir_def *off =
++            nir_iadd(&b, rec_off,
++                     f == 0 ? small_local : nir_imm_int(&b, f * 4));
++         nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
++                                              .align_mul = 4);
++         sum = nir_iadd(&b, sum, v);
++      }
++      nir_store_global(&b, sum, out_ptr, .align_mul = 4);
++
++      nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
++      nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
++      b.cursor = nir_before_block(header);
++      nir_builder_instr_insert(&b, &iv_phi->instr);
++      nir_pop_loop(&b, loop);
++   }
++
++   /* Loop 2: loads with an UNBOUNDED local term (raw load_global) added to
++    * amul(ib, 32). None of these loads may be classified as fitting inside
++    * stride=32 even after loop 1 cloning renumbers SSA defs. */
++   {
++      nir_loop *loop = nir_push_loop(&b);
++      nir_block *preheader = nir_loop_predecessor_block(loop);
++      nir_block *header = nir_loop_first_block(loop);
++      nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
++      nir_phi_instr_add_src(iv_phi, preheader, zero);
++      nir_def *iv = &iv_phi->def;
++
++      nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++
++      nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
++      nir_def *unbounded_local = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
++      nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, 32));
++      nir_def *sum = zero;
++      for (unsigned f = 0; f < 5; f++) {
++         nir_def *off = nir_iadd(&b, rec_off, unbounded_local);
++         nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
++                                              .align_mul = 4);
++         sum = nir_iadd(&b, sum, v);
++      }
++      nir_store_global(&b, sum, out_ptr, .align_mul = 4);
++
++      nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
++      nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
++      b.cursor = nir_before_block(header);
++      nir_builder_instr_insert(&b, &iv_phi->instr);
++      nir_pop_loop(&b, loop);
++   }
++
++   nir_validate_shader(b.shader, "before two_loops");
++   bool changed = hk_nir_g16_version_aligned_robust_loops(
++      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
++   nir_validate_shader(b.shader, "after two_loops");
++
++   unsigned top_ifs = 0, top_loops = 0;
++   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
++   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
++      if (node->type == nir_cf_node_if)
++         top_ifs++;
++      else if (node->type == nir_cf_node_loop)
++         top_loops++;
++   }
++
++   bool ok = changed && top_ifs == 1 && top_loops == 1;
++   if (!ok) {
++      fprintf(stderr,
++              "FAIL two_loops_ranges_reset: changed=%d top_ifs=%u top_loops=%u "
++              "(want 1, 1, 1)\n",
++              changed, top_ifs, top_loops);
++   }
++   ralloc_free(b.shader);
++   return ok;
++}
++
+ int
+ main(void)
+ {
+@@ -175,8 +448,13 @@ main(void)
+                   false);
+    ok &= run_case("nonuniform_subgroup_descriptor_intact",
+                   DESC_NONUNIFORM_SUBGROUP, false);
++   ok &= run_wrap_ib_case("nonpow2_stride48_wrap_ib_rejected", 48, 48,
++                          0x05555556u);
++   ok &= run_wrap_ib_case("pow2_stride32_wrap_ib_rejected", 32, 64,
++                          0x08000000u);
++   ok &= run_two_loops_ranges_reset_case();
+    if (!ok)
+       return 1;
+-   printf("hk_aligned_robust_loop_test: PASS (3/3 cases)\n");
++   printf("hk_aligned_robust_loop_test: PASS (6/6 cases)\n");
+    return 0;
+ }
+diff --git a/src/asahi/vulkan/tests/test-hk-bounded-loop.c b/src/asahi/vulkan/tests/test-hk-bounded-loop.c
+index eff69f78705..ff81558de05 100644
+--- a/src/asahi/vulkan/tests/test-hk-bounded-loop.c
++++ b/src/asahi/vulkan/tests/test-hk-bounded-loop.c
+@@ -202,6 +202,547 @@ run_case(const char *name, bool const_k_bound, uint32_t k_val, uint32_t bound_va
+    return true;
+ }
+ 
++/* Build a 2-row compute loop modeling q4_K's uniform-stride multi-row index:
++ *   row_0 = lid >> 3, row_1 = row_0 + 16
++ *   idx_r = ((row_r * stride) >> 2) + (k_phi + (lid & 7))
++ *   blk_r = (idx_r >> 6) * 144, low_r = idx_r & 63
++ * When stride is dynamic, verify the fast loop CSEs low_0/low_1 to 1 iand(63)
++ * and factors row_1's imul(*144) into (ib_0 * 144) + (s_blk * 2304).
++ * When stride is constant-unaligned (2052), verify the guard folds to FALSE. */
++static bool
++run_stride_case(const char *name, bool const_stride, uint32_t stride_val,
++                bool expect_const_cond, bool expect_cond_val)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "%s", name);
++   b.shader->info.workgroup_size[0] = 128;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
++   nir_def *k_lim = const_stride
++                       ? nir_imm_int(&b, 512)
++                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_def *bound = const_stride
++                       ? nir_imm_int(&b, 64u * 8u * 144u)
++                       : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
++   nir_def *stride_raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
++   nir_def *stride = const_stride ? nir_imm_int(&b, stride_val) : stride_raw;
++   /* Keep stride non-const before versioning when testing constant-folding by
++    * passing through a push constant when !const_stride; when const_stride,
++    * use a push constant for the first operand so g16_match_row_stride_off
++    * sees a non-const uniform, or test dynamic stride + constant check below. */
++   (void)stride;
++   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++   nir_def *row0 = nir_ushr_imm(&b, lid, 3);
++   nir_def *row1 = nir_iadd_imm(&b, row0, 16);
++   nir_def *k_tid = nir_iand_imm(&b, lid, 7);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   nir_def *s_in = const_stride
++                      ? nir_iadd_imm(&b, nir_imul_imm(&b, stride_raw, 0), stride_val)
++                      : stride_raw;
++   /* Prevent pre-versioning constant folding when const_stride by keeping
++    * stride_raw as uniform input; fold after versioning! */
++   nir_def *row_off0 = nir_ushr_imm(&b, nir_imul(&b, row0, s_in), 2);
++   nir_def *row_off1 = nir_ushr_imm(&b, nir_imul(&b, row1, s_in), 2);
++
++   nir_loop *loop = nir_push_loop(&b);
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *header = nir_loop_first_block(loop);
++
++   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
++   nir_phi_instr_add_src(k_phi, preheader, zero);
++   b.cursor = nir_after_phis(header);
++
++   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   nir_def *idx0 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off0), k_tid);
++   nir_def *idx1 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off1), k_tid);
++
++   nir_def *off0 = nir_imul_imm(&b, nir_ushr_imm(&b, idx0, 6), 144u);
++   nir_def *off1 = nir_imul_imm(&b, nir_ushr_imm(&b, idx1, 6), 144u);
++   nir_def *lo0 = nir_iand_imm(&b, idx0, 63u);
++   nir_def *lo1 = nir_iand_imm(&b, idx1, 63u);
++
++   nir_def *a0 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off0, bound,
++                                                  .align_mul = 4, .align_offset = 0);
++   nir_def *a1 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                  nir_iadd(&b, off0, lo0), bound,
++                                                  .align_mul = 4, .align_offset = 0);
++   nir_def *b0_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off1, bound,
++                                                    .align_mul = 4, .align_offset = 0);
++   nir_def *b1_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                    nir_iadd(&b, off1, lo1), bound,
++                                                    .align_mul = 4, .align_offset = 0);
++   nir_def *acc = nir_iadd(&b, nir_iadd(&b, a0, a1), nir_iadd(&b, b0_v, b1_v));
++   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
++
++   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 8);
++   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
++   nir_instr_insert(nir_before_block(header), &k_phi->instr);
++   nir_pop_loop(&b, loop);
++
++   nir_validate_shader(b.shader, "stride pre");
++   bool versioned = hk_nir_g16_version_aligned_robust_loops(
++      b.shader,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT);
++   nir_validate_shader(b.shader, "stride post");
++   if (!versioned) {
++      fprintf(stderr, "FAIL %s: expected versioned=true\n", name);
++      ralloc_free(b.shader);
++      return false;
++   }
++
++   nir_opt_constant_folding(b.shader);
++   nir_opt_cse(b.shader);
++   nir_opt_dce(b.shader);
++   nir_validate_shader(b.shader, "stride post-opt");
++
++   nir_if *top_if = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
++      if (node->type == nir_cf_node_if) {
++         top_if = nir_cf_node_as_if(node);
++         break;
++      }
++   }
++   if (!top_if) {
++      fprintf(stderr, "FAIL %s: missing top_if\n", name);
++      ralloc_free(b.shader);
++      return false;
++   }
++
++   nir_scalar cond_s = nir_scalar_resolved(top_if->condition.ssa, 0);
++   if (expect_const_cond) {
++      if (!nir_scalar_is_const(cond_s) ||
++          (bool)nir_scalar_as_uint(cond_s) != expect_cond_val) {
++         fprintf(stderr, "FAIL %s: cond const=%d val=%u (want 1, %d)\n",
++                 name, nir_scalar_is_const(cond_s),
++                 nir_scalar_is_const(cond_s) ? (unsigned)nir_scalar_as_uint(cond_s) : 99u,
++                 expect_cond_val);
++         ralloc_free(b.shader);
++         return false;
++      }
++   } else {
++      /* Inside the fast loop, verify low-bit iand(63) CSEd to 1 and imul(*144)
++       * factored to 1 (row 1 uses base_mul + u_delta_mul). */
++      unsigned fast_iand63 = 0, fast_imul144 = 0;
++      foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++         if (cn->type != nir_cf_node_loop)
++            continue;
++         nir_foreach_block_in_cf_node(blk_node, cn) {
++            nir_foreach_instr(instr, blk_node) {
++               if (instr->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               if (alu->op == nir_op_iand) {
++                  for (unsigned j = 0; j < 2; j++) {
++                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
++                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 63u)
++                        fast_iand63++;
++                  }
++               } else if (alu->op == nir_op_imul) {
++                  for (unsigned j = 0; j < 2; j++) {
++                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
++                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 144u)
++                        fast_imul144++;
++                  }
++               }
++            }
++         }
++      }
++      if (fast_iand63 != 1 || fast_imul144 != 1) {
++         fprintf(stderr, "FAIL %s: fast loop iand63=%u imul144=%u (want 1, 1)\n",
++                 name, fast_iand63, fast_imul144);
++         ralloc_free(b.shader);
++         return false;
++      }
++   }
++
++   ralloc_free(b.shader);
++   return true;
++}
++
++/* Test in-loop uniform stride load: push constant stride loaded inside the
++ * loop body must use its pre-loop clone (u_pre) when building s_blk, passing
++ * nir_validate_shader and factoring the fast loop cleanly. */
++static bool
++run_in_loop_stride_case(void)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "in_loop_stride_load");
++   b.shader->info.workgroup_size[0] = 128;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
++   nir_def *k_lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
++   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++   nir_def *row0 = nir_ushr_imm(&b, lid, 3);
++   nir_def *row1 = nir_iadd_imm(&b, row0, 16);
++   nir_def *k_tid = nir_iand_imm(&b, lid, 7);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   nir_loop *loop = nir_push_loop(&b);
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *header = nir_loop_first_block(loop);
++
++   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
++   nir_phi_instr_add_src(k_phi, preheader, zero);
++   b.cursor = nir_after_phis(header);
++
++   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   /* Stride is defined INSIDE the loop body! */
++   nir_def *stride_in_loop =
++      nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
++   nir_def *row_off0 = nir_ushr_imm(&b, nir_imul(&b, row0, stride_in_loop), 2);
++   nir_def *row_off1 = nir_ushr_imm(&b, nir_imul(&b, row1, stride_in_loop), 2);
++
++   nir_def *idx0 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off0), k_tid);
++   nir_def *idx1 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off1), k_tid);
++
++   nir_def *off0 = nir_imul_imm(&b, nir_ushr_imm(&b, idx0, 6), 144u);
++   nir_def *off1 = nir_imul_imm(&b, nir_ushr_imm(&b, idx1, 6), 144u);
++   nir_def *lo0 = nir_iand_imm(&b, idx0, 63u);
++   nir_def *lo1 = nir_iand_imm(&b, idx1, 63u);
++
++   nir_def *a0 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off0, bound,
++                                                  .align_mul = 4);
++   nir_def *a1 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                  nir_iadd(&b, off0, lo0), bound,
++                                                  .align_mul = 4);
++   nir_def *b0_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off1, bound,
++                                                    .align_mul = 4);
++   nir_def *b1_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                    nir_iadd(&b, off1, lo1), bound,
++                                                    .align_mul = 4);
++   nir_def *acc = nir_iadd(&b, nir_iadd(&b, a0, a1), nir_iadd(&b, b0_v, b1_v));
++   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
++
++   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 8);
++   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
++   nir_instr_insert(nir_before_block(header), &k_phi->instr);
++   nir_pop_loop(&b, loop);
++
++   nir_validate_shader(b.shader, "in_loop_stride pre");
++   bool versioned = hk_nir_g16_version_aligned_robust_loops(
++      b.shader,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT);
++   nir_validate_shader(b.shader, "in_loop_stride post");
++   if (!versioned) {
++      fprintf(stderr, "FAIL in_loop_stride_load: expected versioned=true\n");
++      ralloc_free(b.shader);
++      return false;
++   }
++
++   nir_opt_constant_folding(b.shader);
++   nir_opt_cse(b.shader);
++   nir_opt_dce(b.shader);
++   nir_validate_shader(b.shader, "in_loop_stride post-opt");
++
++   nir_if *top_if = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
++      if (node->type == nir_cf_node_if) {
++         top_if = nir_cf_node_as_if(node);
++         break;
++      }
++   }
++   unsigned fast_iand63 = 0, fast_imul144 = 0;
++   if (top_if) {
++      foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++         if (cn->type != nir_cf_node_loop)
++            continue;
++         nir_foreach_block_in_cf_node(blk_node, cn) {
++            nir_foreach_instr(instr, blk_node) {
++               if (instr->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               if (alu->op == nir_op_iand) {
++                  for (unsigned j = 0; j < 2; j++) {
++                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
++                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 63u)
++                        fast_iand63++;
++                  }
++               } else if (alu->op == nir_op_imul) {
++                  for (unsigned j = 0; j < 2; j++) {
++                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
++                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 144u)
++                        fast_imul144++;
++                  }
++               }
++            }
++         }
++      }
++   }
++   bool ok = top_if && fast_iand63 == 1 && fast_imul144 == 1;
++   if (!ok) {
++      fprintf(stderr,
++              "FAIL in_loop_stride_load: fast iand63=%u imul144=%u (want 1, 1)\n",
++              fast_iand63, fast_imul144);
++   }
++   ralloc_free(b.shader);
++   return ok;
++}
++
++/* Test workgroup-uniform row * S 32-bit wrap:
++ *   row0 = wg_row_val (wg-uniform), row1 = row0 + 1, S = 256 (aligned!).
++ * With nir_imul(s_in, row), both rows share stride_u = s_in and row_base = row0.
++ * - When wg_row_val = 2: row * S <= 768 <= UINT32_MAX -> guard folds to TRUE
++ *   and fast loop factors to 1 iand(63) + 1 imul(144).
++ * - When wg_row_val = 0x01000000: 32-bit row0 * S wraps to 0 (in bounds), yet
++ *   64-bit row0 * S = 2^32 > UINT32_MAX -> explicit 64-bit guard folds to FALSE. */
++static bool
++run_wg_uniform_row_mul_case(const char *name, uint32_t wg_row_val,
++                            bool expect_cond_val)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "%s", name);
++   b.shader->info.workgroup_size[0] = 64;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
++   nir_def *k_lim = nir_imm_int(&b, 64);
++   nir_def *bound = nir_imm_int(&b, 65536);
++   nir_def *wg_y = nir_channel(&b, nir_load_workgroup_id(&b), 1);
++   nir_def *stride_raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
++   /* Keep both row0 and s_in non-constant workgroup-uniform values before
++    * versioning so g16_build_ub64 takes the wg-uniform u2u64 path, then fold
++    * after versioning. Use ior(iand(x, 0), val) so row0 is not an iadd and
++    * both row0 and row1=row0+1 share row_base=row0. Put s_in in src[0] so
++    * stride_u matches s_in. */
++   nir_def *zero_mask = nir_imm_int(&b, 0);
++   nir_def *row0 = nir_ior(&b, nir_iand(&b, wg_y, zero_mask),
++                           nir_imm_int(&b, wg_row_val));
++   nir_def *row1 = nir_iadd_imm(&b, row0, 1u);
++   nir_def *s_in = nir_ior(&b, nir_iand(&b, stride_raw, zero_mask),
++                           nir_imm_int(&b, 256u));
++
++   nir_def *row_off0 = nir_ushr_imm(&b, nir_imul(&b, s_in, row0), 2);
++   nir_def *row_off1 = nir_ushr_imm(&b, nir_imul(&b, s_in, row1), 2);
++   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++   nir_def *k_tid = nir_iand_imm(&b, lid, 7);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   nir_loop *loop = nir_push_loop(&b);
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *header = nir_loop_first_block(loop);
++
++   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
++   nir_phi_instr_add_src(k_phi, preheader, zero);
++   b.cursor = nir_after_phis(header);
++
++   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   nir_def *idx0 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off0), k_tid);
++   nir_def *idx1 = nir_iadd(&b, nir_iadd(&b, &k_phi->def, row_off1), k_tid);
++
++   nir_def *off0 = nir_imul_imm(&b, nir_ushr_imm(&b, idx0, 6), 144u);
++   nir_def *off1 = nir_imul_imm(&b, nir_ushr_imm(&b, idx1, 6), 144u);
++   nir_def *lo0 = nir_iand_imm(&b, idx0, 63u);
++   nir_def *lo1 = nir_iand_imm(&b, idx1, 63u);
++
++   nir_def *a0 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off0, bound,
++                                                  .align_mul = 4);
++   nir_def *a1 = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                  nir_iadd(&b, off0, lo0), bound,
++                                                  .align_mul = 4);
++   nir_def *b0_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off1, bound,
++                                                    .align_mul = 4);
++   nir_def *b1_v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr,
++                                                    nir_iadd(&b, off1, lo1), bound,
++                                                    .align_mul = 4);
++   nir_def *acc = nir_iadd(&b, nir_iadd(&b, a0, a1), nir_iadd(&b, b0_v, b1_v));
++   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
++
++   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 8);
++   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
++   nir_instr_insert(nir_before_block(header), &k_phi->instr);
++   nir_pop_loop(&b, loop);
++
++   nir_validate_shader(b.shader, "wg_row_wrap pre");
++   bool versioned = hk_nir_g16_version_aligned_robust_loops(
++      b.shader,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT);
++   nir_validate_shader(b.shader, "wg_row_wrap post");
++   if (!versioned) {
++      fprintf(stderr, "FAIL %s: expected versioned=true\n", name);
++      ralloc_free(b.shader);
++      return false;
++   }
++
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
++      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
++      NIR_PASS(progress, b.shader, nir_opt_algebraic);
++      NIR_PASS(progress, b.shader, nir_opt_cse);
++      NIR_PASS(progress, b.shader, nir_opt_dce);
++   } while (progress);
++   nir_validate_shader(b.shader, "wg_row_wrap post-opt");
++
++   nir_if *top_if = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
++      if (node->type == nir_cf_node_if) {
++         top_if = nir_cf_node_as_if(node);
++         break;
++      }
++   }
++   nir_scalar cond_s = top_if ? nir_scalar_resolved(top_if->condition.ssa, 0)
++                              : (nir_scalar){0};
++   bool ok = top_if && nir_scalar_is_const(cond_s) &&
++             nir_scalar_as_bool(cond_s) == expect_cond_val;
++   if (!ok) {
++      fprintf(stderr,
++              "FAIL %s: guard is_const=%d val=%d (want 1, %d)\n",
++              name, top_if ? nir_scalar_is_const(cond_s) : 0,
++              (top_if && nir_scalar_is_const(cond_s))
++                 ? nir_scalar_as_bool(cond_s)
++                 : -1,
++              expect_cond_val);
++   }
++   if (ok && expect_cond_val) {
++      unsigned fast_imul144 = 0;
++      foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++         if (cn->type != nir_cf_node_loop)
++            continue;
++         nir_foreach_block_in_cf_node(blk_node, cn) {
++            nir_foreach_instr(instr, blk_node) {
++               if (instr->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               if (alu->op == nir_op_imul) {
++                  for (unsigned j = 0; j < 2; j++) {
++                     nir_scalar cs = nir_scalar_resolved(alu->src[j].src.ssa, 0);
++                     if (nir_scalar_is_const(cs) && nir_scalar_as_uint(cs) == 144u)
++                        fast_imul144++;
++                  }
++               }
++            }
++         }
++      }
++      if (fast_imul144 != 1) {
++         fprintf(stderr, "FAIL %s: expected factored fast_imul144=1, got %u\n",
++                 name, fast_imul144);
++         ok = false;
++      }
++   }
++   ralloc_free(b.shader);
++   return ok;
++}
++
++/* Test that a bounded load in the header block of a top-tested loop (which
++ * executes on iteration t_max + 1 before the break-if) is NOT promoted to an
++ * unbounded load in the fast loop. */
++static bool
++run_header_load_top_tested_case(void)
++{
++   static const nir_shader_compiler_options options = {0};
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                  "header_load_top_tested");
++   b.shader->info.workgroup_size[0] = 64;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.workgroup_size_variable = false;
++
++   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
++   nir_def *k_lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
++   nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   nir_loop *loop = nir_push_loop(&b);
++   nir_block *preheader = nir_loop_predecessor_block(loop);
++   nir_block *header = nir_loop_first_block(loop);
++
++   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
++   nir_phi_instr_add_src(k_phi, preheader, zero);
++   b.cursor = nir_after_phis(header);
++
++   /* Load placed in header BEFORE the top-tested break-if! */
++   nir_def *hdr_off = nir_ishl_imm(&b, &k_phi->def, 4);
++   nir_def *vhdr = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, hdr_off,
++                                                    bound, .align_mul = 4);
++
++   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
++   nir_jump(&b, nir_jump_break);
++   nir_pop_if(&b, NULL);
++
++   /* 4 proved loads in the body block AFTER the break-if. */
++   nir_def *sum = vhdr;
++   for (unsigned f = 0; f < 4; f++) {
++      nir_def *off = nir_iadd_imm(&b, hdr_off, f * 4);
++      nir_def *v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off,
++                                                    bound, .align_mul = 4);
++      sum = nir_iadd(&b, sum, v);
++   }
++   nir_store_global(&b, sum, base_ptr, .align_mul = 4);
++
++   nir_def *next = nir_iadd_imm(&b, &k_phi->def, 1);
++   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), next);
++   nir_instr_insert(nir_before_block(header), &k_phi->instr);
++   nir_pop_loop(&b, loop);
++
++   nir_validate_shader(b.shader, "header_load pre");
++   bool versioned = hk_nir_g16_version_aligned_robust_loops(
++      b.shader,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
++      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT);
++   nir_validate_shader(b.shader, "header_load post");
++
++   nir_if *top_if = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
++      if (node->type == nir_cf_node_if) {
++         top_if = nir_cf_node_as_if(node);
++         break;
++      }
++   }
++   unsigned fast_bnd = 0, fast_raw = 0;
++   if (top_if) {
++      foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
++         nir_foreach_block_in_cf_node(blk_node, cn) {
++            nir_foreach_instr(instr, blk_node) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_op iop = nir_instr_as_intrinsic(instr)->intrinsic;
++               if (iop == nir_intrinsic_load_global_constant_bounded ||
++                   iop == nir_intrinsic_load_global_bounded)
++                  fast_bnd++;
++               else if (iop == nir_intrinsic_load_global_constant ||
++                        iop == nir_intrinsic_load_global)
++                  fast_raw++;
++            }
++         }
++      }
++   }
++   bool ok = versioned && top_if && fast_bnd == 1 && fast_raw == 4;
++   if (!ok) {
++      fprintf(stderr,
++              "FAIL header_load_top_tested: versioned=%d fast_bnd=%u fast_raw=%u "
++              "(want 1, 1, 4)\n",
++              versioned, fast_bnd, fast_raw);
++   }
++   ralloc_free(b.shader);
++   return ok;
++}
++
+ int
+ main(void)
+ {
+@@ -216,8 +757,20 @@ main(void)
+    ok &= run_case("high_mask_iand_short_false", true, 2048, 4607, false, true, true, false);
+    /* 4. 32-bit wrapping offset (k * 0x10000000 overflows u32) -> must NOT enter fast path! */
+    ok &= run_case("wrapping_offset_rejected", true, 2048, 0xffffffffu, true, true, true, false);
++   /* 5. Dynamic aligned-stride multi-row loop: fast loop shares 1 iand(63) and 1 imul(144). */
++   ok &= run_stride_case("aligned_stride_factored", false, 0, false, false);
++   /* 6. Unaligned stride (2052, not multiple of 256): guard MUST fold to FALSE! */
++   ok &= run_stride_case("unaligned_stride_false", true, 2052, true, false);
++   /* 7. Stride push constant loaded inside loop body: valid SSA via u_pre. */
++   ok &= run_in_loop_stride_case();
++   /* 8. Workgroup-uniform row * S non-wrapping control: guard TRUE & factored. */
++   ok &= run_wg_uniform_row_mul_case("wg_uniform_row_mul_nowrap_true", 2u, true);
++   /* 9. Workgroup-uniform row * S 32-bit wrap: explicit 64-bit guard folds FALSE. */
++   ok &= run_wg_uniform_row_mul_case("wg_uniform_row_mul_wrap_false", 0x01000000u, false);
++   /* 10. Header-block load in top-tested loop stays bounded in fast loop. */
++   ok &= run_header_load_top_tested_case();
+    if (!ok)
+       return 1;
+-   printf("PASS: hk_bounded_loop (4/4 cases)\n");
++   printf("PASS: hk_bounded_loop (10/10 cases)\n");
+    return 0;
+ }

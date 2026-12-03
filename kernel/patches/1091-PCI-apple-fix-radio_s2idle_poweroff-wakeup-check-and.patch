@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 04:56:51 -0600
+Subject: [PATCH] PCI: apple: fix radio_s2idle_poweroff wakeup check and gate
+ pcie0 domains
+
+brcmf_pcie_attach() unconditionally enables device wakeup on 0000:01:00.0
+even when WoWLAN is disabled, which sets both device_may_wakeup() and
+device_wakeup_path() during suspend. As a result,
+apple_pcie_port_endpoints_s2idle_ok() rejected port00 power-off on every
+s2idle entry and kept the radio rail powered.
+
+Check actual armed wake state instead: an armed wake IRQ
+(irqd_is_wakeup_set(), set by brcmf_pcie_wowl_sleep() and
+bcm4377_suspend()), armed PCI PME (dev->wakeup_prepared), or unsaved PCI
+config state (!dev->state_saved).
+
+Also add opt-in pcie_apple.radio_s2idle_gate_pds (0644, default off) to
+release pcie0 power domains during s2idle once every port on the host is
+down, marking empty SD ports as having lost power and symmetrically
+re-clocking non-SD ports and restoring DARTs on resume. Default
+pcie_apple.radio_s2idle_poweroff to off (0644) for isolated A/B
+qualification before promotion.
+
+Add KUnit coverage for the endpoint wakeup check and all-ports-down gate.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ MAINTAINERS                              |   1 +
+ drivers/pci/controller/Kconfig           |  10 ++
+ drivers/pci/controller/pcie-apple-test.c | 112 +++++++++++++++++++++++
+ drivers/pci/controller/pcie-apple.c      | 111 ++++++++++++++++++----
+ 4 files changed, 217 insertions(+), 17 deletions(-)
+ create mode 100644 drivers/pci/controller/pcie-apple-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 1c1c32ef8..b27bf12ae 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2069,6 +2069,7 @@ M:	Marc Zyngier <maz@kernel.org>
+ L:	linux-pci@vger.kernel.org
+ S:	Maintained
+ F:	drivers/pci/controller/pcie-apple-radio.c
++F:	drivers/pci/controller/pcie-apple-test.c
+ F:	drivers/pci/controller/pcie-apple.c
+ F:	include/linux/soc/apple/radio-sleep.h
+ F:	tools/asahi/radio-*-tests.*
+diff --git a/drivers/pci/controller/Kconfig b/drivers/pci/controller/Kconfig
+index a58abe6b1..5568ac38b 100644
+--- a/drivers/pci/controller/Kconfig
++++ b/drivers/pci/controller/Kconfig
+@@ -91,6 +91,16 @@ config PCIE_APPLE_MSI
+ 	  MSIs for an Apple PCIe port that Linux drives as a generic ECAM
+ 	  host because the bootloader trained the link (T8142 Wi-Fi).
+ 
++config PCIE_APPLE_KUNIT_TEST
++	bool "KUnit tests for Apple PCIe suspend-to-idle helpers" if !KUNIT_ALL_TESTS
++	depends on PCIE_APPLE && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Test suspend-to-idle endpoint wakeup checks and host power-domain
++	  release gating for the Apple PCIe controller without accessing
++	  hardware. The tests verify wake-IRQ, PCI PME, and saved-state
++	  checks alongside multi-port power-down gating.
++
+ config PCI_VERSATILE
+ 	bool "ARM Versatile PB PCI controller"
+ 	depends on ARCH_VERSATILE || COMPILE_TEST
+diff --git a/drivers/pci/controller/pcie-apple-test.c b/drivers/pci/controller/pcie-apple-test.c
+new file mode 100644
+index 000000000..a7191dba9
+--- /dev/null
++++ b/drivers/pci/controller/pcie-apple-test.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Included by pcie-apple.c when CONFIG_PCIE_APPLE_KUNIT_TEST is enabled. */
++#include <kunit/test.h>
++
++static void apple_pcie_s2idle_endpoint_wakeup_test(struct kunit *test)
++{
++	struct pci_dev *dev;
++	struct irq_common_data common = {};
++	struct irq_data irqd = {
++		.common = &common,
++	};
++
++	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	dev->state_saved = true;
++
++	/*
++	 * Emulate brcmfmac: device_may_wakeup() and wakeup_path are set
++	 * unconditionally at probe/suspend, while WoWLAN did not arm the
++	 * wake IRQ or PCI PME. Power-off must still be allowed.
++	 */
++	dev->dev.power.can_wakeup = true;
++#ifdef CONFIG_PM_SLEEP
++	dev->dev.power.wakeup = (struct wakeup_source *)1;
++	dev->dev.power.wakeup_path = true;
++#else
++	dev->dev.power.should_wakeup = true;
++#endif
++	KUNIT_EXPECT_TRUE(test, device_may_wakeup(&dev->dev));
++	KUNIT_EXPECT_FALSE(test, irqd_is_wakeup_set(&irqd));
++	KUNIT_EXPECT_TRUE(test, apple_pcie_endpoint_s2idle_ok(dev, &irqd));
++	KUNIT_EXPECT_TRUE(test, apple_pcie_endpoint_s2idle_ok(dev, NULL));
++
++	/* Armed wake IRQ (WoWLAN or BT remote wake) must block power-off. */
++	common.state_use_accessors = IRQD_WAKEUP_STATE;
++	KUNIT_EXPECT_TRUE(test, irqd_is_wakeup_set(&irqd));
++	KUNIT_EXPECT_FALSE(test, apple_pcie_endpoint_s2idle_ok(dev, &irqd));
++
++	/* Armed PCI PME must block power-off even without an IRQ wake bit. */
++	common.state_use_accessors = 0;
++	dev->wakeup_prepared = true;
++	KUNIT_EXPECT_FALSE(test, apple_pcie_endpoint_s2idle_ok(dev, &irqd));
++
++	/* Unsaved PCI config state must block power-off. */
++	dev->wakeup_prepared = false;
++	dev->state_saved = false;
++	KUNIT_EXPECT_FALSE(test, apple_pcie_endpoint_s2idle_ok(dev, &irqd));
++}
++
++static void apple_pcie_s2idle_all_ports_down_test(struct kunit *test)
++{
++	struct apple_pcie *pcie;
++	struct apple_pcie_port *port0, *port2;
++	u8 *regs;
++
++	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
++	port0 = kunit_kzalloc(test, sizeof(*port0), GFP_KERNEL);
++	port2 = kunit_kzalloc(test, sizeof(*port2), GFP_KERNEL);
++	regs = kunit_kzalloc(test, PORT_LINKSTS + sizeof(u32), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, pcie);
++	KUNIT_ASSERT_NOT_NULL(test, port0);
++	KUNIT_ASSERT_NOT_NULL(test, port2);
++	KUNIT_ASSERT_NOT_NULL(test, regs);
++
++	pcie->hw = &t602x_hw;
++	INIT_LIST_HEAD(&pcie->ports);
++
++	/* Empty port list must not claim all ports are down. */
++	KUNIT_EXPECT_FALSE(test, apple_pcie_all_ports_down(pcie));
++
++	port0->pcie = pcie;
++	port0->idx = 0;
++	port0->base = (void __iomem *)regs;
++	port2->pcie = pcie;
++	port2->idx = 2;
++	port2->base = (void __iomem *)regs;
++	list_add_tail(&port0->entry, &pcie->ports);
++	list_add_tail(&port2->entry, &pcie->ports);
++
++	/* Radio powered off + empty SD slot off -> all ports down. */
++	port0->radio_powered_off = true;
++	port2->sd_off = true;
++	KUNIT_EXPECT_TRUE(test, apple_pcie_all_ports_down(pcie));
++
++	/* Active SD card link up -> must keep pcie0 domains held. */
++	port2->sd_off = false;
++	*(u32 *)(regs + PORT_LINKSTS) = PORT_LINKSTS_UP;
++	KUNIT_EXPECT_FALSE(test, apple_pcie_all_ports_down(pcie));
++
++	/* SD slot link down -> all ports down. */
++	*(u32 *)(regs + PORT_LINKSTS) = 0;
++	KUNIT_EXPECT_TRUE(test, apple_pcie_all_ports_down(pcie));
++
++	/* Radio still powered with link up -> must keep pcie0 domains held. */
++	port0->radio_powered_off = false;
++	port2->sd_off = true;
++	*(u32 *)(regs + PORT_LINKSTS) = PORT_LINKSTS_UP;
++	KUNIT_EXPECT_FALSE(test, apple_pcie_all_ports_down(pcie));
++}
++
++static struct kunit_case apple_pcie_s2idle_cases[] = {
++	KUNIT_CASE(apple_pcie_s2idle_endpoint_wakeup_test),
++	KUNIT_CASE(apple_pcie_s2idle_all_ports_down_test),
++	{}
++};
++
++static struct kunit_suite apple_pcie_s2idle_suite = {
++	.name = "pcie-apple-s2idle",
++	.test_cases = apple_pcie_s2idle_cases,
++};
++
++kunit_test_suite(apple_pcie_s2idle_suite);
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 4163943a7..27f23bdb3 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -39,6 +39,7 @@
+ #include <linux/pci-ecam.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/rcupdate.h>
+ #include <linux/reset.h>
+ #include <linux/soc/apple/dart.h>
+@@ -84,10 +85,15 @@ module_param(radio_sleep_poweroff, bool, 0644);
+ MODULE_PARM_DESC(radio_sleep_poweroff,
+ 		 "Power off unmanaged radio port00 (pwren-gpios) during firmware deep sleep (default on)");
+ 
+-static bool radio_s2idle_poweroff = true;
++static bool radio_s2idle_poweroff;
+ module_param(radio_s2idle_poweroff, bool, 0644);
+ MODULE_PARM_DESC(radio_s2idle_poweroff,
+-		 "Power off unmanaged radio port00 (pwren-gpios) during suspend-to-idle when wake is disabled (default on)");
++		 "Power off unmanaged radio port00 (pwren-gpios) during suspend-to-idle when wake is disabled (default off)");
++
++static bool radio_s2idle_gate_pds;
++module_param(radio_s2idle_gate_pds, bool, 0644);
++MODULE_PARM_DESC(radio_s2idle_gate_pds,
++		 "Release pcie0 power domains during suspend-to-idle when all ports are down (default off)");
+ 
+ /* The card reader ports whose slot can power them down (apple_pcie_sd_init()). */
+ static LIST_HEAD(apple_pcie_sd_ports);
+@@ -579,6 +585,7 @@ struct apple_pcie {
+ 	/* Unmanaged T8132 host (J604): its ports and DARTs brought back after a deep sleep */
+ 	bool			relink;
+ 	bool			relink_armed;
++	bool			s2idle_domains_released;
+ 	unsigned int		nrelink_darts;
+ 	struct device		*relink_dart[4];
+ 	/* The port each of them sits behind, from its iommu-map RID and the port's bus-range */
+@@ -6487,6 +6494,23 @@ static bool apple_pcie_port_endpoints_asleep(struct apple_pcie *pcie,
+ 	return asleep;
+ }
+ 
++static bool apple_pcie_endpoint_s2idle_ok(const struct pci_dev *dev,
++					  struct irq_data *irqd)
++{
++	/*
++	 * Do not reject based on device_may_wakeup() or device_wakeup_path():
++	 * brcmfmac unconditionally calls device_wakeup_enable() at probe even
++	 * when WoWLAN is disabled, and the PM core propagates that flag into
++	 * wakeup_path. Both brcmfmac (WoWLAN) and hci_bcm4377 (BT remote wake)
++	 * arm their wake IRQ via enable_irq_wake() when wakeup is active, and
++	 * generic PCI PME endpoints set dev->wakeup_prepared.
++	 */
++	if ((irqd && irqd_is_wakeup_set(irqd)) ||
++	    dev->wakeup_prepared || !dev->state_saved)
++		return false;
++	return true;
++}
++
+ static bool apple_pcie_port_endpoints_s2idle_ok(struct apple_pcie *pcie,
+ 						struct apple_pcie_port *port)
+ {
+@@ -6503,9 +6527,7 @@ static bool apple_pcie_port_endpoints_s2idle_ok(struct apple_pcie *pcie,
+ 		list_for_each_entry(dev, &rp->subordinate->devices, bus_list) {
+ 			struct irq_data *irqd = dev->irq ? irq_get_irq_data(dev->irq) : NULL;
+ 
+-			if (device_may_wakeup(&dev->dev) ||
+-			    (irqd && irqd_is_wakeup_set(irqd)) ||
+-			    !dev->state_saved) {
++			if (!apple_pcie_endpoint_s2idle_ok(dev, irqd)) {
+ 				ok = false;
+ 				break;
+ 			}
+@@ -6515,6 +6537,26 @@ static bool apple_pcie_port_endpoints_s2idle_ok(struct apple_pcie *pcie,
+ 	return ok;
+ }
+ 
++static bool apple_pcie_port_is_down(struct apple_pcie_port *port)
++{
++	if (port->radio_powered_off || port->sd_off)
++		return true;
++	return !(apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP);
++}
++
++static bool apple_pcie_all_ports_down(struct apple_pcie *pcie)
++{
++	struct apple_pcie_port *port;
++
++	if (list_empty(&pcie->ports))
++		return false;
++	list_for_each_entry(port, &pcie->ports, entry) {
++		if (!apple_pcie_port_is_down(port))
++			return false;
++	}
++	return true;
++}
++
+ static void apple_pcie_relink_dart_quiesce(struct apple_pcie *pcie,
+ 					   struct apple_pcie_port *port)
+ {
+@@ -6708,25 +6750,42 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 			if (!port->idx && port->relink_ok && port->relink_up)
+ 				apple_sleep_radio_port_up();
+ 	} else {
++		bool domains_released = pcie->s2idle_domains_released;
++
++		pcie->s2idle_domains_released = false;
+ 		/*
+ 		 * Refused/aborted deep sleep or s2idle radio power-off: power the
+ 		 * radio port back on, retrain, and restore its DART before endpoints
+-		 * resume.
++		 * resume. If pcie0 domains were also released during s2idle, mark
++		 * empty SD ports as having lost power and re-clock any other down
++		 * port so its DART answers again.
+ 		 */
+ 		list_for_each_entry(port, &pcie->ports, entry) {
+-			if (!port->radio_powered_off)
++			if (domains_released && port->sd_off) {
++				port->sd_lost_power = true;
++				port->relink_ok = false;
+ 				continue;
+-			err = apple_pcie_relink_port(pcie, port);
+-			port->radio_powered_off = false;
+-			port->relink_ok = !err;
+-			if (err) {
+-				dev_err(pcie->dev,
+-					"port %pOF not back after radio power-off: %d\n",
+-					port->np, err);
+-				WRITE_ONCE(port->link_failed, true);
+-				ret = ret ?: err;
++			}
++			if (!port->radio_powered_off) {
++				if (!domains_released)
++					continue;
++				err = apple_pcie_relink_clock(pcie, port);
++				port->relink_ok = !err;
++				if (err)
++					ret = ret ?: err;
+ 			} else {
+-				WRITE_ONCE(port->link_failed, false);
++				err = apple_pcie_relink_port(pcie, port);
++				port->radio_powered_off = false;
++				port->relink_ok = !err;
++				if (err) {
++					dev_err(pcie->dev,
++						"port %pOF not back after radio power-off: %d\n",
++						port->np, err);
++					WRITE_ONCE(port->link_failed, true);
++					ret = ret ?: err;
++				} else {
++					WRITE_ONCE(port->link_failed, false);
++				}
+ 			}
+ 			for (i = 0; i < pcie->nrelink_darts; i++) {
+ 				if (pcie->relink_dart_port[i] != port)
+@@ -6791,7 +6850,21 @@ static int apple_pcie_suspend_noirq(struct device *dev)
+ 
+ 	if (pcie->relink && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+ 	    READ_ONCE(radio_s2idle_poweroff)) {
++		pcie->s2idle_domains_released = false;
+ 		apple_pcie_relink_s2idle_save(pcie);
++		if (pcie->relink_armed && READ_ONCE(radio_s2idle_gate_pds) &&
++		    apple_pcie_all_ports_down(pcie)) {
++			pcie->s2idle_domains_released = true;
++			/*
++			 * brcmfmac unconditionally enables device wakeup,
++			 * propagating wakeup_path up to this host bridge.
++			 * No endpoint has a wake IRQ or PME armed, so let
++			 * genpd power off the idle pcie0 domains.
++			 */
++			device_set_out_band_wakeup(dev);
++			dev_info(pcie->dev, "pcie0 domains released for s2idle\n");
++			return 0;
++		}
+ 		if (pm_suspend_no_platform() && pcie->num_pds)
+ 			return apple_pcie_hold_domains(pcie);
+ 		return 0;
+@@ -7432,3 +7505,7 @@ module_platform_driver(apple_pcie_driver);
+ 
+ MODULE_DESCRIPTION("Apple PCIe host bridge driver");
+ MODULE_LICENSE("GPL v2");
++
++#if IS_ENABLED(CONFIG_PCIE_APPLE_KUNIT_TEST)
++#include "pcie-apple-test.c"
++#endif
