@@ -1,0 +1,1271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 18:37:03 -0600
+Subject: [PATCH 1060/1064] media: apple-prores: pipeline zero-copy decode jobs
+ across a circular ring
+
+The 1-in-flight V4L2 M2M path stalls between hardware IRQ completion,
+v4l2_m2m_job_finish() workqueue scheduling, and the next device_run()
+head write, leaving a ~16 us bubble per 4K decode frame (~1585 fps vs
+~1626 fps on native macOS).
+
+Pipeline up to 8 decode jobs in the hardware descriptor ring while
+keeping encode jobs strictly lone (encode descriptors carry no job tag
+and share one statistics buffer):
+
+- Switch ring pointers to circular wrap using the hardware BIT(24)
+  generation toggle (apr_ring_advance/distance/free/passed/tail_valid/
+  write) so descriptor wraps no longer drain and re-init the engine.
+- Tag each decode descriptor with a device-wide 16-bit non-zero job id
+  in DD_CMD_FID and retire decode jobs from APR_ST1_DONE_ID rather than
+  APR_REG_RING_TAIL (which advances on descriptor fetch, not frame
+  completion). Hold V4L2 M2M backpressure only when the inflight window
+  is full (configurable via pipeline_depth=1..8, default 8).
+- Keep the existing zero-copy vb2_dma_contig DMA addresses and built-in
+  T8132 tunables intact; skip the eight error-detail MMIO reads on the
+  normal APR_IRQ_DONE path, and hold runtime PM and the watchdog across
+  active bursts instead of per-frame churn.
+- Update and expand the KUnit suite to cover circular generation wrap,
+  split-boundary writes, wraparound tail/pass checks, 16-bit job id
+  wraparound, future-id hang detection, and decode/encode depth limits.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../platform/apple/prores/apple-prores-desc.c | 112 +++-
+ .../platform/apple/prores/apple-prores-drv.c  | 582 +++++++++++++-----
+ .../platform/apple/prores/apple-prores-test.c | 163 +++--
+ .../platform/apple/prores/apple-prores.h      |  27 +-
+ 4 files changed, 675 insertions(+), 209 deletions(-)
+
+diff --git a/drivers/media/platform/apple/prores/apple-prores-desc.c b/drivers/media/platform/apple/prores/apple-prores-desc.c
+index a2425ab29..a66b1ab0f 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-desc.c
++++ b/drivers/media/platform/apple/prores/apple-prores-desc.c
+@@ -665,21 +665,105 @@ int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes)
+ EXPORT_SYMBOL_IF_KUNIT(apr_check_output);
+ 
+ /*
+- * Ring slot for one descriptor of @size bytes at producer offset @head.
+- * Returns the new producer offset; the slot is the @size bytes before it.
+- * Encode slots are APR_DESC_BYTES (0x180) and decode slots APR_DEC_DESC_BYTES
+- * (0x100); both are multiples of 128, the unit of the head register (offset
+- * in bits 23:7), and mixed sizes share the ring as in the macOS driver.
+- *
+- * The driver does not use the engine's wrap toggle. A slot that would reach
+- * the end of the ring sets *restart: the engine is reprogrammed and the slot
+- * starts at 0. Reaching the end exactly also restarts, so the head register
+- * never holds the ring size; encode alone never lands there (0x20000 is not a
+- * multiple of 0x180), so encode placement is unchanged.
++ * Advance a circular ring pointer by @bytes, toggling APR_RING_GENERATION
++ * whenever the offset wraps past @ring_bytes. Encode (0x180) and decode
++ * (0x100) descriptors are multiples of 128 bytes and share the ring.
+  */
+-u32 apr_ring_advance(u32 head, u32 size, u32 ring_bytes, bool *restart)
++u32 apr_ring_advance(u32 ptr, u32 bytes, u32 ring_bytes)
+ {
+-	*restart = head + size >= ring_bytes;
+-	return (*restart ? 0 : head) + size;
++	u32 offset = ptr & APR_RING_OFFSET_MASK;
++	u32 generation = ptr & APR_RING_GENERATION;
++
++	offset += bytes;
++	if (offset >= ring_bytes) {
++		offset -= ring_bytes;
++		generation ^= APR_RING_GENERATION;
++	}
++	return generation | offset;
+ }
+ EXPORT_SYMBOL_IF_KUNIT(apr_ring_advance);
++
++static u32 apr_ring_pos(u32 ptr, u32 ring_bytes)
++{
++	return (ptr & APR_RING_OFFSET_MASK) +
++	       (ptr & APR_RING_GENERATION ? ring_bytes : 0);
++}
++
++/* Bytes from @from forward to @to in the 2 * ring_bytes pointer space. */
++u32 apr_ring_distance(u32 from, u32 to, u32 ring_bytes)
++{
++	u32 span = 2 * ring_bytes;
++
++	return (apr_ring_pos(to, ring_bytes) + span -
++		apr_ring_pos(from, ring_bytes)) % span;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_ring_distance);
++
++/* Bytes the producer may still write; @done is the oldest unretired start. */
++u32 apr_ring_free(u32 done, u32 head, u32 ring_bytes)
++{
++	u32 used = apr_ring_distance(done, head, ring_bytes);
++
++	return used < ring_bytes ? ring_bytes - used : 0;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_ring_free);
++
++/* True once consumer @tail has reached or passed @end starting from @done. */
++bool apr_ring_passed(u32 done, u32 end, u32 tail, u32 ring_bytes)
++{
++	return apr_ring_distance(done, end, ring_bytes) <=
++	       apr_ring_distance(done, tail, ring_bytes);
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_ring_passed);
++
++/* True when hardware @tail lies within [@done, @head]. */
++bool apr_ring_tail_valid(u32 done, u32 tail, u32 head, u32 ring_bytes)
++{
++	return !(tail & ~APR_RING_PTR_MASK) &&
++	       (tail & APR_RING_OFFSET_MASK) < ring_bytes &&
++	       apr_ring_distance(done, tail, ring_bytes) <=
++	       apr_ring_distance(done, head, ring_bytes);
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_ring_tail_valid);
++
++void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
++		    u32 desc_bytes)
++{
++	u32 offset = ptr & APR_RING_OFFSET_MASK;
++	u32 first = min(desc_bytes, ring_bytes - offset);
++
++	memcpy(ring + offset, desc, first);
++	if (first != desc_bytes)
++		memcpy(ring, desc + first, desc_bytes - first);
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_ring_write);
++
++/* Decode job ids are device-wide and never 0 (ST1 reads 0 after reset). */
++u16 apr_next_job_id(u16 id)
++{
++	return id == U16_MAX ? 1 : id + 1;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_next_job_id);
++
++bool apr_job_id_done(u16 done_id, u16 id)
++{
++	return (u16)(done_id - id) < 0x8000;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_job_id_done);
++
++enum apr_done_id apr_job_id_check(u16 done_id, u16 next_id)
++{
++	if (!done_id)
++		return APR_DONE_ID_NONE;
++	if (apr_job_id_done(done_id, next_id))
++		return APR_DONE_ID_FUTURE;
++	return APR_DONE_ID_ISSUED;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_job_id_check);
++
++bool apr_jobs_full(unsigned int jobs, unsigned int encodes,
++		   unsigned int max_inflight)
++{
++	return jobs >= max_inflight || encodes >= APR_ENCODE_MAX_INFLIGHT;
++}
++EXPORT_SYMBOL_IF_KUNIT(apr_jobs_full);
+diff --git a/drivers/media/platform/apple/prores/apple-prores-drv.c b/drivers/media/platform/apple/prores/apple-prores-drv.c
+index 20d7f514d..3576cd265 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-drv.c
++++ b/drivers/media/platform/apple/prores/apple-prores-drv.c
+@@ -10,6 +10,8 @@
+  * Based on Acelogic's J700 ProRes diagnostic, which first encoded on this
+  * engine under Linux, and on the m1n1 proxyclient ProRes experiment (MIT).
+  */
++#include <linux/atomic.h>
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+@@ -29,6 +31,7 @@
+ #include <linux/slab.h>
+ #include <linux/soc/apple/pmc.h>
+ #include <linux/spinlock.h>
++#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ 
+ #include <media/v4l2-ctrls.h>
+@@ -60,6 +63,17 @@ module_param(hold_floor, bool, 0644);
+ MODULE_PARM_DESC(hold_floor,
+ 		 "Hold the SoC and DCS floor while the engine runs, if the SoC has one (default Y)");
+ 
++static unsigned int pipeline_depth = APR_MAX_INFLIGHT;
++module_param(pipeline_depth, uint, 0644);
++MODULE_PARM_DESC(pipeline_depth,
++		 "Maximum in-flight decode descriptors in the hardware ring (1-8, default 8)");
++
++static unsigned int apr_decode_depth(void)
++{
++	return clamp_t(unsigned int, READ_ONCE(pipeline_depth),
++		       1, APR_MAX_INFLIGHT);
++}
++
+ struct apr_fmt {
+ 	u32 fourcc;
+ 	enum apr_input input;
+@@ -605,6 +619,18 @@ static const struct apr_variant apr_t6050 = {
+ 	.apri = &apri_t6050,
+ };
+ 
++struct apr_job {
++	struct apr_ctx *ctx;
++	struct vb2_v4l2_buffer *src;
++	struct vb2_v4l2_buffer *dst;
++	u32 end;		/* ring pointer after this descriptor */
++	u32 sequence;		/* CAPTURE sequence assigned at submit */
++	u32 bytes;		/* decoded CAPTURE payload size */
++	u16 id;			/* decode job id reported in ST1[31:16] */
++	bool is_last;		/* V4L2_BUF_FLAG_LAST on completion */
++	int err;
++};
++
+ struct apr_dev {
+ 	const struct apr_variant *variant;
+ 	struct device *dev;
+@@ -624,7 +650,7 @@ struct apr_dev {
+ 	struct v4l2_device v4l2_dev;
+ 	struct video_device vdev;
+ 	struct video_device dec_vdev;	/* decoder node, same engine and ring */
+-	struct v4l2_m2m_dev *m2m_dev;	/* shared: one job at a time on both nodes */
++	struct v4l2_m2m_dev *m2m_dev;	/* shared dispatch across both nodes */
+ 	struct mutex vdev_lock;	/* serialises ioctls and queue state */
+ 
+ 	/* Descriptor ring, written by the CPU and read by the engine. */
+@@ -636,12 +662,25 @@ struct apr_dev {
+ 	size_t stats_size;
+ 
+ 	spinlock_t hw_lock;	/* protects the fields below */
+-	struct apr_ctx *active;	/* job in the engine, or NULL */
+-	u32 head;		/* next free ring offset */
++	struct apr_job jobs[APR_MAX_INFLIGHT];
++	unsigned int job_first;	/* oldest in-flight slot */
++	unsigned int njobs;	/* jobs currently in the ring */
++	unsigned int nencodes;	/* encode jobs in the ring (0 or 1) */
++	struct apr_ctx *held;	/* m2m job held until ring has room */
++	u32 head;		/* producer ring pointer (with generation) */
++	u32 done;		/* oldest unretired ring pointer */
++	u16 next_id;		/* next non-zero 16-bit decode job id */
+ 	bool ring_ready;	/* engine registers programmed since power-up */
++	bool hung;		/* inconsistent status; awaiting reset */
++	bool resetting;		/* watchdog holds the engine in reset */
+ 	bool broken;		/* timed out with no way to reset */
+-	unsigned long started;	/* jiffies at submission */
++	bool pm_held;		/* burst runtime PM ref currently held */
++	bool submitting;	/* device_run active across lock gap */
++	bool watchdog_armed;	/* watchdog timer armed while busy */
++	unsigned long progress;	/* jiffies of last ring progress */
+ 	struct delayed_work watchdog;
++	atomic_t outstanding;	/* jobs owned by hardware or retiring */
++	wait_queue_head_t idle_wq;
+ };
+ 
+ struct apr_ctx {
+@@ -654,6 +693,7 @@ struct apr_ctx {
+ 	const struct apr_fmt *raw;
+ 	enum apr_profile stream_profile;	/* fixed while OUTPUT streams */
+ 	u32 sequence;
++	atomic_t inflight;		/* jobs of this context in flight */
+ 	bool dec;			/* opened through the decoder node */
+ 	struct apr_frame_info info;	/* stream header CAPTURE follows */
+ 	bool have_info;			/* a header has been announced */
+@@ -747,6 +787,8 @@ static void apr_hw_init(struct apr_dev *apr)
+ 	/* Order the setup before any descriptor publication. */
+ 	wmb();
+ 	apr->head = 0;
++	apr->done = 0;
++	apr->next_id = 1;
+ 	apr->ring_ready = true;
+ }
+ 
+@@ -827,19 +869,22 @@ static void apr_fill_frame(struct apr_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 	};
+ }
+ 
+-static void apr_finish_job(struct apr_dev *apr, struct apr_ctx *ctx, int err)
++static void apr_complete_one(struct apr_dev *apr, const struct apr_job *job)
+ {
++	struct apr_ctx *ctx = job->ctx;
+ 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+-	struct vb2_v4l2_buffer *src, *dst;
++	struct vb2_v4l2_buffer *src = job->src;
++	struct vb2_v4l2_buffer *dst = job->dst;
++	int err = job->err;
+ 	u32 bytes = 0;
+ 
+-	src = v4l2_m2m_src_buf_remove(m2m);
+-	dst = v4l2_m2m_dst_buf_remove(m2m);
+ 	if (WARN_ON(!src || !dst))
+-		goto out;
++		return;
+ 
+ 	if (!err && ctx->dec) {
+-		bytes = ctx->dst_fmt.plane_fmt[0].sizeimage;
++		/* Ensure engine DMA writes are visible before returning dst. */
++		dma_rmb();
++		bytes = job->bytes;
+ 	} else if (!err) {
+ 		u8 *out = vb2_plane_vaddr(&dst->vb2_buf, 0);
+ 
+@@ -852,9 +897,9 @@ static void apr_finish_job(struct apr_dev *apr, struct apr_ctx *ctx, int err)
+ 	}
+ 	vb2_set_plane_payload(&dst->vb2_buf, 0, err ? 0 : bytes);
+ 	v4l2_m2m_buf_copy_metadata(src, dst);
+-	dst->sequence = ctx->sequence++;
++	dst->sequence = job->sequence;
+ 	dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
+-	if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
++	if (job->is_last) {
+ 		static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+ 
+ 		dst->flags |= V4L2_BUF_FLAG_LAST;
+@@ -863,94 +908,252 @@ static void apr_finish_job(struct apr_dev *apr, struct apr_ctx *ctx, int err)
+ 	}
+ 	v4l2_m2m_buf_done(src, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+ 	v4l2_m2m_buf_done(dst, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+-out:
+-	pm_runtime_mark_last_busy(apr->dev);
+-	pm_runtime_put_autosuspend(apr->dev);
++}
++
++static void apr_retire_jobs(struct apr_dev *apr, const struct apr_job *jobs,
++			    unsigned int n, bool put_pm, struct apr_ctx *held)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++) {
++		apr_complete_one(apr, &jobs[i]);
++		atomic_dec(&jobs[i].ctx->inflight);
++		atomic_dec(&apr->outstanding);
++	}
++	if (n)
++		wake_up_all(&apr->idle_wq);
++	if (put_pm) {
++		pm_runtime_mark_last_busy(apr->dev);
++		pm_runtime_put_autosuspend(apr->dev);
++	}
++	if (held)
++		v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
++}
++
++/*
++ * Fail a job before its descriptor enters the ring. Earlier jobs of the same
++ * context drain first so completion order and EOS/LAST flags are preserved.
++ */
++static void apr_fail_unsubmitted(struct apr_dev *apr, struct apr_ctx *ctx,
++				 int err, bool clear_submitting)
++{
++	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
++	struct apr_job job = {
++		.ctx = ctx,
++		.err = err,
++	};
++	unsigned long flags;
++	bool put_pm = false;
++
++	wait_event(apr->idle_wq, !atomic_read(&ctx->inflight));
++	spin_lock_irqsave(&apr->hw_lock, flags);
++	job.src = v4l2_m2m_src_buf_remove(m2m);
++	job.dst = v4l2_m2m_dst_buf_remove(m2m);
++	job.sequence = ctx->sequence++;
++	if (job.src)
++		job.is_last = v4l2_m2m_is_last_draining_src_buf(m2m, job.src);
++	if (clear_submitting)
++		apr->submitting = false;
++	if (apr->pm_held && !apr->njobs && !apr->submitting && !apr->hung) {
++		apr->pm_held = false;
++		put_pm = true;
++	}
++	spin_unlock_irqrestore(&apr->hw_lock, flags);
++
++	apr_complete_one(apr, &job);
++	if (put_pm) {
++		pm_runtime_mark_last_busy(apr->dev);
++		pm_runtime_put_autosuspend(apr->dev);
++	}
+ 	v4l2_m2m_job_finish(apr->m2m_dev, m2m);
+ }
+ 
++static void apr_set_hung(struct apr_dev *apr)
++{
++	apr->hung = true;
++	apr_write(apr, APR_REG_IRQ_ENABLE, 0);
++}
++
+ /*
+- * Claim the active job if the engine has finished it. Returns the context to
+- * finish, or NULL. Called with hw_lock held.
++ * Claim completed jobs from the ring in FIFO order. Decode descriptors carry
++ * a 16-bit job id in DD_CMD_FID and retire once ST1[31:16] reports that id
++ * finished (RING_TAIL advances on descriptor fetch, not frame completion).
++ * Encode descriptors carry no job id, run alone in the ring, and retire on
++ * DONE once RING_TAIL has passed them. Called with hw_lock held.
+  */
+-static struct apr_ctx *apr_take_done(struct apr_dev *apr, int *err)
++static bool apr_take_done(struct apr_dev *apr, struct apr_job *out,
++			  unsigned int *n, bool *put_pm)
+ {
+-	struct apr_ctx *ctx = apr->active;
++	u32 ring_bytes = apr->variant->ring_bytes;
+ 	u32 status, tail;
++	enum apr_done_id state;
++	unsigned int i;
++	u16 done_id;
+ 
+-	if (!ctx)
+-		return NULL;
++	*n = 0;
++	*put_pm = false;
++	if (apr->hung)
++		return false;
+ 	status = apr_read(apr, APR_REG_IRQ_STATUS);
+-	if (!status)
+-		return NULL;
++	if (!(status & (APR_IRQ_DONE | APR_IRQ_ERROR)))
++		return false;
++	if (unlikely(status & APR_IRQ_ERROR)) {
++		dev_err_ratelimited(apr->dev,
++				    "job failed: irq %#x head %#x done %#x jobs %u st %#x/%#x\n",
++				    status, apr->head, apr->done, apr->njobs,
++				    apr_read(apr, APR_REG_ST0),
++				    apr_read(apr, APR_REG_ST1));
++		for (i = 0; i < apr->njobs; i++) {
++			struct apr_job *job = &apr->jobs[(apr->job_first + i) %
++							 APR_MAX_INFLIGHT];
++
++			if (!job->err)
++				job->err = -EIO;
++		}
++	}
+ 	apr_write(apr, APR_REG_IRQ_STATUS, status);
++	/* The tail read flushes the posted W1C before buffers are released. */
+ 	tail = apr_read(apr, APR_REG_RING_TAIL) & APR_RING_PTR_MASK;
+-	*err = 0;
+-	if (status != APR_IRQ_DONE || tail != apr->head) {
++	if (!apr_ring_tail_valid(apr->done, tail, apr->head, ring_bytes)) {
++		dev_err_ratelimited(apr->dev, "tail %#x outside %#x..%#x\n",
++				    tail, apr->done, apr->head);
++		apr_set_hung(apr);
++		return true;
++	}
++	/* Read ST1 after W1C so any job finishing later raises DONE again. */
++	done_id = FIELD_GET(APR_ST1_DONE_ID, apr_read(apr, APR_REG_ST1));
++	state = apr_job_id_check(done_id, apr->next_id);
++	if (state == APR_DONE_ID_FUTURE && apr->njobs > apr->nencodes) {
+ 		dev_err_ratelimited(apr->dev,
+-				    "job failed: status %#x tail %#x head %#x st %#x/%#x\n",
+-				    status, tail, apr->head,
+-				    apr_read(apr, APR_REG_ST0), apr_read(apr, APR_REG_ST1));
+-		*err = -EIO;
++				    "finished id %#x not issued yet, next %#x\n",
++				    done_id, apr->next_id);
++		apr_set_hung(apr);
++		return true;
+ 	}
+-	apr->active = NULL;
++	while (apr->njobs) {
++		struct apr_job *job = &apr->jobs[apr->job_first];
++
++		if (job->ctx->dec ?
++		    state != APR_DONE_ID_ISSUED ||
++		    !apr_job_id_done(done_id, job->id) :
++		    !apr_ring_passed(apr->done, job->end, tail, ring_bytes))
++			break;
++		out[(*n)++] = *job;
++		apr->done = job->end;
++		apr->job_first = (apr->job_first + 1) % APR_MAX_INFLIGHT;
++		apr->njobs--;
++		if (!job->ctx->dec)
++			apr->nencodes--;
++	}
++	if (*n)
++		apr->progress = jiffies;
++	if (apr->pm_held && !apr->njobs && !apr->submitting && !apr->hung) {
++		apr->pm_held = false;
++		*put_pm = true;
++	}
++	return true;
++}
++
++static struct apr_ctx *apr_take_held(struct apr_dev *apr)
++{
++	struct apr_ctx *ctx = apr->held;
++
++	if (!ctx || apr_jobs_full(apr->njobs, apr->nencodes, apr_decode_depth()))
++		return NULL;
++	apr->held = NULL;
+ 	return ctx;
+ }
+ 
+ static irqreturn_t apr_irq(int irq, void *data)
+ {
+ 	struct apr_dev *apr = data;
+-	struct apr_ctx *ctx;
+-	int err = 0;
++	struct apr_job done[APR_MAX_INFLIGHT];
++	struct apr_ctx *held = NULL;
++	unsigned int n = 0;
++	bool handled = false, put_pm = false, hung;
+ 
+ 	spin_lock(&apr->hw_lock);
+-	ctx = apr_take_done(apr, &err);
++	if (apr->ring_ready)
++		handled = apr_take_done(apr, done, &n, &put_pm) || apr->hung;
++	held = apr_take_held(apr);
++	hung = apr->hung;
+ 	spin_unlock(&apr->hw_lock);
+-	if (!ctx)
+-		return IRQ_NONE;
+-	cancel_delayed_work(&apr->watchdog);
+-	apr_finish_job(apr, ctx, err);
+-	return IRQ_HANDLED;
++	if (hung)
++		mod_delayed_work(system_wq, &apr->watchdog, 0);
++	if (n || put_pm || held)
++		apr_retire_jobs(apr, done, n, put_pm, held);
++	return handled ? IRQ_HANDLED : IRQ_NONE;
+ }
+ 
+ /*
+- * Backstop for a lost interrupt and for hangs. A hung engine is reset
+- * through its power domain and reprogrammed; without a reset line the
+- * device refuses further jobs rather than reuse memory it may still own.
++ * Backstop for a lost interrupt and for hangs. Armed once on idle->busy and
++ * self-rearms while jobs remain in flight, avoiding per-frame timer churn.
++ * A hung engine is reset through its power domain and reprogrammed; without
++ * a reset line the device refuses further jobs rather than reuse memory it
++ * may still own.
+  */
+ static void apr_watchdog(struct work_struct *work)
+ {
+ 	struct apr_dev *apr = container_of(work, struct apr_dev, watchdog.work);
+-	struct apr_ctx *ctx;
++	struct apr_job done[APR_MAX_INFLIGHT];
++	struct apr_ctx *held;
+ 	unsigned long flags;
+-	int err = 0;
++	unsigned int n = 0;
++	bool put_pm = false, rearm = false;
+ 
+ 	spin_lock_irqsave(&apr->hw_lock, flags);
+-	ctx = apr_take_done(apr, &err);
+-	if (ctx) {
++	if (!apr->njobs && !apr->hung) {
++		apr->watchdog_armed = false;
+ 		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		dev_warn_once(apr->dev, "completion found without an interrupt\n");
+-		apr_finish_job(apr, ctx, err);
+ 		return;
+ 	}
+-	ctx = apr->active;
+-	if (!ctx) {
++	if (!apr->hung && apr->ring_ready &&
++	    apr_take_done(apr, done, &n, &put_pm) && n)
++		dev_warn_once(apr->dev, "completion found without an interrupt\n");
++	if (!apr->hung && (!apr->njobs ||
++			   time_before(jiffies, apr->progress +
++				       msecs_to_jiffies(APR_TIMEOUT_MS)))) {
++		held = apr_take_held(apr);
++		if (apr->njobs)
++			rearm = true;
++		else
++			apr->watchdog_armed = false;
+ 		spin_unlock_irqrestore(&apr->hw_lock, flags);
++		if (n || put_pm || held)
++			apr_retire_jobs(apr, done, n, put_pm, held);
++		if (rearm)
++			schedule_delayed_work(&apr->watchdog,
++					      msecs_to_jiffies(APR_POLL_MS));
+ 		return;
+ 	}
+-	if (time_before(jiffies, apr->started + msecs_to_jiffies(APR_TIMEOUT_MS))) {
+-		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		schedule_delayed_work(&apr->watchdog, msecs_to_jiffies(APR_POLL_MS));
+-		return;
++	dev_err(apr->dev, "%s: head %#x done %#x tail %#x jobs %u st %#x/%#x\n",
++		apr->hung ? "ring state invalid" : "job timed out",
++		apr->head, apr->done, apr_read(apr, APR_REG_RING_TAIL),
++		apr->njobs, apr_read(apr, APR_REG_ST0),
++		apr_read(apr, APR_REG_ST1));
++	while (apr->njobs) {
++		struct apr_job *job = &apr->jobs[apr->job_first];
++
++		done[n] = *job;
++		if (!done[n].err)
++			done[n].err = -ETIMEDOUT;
++		n++;
++		apr->job_first = (apr->job_first + 1) % APR_MAX_INFLIGHT;
++		apr->njobs--;
+ 	}
+-	dev_err(apr->dev, "job timed out: head %#x tail %#x st %#x/%#x\n",
+-		apr->head, apr_read(apr, APR_REG_RING_TAIL),
+-		apr_read(apr, APR_REG_ST0), apr_read(apr, APR_REG_ST1));
+-	apr->active = NULL;
++	apr->nencodes = 0;
++	apr->hung = false;
++	held = apr->held;
++	apr->held = NULL;
+ 	apr_write(apr, APR_REG_IRQ_ENABLE, 0);
+ 	apr_write(apr, APR_REG_MODE, APR_MODE_OFF);
+ 	apr->ring_ready = false;
+-	/* No new job can start until this one is finished below. */
++	apr->watchdog_armed = false;
++	apr->resetting = true;
++	if (apr->pm_held && !apr->submitting) {
++		apr->pm_held = false;
++		put_pm = true;
++	}
+ 	spin_unlock_irqrestore(&apr->hw_lock, flags);
+ 	if (!apr->reset || reset_control_reset(apr->reset)) {
+ 		dev_err(apr->dev, "engine cannot be reset, refusing further jobs\n");
+@@ -958,36 +1161,11 @@ static void apr_watchdog(struct work_struct *work)
+ 		apr->broken = true;
+ 		spin_unlock_irqrestore(&apr->hw_lock, flags);
+ 	}
+-	apr_finish_job(apr, ctx, -ETIMEDOUT);
+-}
+-
+-/*
+- * Reserve the next descriptor slot of @size bytes. Called with hw_lock held,
+- * engine idle. Returns the producer offset after the slot; the slot is the
+- * @size bytes before it.
+- */
+-static u32 apr_ring_reserve(struct apr_dev *apr, u32 size)
+-{
+-	bool restart;
+-	u32 next;
+-
+-	if (!apr->ring_ready)
+-		apr_hw_init(apr);
+-	next = apr_ring_advance(apr->head, size, apr->variant->ring_bytes, &restart);
+-	if (restart)
+-		apr_hw_init(apr);
+-	return next;
+-}
+-
+-/* Start the job whose descriptor ends at @next. Called with hw_lock held. */
+-static void apr_ring_publish(struct apr_dev *apr, struct apr_ctx *ctx, u32 next)
+-{
+-	apr->head = next;
+-	apr->active = ctx;
+-	apr->started = jiffies;
+-	/* Descriptor and buffers must be visible before the head moves. */
+-	dma_wmb();
+-	writel(apr->head, apr->regs + APR_REG_RING_HEAD);
++	spin_lock_irqsave(&apr->hw_lock, flags);
++	apr->resetting = false;
++	spin_unlock_irqrestore(&apr->hw_lock, flags);
++	apr_retire_jobs(apr, done, n, put_pm, held);
++	wake_up_all(&apr->idle_wq);
+ }
+ 
+ /*
+@@ -1020,105 +1198,185 @@ static int apr_dec_fill_frame(struct apr_ctx *ctx, struct vb2_v4l2_buffer *src,
+ 		.input = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0),
+ 		.luma = out,
+ 		.chroma = out + l.chroma_offset,
+-		.fid = ctx->sequence,
+ 		.interlaced = fi->interlace != 0,
+ 	};
+ 	return 0;
+ }
+ 
+-static void apr_dec_run(struct apr_ctx *ctx)
++static int apr_acquire_burst_pm(struct apr_dev *apr)
+ {
+-	struct apr_dev *apr = ctx->apr;
+-	struct vb2_v4l2_buffer *src, *dst;
+-	struct apr_dec_frame f;
+ 	unsigned long flags;
+-	u32 next;
++	bool need_pm;
+ 	int ret;
+ 
+-	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+-	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	spin_lock_irqsave(&apr->hw_lock, flags);
++	apr->submitting = true;
++	need_pm = !apr->pm_held;
++	spin_unlock_irqrestore(&apr->hw_lock, flags);
++
++	if (!need_pm)
++		return 0;
+ 
+ 	ret = pm_runtime_resume_and_get(apr->dev);
+-	if (ret < 0) {
+-		pm_runtime_get_noresume(apr->dev);
+-		apr_finish_job(apr, ctx, ret);
+-		return;
+-	}
+-	ret = apr_dec_fill_frame(ctx, src, dst, &f);
+-	if (ret) {
+-		apr_finish_job(apr, ctx, ret);
+-		return;
+-	}
++	if (ret < 0)
++		return ret;
+ 
+ 	spin_lock_irqsave(&apr->hw_lock, flags);
+-	if (apr->broken) {
+-		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		apr_finish_job(apr, ctx, -EIO);
+-		return;
+-	}
+-	next = apr_ring_reserve(apr, APR_DEC_DESC_BYTES);
+-	ret = apr_build_decode_desc(&f, apr->ring + next - APR_DEC_DESC_BYTES);
+-	if (ret) {
+-		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		apr_finish_job(apr, ctx, ret);
+-		return;
+-	}
+-	apr_ring_publish(apr, ctx, next);
++	apr->pm_held = true;
+ 	spin_unlock_irqrestore(&apr->hw_lock, flags);
+-	schedule_delayed_work(&apr->watchdog, msecs_to_jiffies(APR_POLL_MS));
++	return 0;
+ }
+ 
+ static void apr_device_run(void *priv)
+ {
+ 	struct apr_ctx *ctx = priv;
+ 	struct apr_dev *apr = ctx->apr;
++	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
++	u32 ring_bytes = apr->variant->ring_bytes;
+ 	struct vb2_v4l2_buffer *src, *dst;
++	struct apr_dec_frame df;
+ 	struct apr_frame f;
++	struct apr_job *job;
++	u8 desc[APR_DESC_BYTES];
+ 	unsigned long flags;
+-	u32 size, next;
++	u32 desc_bytes;
++	bool hold, arm_wd = false;
+ 	void *out;
+ 	int ret;
+ 
+-	if (ctx->dec) {
+-		apr_dec_run(ctx);
++	src = v4l2_m2m_next_src_buf(m2m);
++	dst = v4l2_m2m_next_dst_buf(m2m);
++	if (WARN_ON(!src || !dst)) {
++		v4l2_m2m_job_finish(apr->m2m_dev, m2m);
+ 		return;
+ 	}
+ 
+-	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+-	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+-
+-	ret = pm_runtime_resume_and_get(apr->dev);
+-	if (ret < 0) {
+-		pm_runtime_get_noresume(apr->dev);
+-		apr_finish_job(apr, ctx, ret);
++	if (ctx->dec) {
++		ret = apr_dec_fill_frame(ctx, src, dst, &df);
++		desc_bytes = APR_DEC_DESC_BYTES;
++	} else {
++		apr_fill_frame(ctx, src, dst, &f);
++		desc_bytes = apr->variant->desc_bytes;
++		/* Mark output invalid so a frame the engine never wrote is caught. */
++		out = vb2_plane_vaddr(&dst->vb2_buf, 0);
++		if (!out) {
++			ret = -EINVAL;
++		} else {
++			memset(out, 0, 8);
++			ret = apr->variant->build_desc(&f, desc);
++		}
++	}
++	if (ret) {
++		apr_fail_unsubmitted(apr, ctx, ret, false);
+ 		return;
+ 	}
+-	apr_fill_frame(ctx, src, dst, &f);
+-	/* Mark the output invalid so a frame the engine never wrote is caught. */
+-	out = vb2_plane_vaddr(&dst->vb2_buf, 0);
+-	if (!out) {
+-		apr_finish_job(apr, ctx, -EINVAL);
++
++	ret = apr_acquire_burst_pm(apr);
++	if (ret < 0) {
++		apr_fail_unsubmitted(apr, ctx, ret, true);
+ 		return;
+ 	}
+-	memset(out, 0, 8);
+ 
+ 	spin_lock_irqsave(&apr->hw_lock, flags);
++	while (apr->hung || apr->resetting || (!ctx->dec && apr->njobs)) {
++		spin_unlock_irqrestore(&apr->hw_lock, flags);
++		wait_event(apr->idle_wq, !READ_ONCE(apr->hung) &&
++			   !READ_ONCE(apr->resetting) &&
++			   (ctx->dec || !READ_ONCE(apr->njobs)));
++		spin_lock_irqsave(&apr->hw_lock, flags);
++	}
+ 	if (apr->broken) {
+ 		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		apr_finish_job(apr, ctx, -EIO);
++		apr_fail_unsubmitted(apr, ctx, -EIO, true);
+ 		return;
+ 	}
+-	size = apr->variant->desc_bytes;
+-	next = apr_ring_reserve(apr, size);
+-	ret = apr->variant->build_desc(&f, apr->ring + next - size);
+-	if (ret) {
++	if (!apr->ring_ready && !WARN_ON(apr->njobs))
++		apr_hw_init(apr);
++	if (WARN_ON(apr_jobs_full(apr->njobs, apr->nencodes,
++				  apr_decode_depth()) ||
++		    apr_ring_free(apr->done, apr->head, ring_bytes) <=
++		    desc_bytes)) {
+ 		spin_unlock_irqrestore(&apr->hw_lock, flags);
+-		apr_finish_job(apr, ctx, ret);
++		apr_fail_unsubmitted(apr, ctx, -EBUSY, true);
+ 		return;
+ 	}
+-	apr_ring_publish(apr, ctx, next);
++	if (ctx->dec) {
++		df.fid = apr->next_id;
++		ret = apr_build_decode_desc(&df, desc);
++		if (ret) {
++			spin_unlock_irqrestore(&apr->hw_lock, flags);
++			apr_fail_unsubmitted(apr, ctx, ret, true);
++			return;
++		}
++	}
++	/*
++	 * With the ring empty the engine is idle, so any DONE/ERROR still
++	 * latched belongs to an already-retired job. Clear it before the
++	 * head write below so a lone encode cannot retire prematurely.
++	 */
++	if (!apr->njobs)
++		apr_write(apr, APR_REG_IRQ_STATUS, APR_IRQ_DONE | APR_IRQ_ERROR);
++	apr_ring_write(apr->ring, ring_bytes, apr->head, desc, desc_bytes);
++	apr->head = apr_ring_advance(apr->head, desc_bytes, ring_bytes);
++	job = &apr->jobs[(apr->job_first + apr->njobs) % APR_MAX_INFLIGHT];
++	src = v4l2_m2m_src_buf_remove(m2m);
++	dst = v4l2_m2m_dst_buf_remove(m2m);
++	*job = (struct apr_job){
++		.ctx = ctx,
++		.src = src,
++		.dst = dst,
++		.end = apr->head,
++		.sequence = ctx->sequence++,
++		.bytes = ctx->dst_fmt.plane_fmt[0].sizeimage,
++		.id = ctx->dec ? apr->next_id : 0,
++		.is_last = src ? v4l2_m2m_is_last_draining_src_buf(m2m, src) :
++				 false,
++	};
++	if (!apr->njobs)
++		apr->progress = jiffies;
++	apr->njobs++;
++	if (!ctx->dec)
++		apr->nencodes++;
++	else
++		apr->next_id = apr_next_job_id(apr->next_id);
++	atomic_inc(&ctx->inflight);
++	atomic_inc(&apr->outstanding);
++	/* Descriptor and buffers must be visible before the head moves. */
++	dma_wmb();
++	writel(apr->head, apr->regs + APR_REG_RING_HEAD);
++	hold = apr_jobs_full(apr->njobs, apr->nencodes, apr_decode_depth());
++	if (hold)
++		apr->held = ctx;
++	apr->submitting = false;
++	if (!apr->watchdog_armed) {
++		apr->watchdog_armed = true;
++		arm_wd = true;
++	}
++	spin_unlock_irqrestore(&apr->hw_lock, flags);
++
++	if (arm_wd)
++		schedule_delayed_work(&apr->watchdog,
++				      msecs_to_jiffies(APR_POLL_MS));
++	if (!hold)
++		v4l2_m2m_job_finish(apr->m2m_dev, m2m);
++}
++
++static void apr_job_abort(void *priv)
++{
++	struct apr_ctx *ctx = priv;
++	struct apr_dev *apr = ctx->apr;
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&apr->hw_lock, flags);
++	for (i = 0; i < apr->njobs; i++) {
++		struct apr_job *job = &apr->jobs[(apr->job_first + i) %
++						 APR_MAX_INFLIGHT];
++
++		if (job->ctx == ctx)
++			job->err = -ECANCELED;
++	}
+ 	spin_unlock_irqrestore(&apr->hw_lock, flags);
+-	schedule_delayed_work(&apr->watchdog, msecs_to_jiffies(APR_POLL_MS));
+ }
+ 
+ /*
+@@ -1149,6 +1407,7 @@ static int apr_job_ready(void *priv)
+ static const struct v4l2_m2m_ops apr_m2m_ops = {
+ 	.device_run = apr_device_run,
+ 	.job_ready = apr_job_ready,
++	.job_abort = apr_job_abort,
+ };
+ 
+ /* ---- formats ----------------------------------------------------------- */
+@@ -1324,6 +1583,17 @@ static int apr_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subsc
+ 	return v4l2_ctrl_subscribe_event(fh, sub);
+ }
+ 
++static int apr_encoder_cmd(struct file *file, void *priv,
++			   struct v4l2_encoder_cmd *ec)
++{
++	struct apr_ctx *ctx = apr_file_to_ctx(file);
++
++	if (ec->cmd == V4L2_ENC_CMD_STOP &&
++	    !v4l2_m2m_last_src_buf(ctx->fh.m2m_ctx))
++		wait_event(ctx->apr->idle_wq, !atomic_read(&ctx->inflight));
++	return v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
++}
++
+ static const struct v4l2_ioctl_ops apr_ioctl_ops = {
+ 	.vidioc_querycap = apr_querycap,
+ 	.vidioc_enum_fmt_vid_out = apr_enum_fmt_out,
+@@ -1347,7 +1617,7 @@ static const struct v4l2_ioctl_ops apr_ioctl_ops = {
+ 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+ 
+ 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+-	.vidioc_encoder_cmd = v4l2_m2m_ioctl_encoder_cmd,
++	.vidioc_encoder_cmd = apr_encoder_cmd,
+ 
+ 	.vidioc_subscribe_event = apr_subscribe_event,
+ 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+@@ -1567,6 +1837,17 @@ static int apr_dec_subscribe_event(struct v4l2_fh *fh,
+ 	}
+ }
+ 
++static int apr_dec_decoder_cmd(struct file *file, void *priv,
++			       struct v4l2_decoder_cmd *dc)
++{
++	struct apr_ctx *ctx = apr_file_to_ctx(file);
++
++	if (dc->cmd == V4L2_DEC_CMD_STOP &&
++	    !v4l2_m2m_last_src_buf(ctx->fh.m2m_ctx))
++		wait_event(ctx->apr->idle_wq, !atomic_read(&ctx->inflight));
++	return v4l2_m2m_ioctl_decoder_cmd(file, priv, dc);
++}
++
+ static const struct v4l2_ioctl_ops apr_dec_ioctl_ops = {
+ 	.vidioc_querycap = apr_dec_querycap,
+ 	.vidioc_enum_fmt_vid_out = apr_dec_enum_fmt_out,
+@@ -1591,7 +1872,7 @@ static const struct v4l2_ioctl_ops apr_dec_ioctl_ops = {
+ 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+ 
+ 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_decoder_cmd,
++	.vidioc_decoder_cmd = apr_dec_decoder_cmd,
+ 
+ 	.vidioc_subscribe_event = apr_dec_subscribe_event,
+ 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+@@ -1680,6 +1961,7 @@ static void apr_stop_streaming(struct vb2_queue *q)
+ 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct vb2_v4l2_buffer *vbuf;
+ 
++	wait_event(ctx->apr->idle_wq, !atomic_read(&ctx->inflight));
+ 	for (;;) {
+ 		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ?
+ 			v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
+@@ -1909,8 +2191,15 @@ static int apr_runtime_resume(struct device *dev)
+ static int apr_suspend(struct device *dev)
+ {
+ 	struct apr_dev *apr = dev_get_drvdata(dev);
++	unsigned long flags;
+ 
+ 	v4l2_m2m_suspend(apr->m2m_dev);
++	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding) &&
++		   !READ_ONCE(apr->hung) && !READ_ONCE(apr->resetting));
++	cancel_delayed_work_sync(&apr->watchdog);
++	spin_lock_irqsave(&apr->hw_lock, flags);
++	apr->watchdog_armed = false;
++	spin_unlock_irqrestore(&apr->hw_lock, flags);
+ 	return pm_runtime_force_suspend(dev);
+ }
+ 
+@@ -2024,6 +2313,7 @@ static int apr_probe(struct platform_device *pdev)
+ 	mutex_init(&apr->vdev_lock);
+ 	spin_lock_init(&apr->hw_lock);
+ 	INIT_DELAYED_WORK(&apr->watchdog, apr_watchdog);
++	init_waitqueue_head(&apr->idle_wq);
+ 	platform_set_drvdata(pdev, apr);
+ 
+ 	for (i = 0; i < apr->variant->num_regs; i++) {
+diff --git a/drivers/media/platform/apple/prores/apple-prores-test.c b/drivers/media/platform/apple/prores/apple-prores-test.c
+index 43b8ae67d..f4422d723 100644
+--- a/drivers/media/platform/apple/prores/apple-prores-test.c
++++ b/drivers/media/platform/apple/prores/apple-prores-test.c
+@@ -693,91 +693,159 @@ static void apr_test_frame_header(struct kunit *test)
+ }
+ 
+ /*
+- * Patch 0003 must not move one encode byte. The rule before it (restart when
+- * head + 0x180 passes the ring end, slot at head, head += 0x180) and
+- * apr_ring_advance() place 700 real encode descriptors into two ring images;
+- * the images, the head writes and the restarts must all match.
++ * Circular descriptor placement: writing encode descriptors across the end of
++ * the ring wraps cleanly without restarting the engine, toggling BIT(24) once
++ * per lap and splitting the straddling descriptor across the ring boundary.
+  */
+ static void apr_test_ring_encode_same(struct kunit *test)
+ {
+-	u8 *old_ring = kunit_kzalloc(test, APR_RING_BYTES, GFP_KERNEL);
+-	u8 *new_ring = kunit_kzalloc(test, APR_RING_BYTES, GFP_KERNEL);
+-	u32 old_head = 0, new_head = 0;
+-	unsigned int i, restarts = 0;
++	u8 *ring = kunit_kzalloc(test, APR_RING_BYTES, GFP_KERNEL);
++	u8 desc[APR_DESC_BYTES];
++	u32 head = 0;
++	unsigned int i, wraps = 0;
+ 
+-	KUNIT_ASSERT_NOT_NULL(test, old_ring);
+-	KUNIT_ASSERT_NOT_NULL(test, new_ring);
++	KUNIT_ASSERT_NOT_NULL(test, ring);
+ 	for (i = 0; i < 700; i++) {
+ 		struct apr_frame f = apr_test_frame();
+ 		int (*build)(const struct apr_frame *, u8 *) =
+ 			i & 1 ? apr_build_desc_v0 : apr_build_desc;
+-		bool old_restart, restart;
++		u32 next, off, first;
+ 
+ 		f.luma += (u64)i << 24;
+ 		f.chroma += (u64)i << 24;
+ 		f.output += (u64)i << 24;
+-		old_restart = old_head + APR_DESC_BYTES > APR_RING_BYTES;
+-		if (old_restart)
+-			old_head = 0;
+-		KUNIT_ASSERT_EQ(test, build(&f, old_ring + old_head), 0);
+-		old_head += APR_DESC_BYTES;
+-
+-		new_head = apr_ring_advance(new_head, APR_DESC_BYTES,
+-					    APR_RING_BYTES, &restart);
+-		KUNIT_ASSERT_EQ(test, build(&f, new_ring + new_head - APR_DESC_BYTES), 0);
+-		KUNIT_EXPECT_EQ(test, restart, old_restart);
+-		KUNIT_EXPECT_EQ(test, new_head, old_head);
+-		restarts += restart;
++		KUNIT_ASSERT_EQ(test, build(&f, desc), 0);
++
++		apr_ring_write(ring, APR_RING_BYTES, head, desc, APR_DESC_BYTES);
++		off = head & APR_RING_OFFSET_MASK;
++		first = min_t(u32, APR_DESC_BYTES, APR_RING_BYTES - off);
++		KUNIT_EXPECT_EQ(test, memcmp(ring + off, desc, first), 0);
++		if (first < APR_DESC_BYTES)
++			KUNIT_EXPECT_EQ(test, memcmp(ring, desc + first,
++						     APR_DESC_BYTES - first), 0);
++
++		next = apr_ring_advance(head, APR_DESC_BYTES, APR_RING_BYTES);
++		if ((next ^ head) & APR_RING_GENERATION)
++			wraps++;
++		KUNIT_EXPECT_EQ(test, apr_ring_distance(head, next, APR_RING_BYTES),
++				APR_DESC_BYTES);
++		head = next;
+ 	}
+-	/* 341 slots of 0x180 fit in 128 KiB: jobs 341 and 682 restart. */
+-	KUNIT_EXPECT_EQ(test, restarts, 2);
+-	KUNIT_EXPECT_EQ(test, memcmp(old_ring, new_ring, APR_RING_BYTES), 0);
++	/* 700 * 0x180 = 268800 bytes across a 128 KiB ring wraps twice. */
++	KUNIT_EXPECT_EQ(test, wraps, 2);
+ }
+ 
+-/* Decode (0x100) and encode (0x180) slots share one ring. */
++/* Decode (0x100) and encode (0x180) slots share one circular ring. */
+ static void apr_test_ring_mixed(struct kunit *test)
+ {
+ 	static const u32 sizes[] = {
+ 		APR_DEC_DESC_BYTES, APR_DESC_BYTES, APR_DEC_DESC_BYTES,
+ 		APR_DEC_DESC_BYTES, APR_DESC_BYTES,
+ 	};
+-	unsigned int i, restarts = 0;
++	unsigned int i, wraps = 0;
+ 	u32 head, next;
+-	bool restart;
+ 
+-	head = apr_ring_advance(0, APR_DEC_DESC_BYTES, APR_RING_BYTES, &restart);
++	head = apr_ring_advance(0, APR_DEC_DESC_BYTES, APR_RING_BYTES);
+ 	KUNIT_EXPECT_EQ(test, head, 0x100);
+-	KUNIT_EXPECT_FALSE(test, restart);
+-	head = apr_ring_advance(head, APR_DESC_BYTES, APR_RING_BYTES, &restart);
++	head = apr_ring_advance(head, APR_DESC_BYTES, APR_RING_BYTES);
+ 	KUNIT_EXPECT_EQ(test, head, 0x280);
+-	head = apr_ring_advance(head, APR_DEC_DESC_BYTES, APR_RING_BYTES, &restart);
++	head = apr_ring_advance(head, APR_DEC_DESC_BYTES, APR_RING_BYTES);
+ 	KUNIT_EXPECT_EQ(test, head, 0x380);
+-	/* Reaching the end exactly restarts; one slot short does not. */
++
++	/* Reaching the end exactly flips the generation bit to offset 0. */
+ 	KUNIT_EXPECT_EQ(test, apr_ring_advance(APR_RING_BYTES - 0x200, 0x100,
+-					       APR_RING_BYTES, &restart),
++					       APR_RING_BYTES),
+ 			APR_RING_BYTES - 0x100);
+-	KUNIT_EXPECT_FALSE(test, restart);
+ 	KUNIT_EXPECT_EQ(test, apr_ring_advance(APR_RING_BYTES - 0x100, 0x100,
+-					       APR_RING_BYTES, &restart), 0x100);
+-	KUNIT_EXPECT_TRUE(test, restart);
++					       APR_RING_BYTES),
++			APR_RING_GENERATION);
+ 	KUNIT_EXPECT_EQ(test, apr_ring_advance(APR_RING_BYTES - 0x100, 0x180,
+-					       APR_RING_BYTES, &restart), 0x180);
+-	KUNIT_EXPECT_TRUE(test, restart);
++					       APR_RING_BYTES),
++			APR_RING_GENERATION | 0x80);
++	KUNIT_EXPECT_EQ(test, apr_ring_advance(APR_RING_GENERATION | (APR_RING_BYTES - 0x100),
++					       0x100, APR_RING_BYTES), 0);
+ 
+ 	head = 0;
+ 	for (i = 0; i < 5000; i++) {
+ 		u32 size = sizes[i % ARRAY_SIZE(sizes)];
+ 
+-		next = apr_ring_advance(head, size, APR_RING_BYTES, &restart);
+-		KUNIT_EXPECT_EQ(test, restart, head + size >= APR_RING_BYTES);
+-		KUNIT_EXPECT_EQ(test, next % 128, 0);
+-		KUNIT_EXPECT_LT(test, next, APR_RING_BYTES);
++		next = apr_ring_advance(head, size, APR_RING_BYTES);
++		KUNIT_EXPECT_EQ(test, (next & APR_RING_OFFSET_MASK) % 128, 0);
++		KUNIT_EXPECT_LT(test, next & APR_RING_OFFSET_MASK, APR_RING_BYTES);
+ 		KUNIT_EXPECT_EQ(test, next & ~APR_RING_PTR_MASK, 0);
+-		restarts += restart;
++		KUNIT_EXPECT_EQ(test, apr_ring_distance(head, next, APR_RING_BYTES), size);
++		if ((next ^ head) & APR_RING_GENERATION)
++			wraps++;
+ 		head = next;
+ 	}
+-	/* 5000 jobs, 0x500 bytes per 5: 1280000 bytes, so at least 9 restarts. */
+-	KUNIT_EXPECT_GE(test, restarts, 9);
++	/* 5000 jobs, 0x500 bytes per 5: 1280000 bytes, so 9 full wraps. */
++	KUNIT_EXPECT_GE(test, wraps, 9);
++}
++
++/* Pipelined ring accounting, wraparound pass/tail checks, and 16-bit job ids. */
++static void apr_test_ring_pipeline_and_ids(struct kunit *test)
++{
++	u32 done = APR_RING_BYTES - 0x180;
++	u32 j1_end = apr_ring_advance(done, APR_DEC_DESC_BYTES, APR_RING_BYTES);
++	u32 j2_end = apr_ring_advance(j1_end, APR_DEC_DESC_BYTES, APR_RING_BYTES);
++	u32 j3_end = apr_ring_advance(j2_end, APR_DEC_DESC_BYTES, APR_RING_BYTES);
++
++	KUNIT_EXPECT_EQ(test, apr_ring_distance(done, j3_end, APR_RING_BYTES),
++			3 * APR_DEC_DESC_BYTES);
++	KUNIT_EXPECT_EQ(test, apr_ring_free(done, j3_end, APR_RING_BYTES),
++			APR_RING_BYTES - 3 * APR_DEC_DESC_BYTES);
++	KUNIT_EXPECT_EQ(test, apr_ring_free(done, done, APR_RING_BYTES),
++			APR_RING_BYTES);
++	KUNIT_EXPECT_EQ(test, apr_ring_free(done, done ^ APR_RING_GENERATION,
++					    APR_RING_BYTES), 0);
++
++	/* Tail validity and pass checks across the generation-bit boundary. */
++	KUNIT_EXPECT_TRUE(test, apr_ring_tail_valid(done, done, j3_end, APR_RING_BYTES));
++	KUNIT_EXPECT_TRUE(test, apr_ring_tail_valid(done, j1_end, j3_end, APR_RING_BYTES));
++	KUNIT_EXPECT_TRUE(test, apr_ring_tail_valid(done, j3_end, j3_end, APR_RING_BYTES));
++	KUNIT_EXPECT_FALSE(test, apr_ring_tail_valid(done, j3_end + 0x100, j3_end,
++						     APR_RING_BYTES));
++	KUNIT_EXPECT_FALSE(test, apr_ring_tail_valid(done, done - 0x100, j3_end,
++						     APR_RING_BYTES));
++
++	KUNIT_EXPECT_FALSE(test, apr_ring_passed(done, j1_end, done, APR_RING_BYTES));
++	KUNIT_EXPECT_TRUE(test, apr_ring_passed(done, j1_end, j1_end, APR_RING_BYTES));
++	KUNIT_EXPECT_TRUE(test, apr_ring_passed(done, j1_end, j2_end, APR_RING_BYTES));
++	KUNIT_EXPECT_FALSE(test, apr_ring_passed(done, j2_end, j1_end, APR_RING_BYTES));
++	KUNIT_EXPECT_TRUE(test, apr_ring_passed(done, j2_end, j3_end, APR_RING_BYTES));
++
++	/* 16-bit non-zero job id sequencing and wraparound across 0xffff -> 1. */
++	KUNIT_EXPECT_EQ(test, apr_next_job_id(0), 1);
++	KUNIT_EXPECT_EQ(test, apr_next_job_id(1), 2);
++	KUNIT_EXPECT_EQ(test, apr_next_job_id(0xfffe), 0xffff);
++	KUNIT_EXPECT_EQ(test, apr_next_job_id(0xffff), 1);
++
++	KUNIT_EXPECT_FALSE(test, apr_job_id_done(0, 1));
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(1, 1));
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(5, 1));
++	KUNIT_EXPECT_FALSE(test, apr_job_id_done(5, 6));
++	/* Across 0xffff -> 1 wrap: done_id=2 has finished 0xfffe, 0xffff, 1, 2. */
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(2, 0xfffe));
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(2, 0xffff));
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(2, 1));
++	KUNIT_EXPECT_TRUE(test, apr_job_id_done(2, 2));
++	KUNIT_EXPECT_FALSE(test, apr_job_id_done(2, 3));
++	KUNIT_EXPECT_FALSE(test, apr_job_id_done(0xffff, 1));
++
++	/* Future-id detection against the next unissued id. */
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(0, 5), APR_DONE_ID_NONE);
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(4, 5), APR_DONE_ID_ISSUED);
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(5, 5), APR_DONE_ID_FUTURE);
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(6, 5), APR_DONE_ID_FUTURE);
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(0xffff, 1), APR_DONE_ID_ISSUED);
++	KUNIT_EXPECT_EQ(test, apr_job_id_check(1, 1), APR_DONE_ID_FUTURE);
++
++	/* Decode pipelines up to max_inflight; encode stays strictly lone. */
++	KUNIT_EXPECT_FALSE(test, apr_jobs_full(0, 0, 8));
++	KUNIT_EXPECT_FALSE(test, apr_jobs_full(7, 0, 8));
++	KUNIT_EXPECT_TRUE(test, apr_jobs_full(8, 0, 8));
++	KUNIT_EXPECT_TRUE(test, apr_jobs_full(1, 1, 8));
++	KUNIT_EXPECT_TRUE(test, apr_jobs_full(1, 0, 1));
+ }
+ 
+ /*
+@@ -942,6 +1010,7 @@ static struct kunit_case apr_test_cases[] = {
+ 	KUNIT_CASE(apr_test_frame_header),
+ 	KUNIT_CASE(apr_test_ring_encode_same),
+ 	KUNIT_CASE(apr_test_ring_mixed),
++	KUNIT_CASE(apr_test_ring_pipeline_and_ids),
+ 	KUNIT_CASE(apr_test_budgets),
+ 	KUNIT_CASE(apr_test_slices),
+ 	KUNIT_CASE(apr_test_output),
+diff --git a/drivers/media/platform/apple/prores/apple-prores.h b/drivers/media/platform/apple/prores/apple-prores.h
+index b25a8757d..4a5a830a2 100644
+--- a/drivers/media/platform/apple/prores/apple-prores.h
++++ b/drivers/media/platform/apple/prores/apple-prores.h
+@@ -29,12 +29,16 @@
+ #define APR_IRQ_ERROR		BIT(1)
+ #define APR_REG_ST0		0x0014
+ #define APR_REG_ST1		0x0018
++/* Job id of the last descriptor the engine has finished (decode command 31:16). */
++#define APR_ST1_DONE_ID		GENMASK(31, 16)
+ #define APR_REG_RING_SIZE	0x0100
+ #define APR_REG_RING_LO		0x0104
+ #define APR_REG_RING_HI		0x0108
+ #define APR_REG_RING_HEAD	0x010c
+ #define APR_REG_RING_TAIL	0x0110
+-#define APR_RING_PTR_MASK	GENMASK(23, 0)
++#define APR_RING_OFFSET_MASK	GENMASK(23, 0)
++#define APR_RING_GENERATION	BIT(24)
++#define APR_RING_PTR_MASK	GENMASK(24, 0)
+ /* One statistics area, given to two consumers; their capacity reads back. */
+ #define APR_REG_STATS0_LO	0x038c
+ #define APR_REG_STATS0_HI	0x0390
+@@ -52,6 +56,8 @@
+ 
+ #define APR_RING_BYTES		SZ_128K
+ #define APR_DESC_BYTES		0x180
++#define APR_MAX_INFLIGHT	8
++#define APR_ENCODE_MAX_INFLIGHT	1
+ 
+ #define APRI_T6041_FIRMWARE_NAME	"apple/prores-t6041-init.bin"
+ #define APRI_T6041_FIRMWARE_SIZE	2728
+@@ -212,8 +218,25 @@ int apr_dec_layout(const struct apr_frame_info *fi, enum apr_input out,
+ int apr_dec_cap_order(bool have_info, bool is444, unsigned int index);
+ bool apr_dec_needs_realloc(const struct apr_frame_info *cur,
+ 			   const struct apr_frame_info *fi);
++enum apr_done_id {
++	APR_DONE_ID_NONE,	/* nothing finished since reset */
++	APR_DONE_ID_ISSUED,	/* an id the driver issued */
++	APR_DONE_ID_FUTURE,	/* an id not issued yet: the ring is hung */
++};
++
+ int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
+-u32 apr_ring_advance(u32 head, u32 size, u32 ring_bytes, bool *restart);
++u32 apr_ring_advance(u32 ptr, u32 bytes, u32 ring_bytes);
++u32 apr_ring_distance(u32 from, u32 to, u32 ring_bytes);
++u32 apr_ring_free(u32 done, u32 head, u32 ring_bytes);
++bool apr_ring_passed(u32 done, u32 end, u32 tail, u32 ring_bytes);
++bool apr_ring_tail_valid(u32 done, u32 tail, u32 head, u32 ring_bytes);
++void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
++		    u32 desc_bytes);
++u16 apr_next_job_id(u16 id);
++bool apr_job_id_done(u16 done_id, u16 id);
++enum apr_done_id apr_job_id_check(u16 done_id, u16 next_id);
++bool apr_jobs_full(unsigned int jobs, unsigned int encodes,
++		   unsigned int max_inflight);
+ extern const struct apri_layout apri_t6041;
+ extern const struct apri_layout apri_t6050;
+ extern const struct apri_layout apri_t8132;

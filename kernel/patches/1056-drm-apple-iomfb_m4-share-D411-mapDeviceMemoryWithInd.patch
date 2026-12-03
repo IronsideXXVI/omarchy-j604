@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 20:47:17 -0600
+Subject: [PATCH 1056/1064] drm/apple: iomfb_m4: share D411
+ mapDeviceMemoryWithIndex across internal DCP
+
+Move D411 (mapDeviceMemoryWithIndex, 16 bytes in / 28 bytes out) out of
+the external-only callback shape and dispatch path into the shared
+dcp-m4-callback.h table and dcp_m4_runtime_map_reg() hook.
+
+When internal T8132 DCP firmware receives a D003 rt_bandwidth_setup_ap
+mailbox reply, it calls D411 with "VORP" and index 4 to map disp-4
+(0x382800000, size 0xbc000). Previously, dcp_m4_callback_shape() did not
+recognize method 411 for internal DCP instances (external == false),
+returning -EOPNOTSUPP (-95) and poisoning the internal display session.
+
+Add an apple-dcp-m4-callback KUnit suite covering D411 shape validation,
+internal-panel disp-4 mapping, undescribed/bad-magic refusal, absent hook
+rejection, and internal D003 bandwidth mailbox dispatch.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/Makefile               |   1 +
+ drivers/gpu/drm/apple/dcp-m4-callback-test.c | 183 +++++++++++++++++++
+ drivers/gpu/drm/apple/dcp-m4-callback.h      |  30 ++-
+ drivers/gpu/drm/apple/iomfb_m4.c             |  74 ++++----
+ 4 files changed, 247 insertions(+), 41 deletions(-)
+ create mode 100644 drivers/gpu/drm/apple/dcp-m4-callback-test.c
+
+diff --git a/drivers/gpu/drm/apple/Makefile b/drivers/gpu/drm/apple/Makefile
+index a86c6e07b..48d51d7a2 100644
+--- a/drivers/gpu/drm/apple/Makefile
++++ b/drivers/gpu/drm/apple/Makefile
+@@ -31,6 +31,7 @@ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_external_relink_test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_dropped_swap_test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-panel-edid-test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-panel-adt-test.o
++appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-m4-callback-test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-m4-edr-test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-m4-frame-test.o
+ appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-m4-xdr-test.o
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback-test.c b/drivers/gpu/drm/apple/dcp-m4-callback-test.c
+new file mode 100644
+index 000000000..d0e7b7f5d
+--- /dev/null
++++ b/drivers/gpu/drm/apple/dcp-m4-callback-test.c
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++
++/*
++ * KUnit tests for shared T8132 DCP firmware 26.6.2 callbacks
++ * (dcp-m4-callback.h), covering D003 rt_bandwidth_setup_ap and D411
++ * mapDeviceMemoryWithIndex on the internal-panel callback dispatch path.
++ */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "dcp-m4-callback.h"
++
++#if !IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
++const struct dcp_m4_profile *dcp_m4_pf = &dcp_m4_profile_j604;
++#endif
++
++#define DCP_M4_TEST_TAG(c0, c1, c2, c3) \
++	((u32)(c0) | ((u32)(c1) << 8) | ((u32)(c2) << 16) | ((u32)(c3) << 24))
++
++struct dcp_m4_cb_test_ctx {
++	bool external;
++	u64 bw_mailbox;
++	u64 disp4_start;
++	u64 disp4_size;
++	unsigned int map_calls;
++	u32 last_index;
++	u32 last_flags;
++};
++
++static int cb_test_bandwidth(void *cookie, void *output)
++{
++	struct dcp_m4_cb_test_ctx *ctx = cookie;
++	u8 *out = output;
++
++	if (!ctx->bw_mailbox) {
++		put_unaligned_le32(1, out + 0x38);
++		return 0;
++	}
++	put_unaligned_le64(ctx->bw_mailbox, out + 0x08);
++	put_unaligned_le32(8, out + 0x2c);
++	return 0;
++}
++
++static int cb_test_map_reg(void *cookie, u32 index, u32 flags, u64 *addr, u64 *size)
++{
++	struct dcp_m4_cb_test_ctx *ctx = cookie;
++
++	ctx->map_calls++;
++	ctx->last_index = index;
++	ctx->last_flags = flags;
++	if (index == 4 && ctx->disp4_size) {
++		*addr = ctx->disp4_start;
++		*size = ctx->disp4_size;
++		return 0;
++	}
++	return -ENOENT;
++}
++
++static void callback_d411_shape(struct kunit *test)
++{
++	u32 tag = DCP_M4_TEST_TAG('D', '4', '1', '1');
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_shape(tag, 0x10, 0x1c), 411);
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_shape(tag, 0x0c, 0x1c), -EMSGSIZE);
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_shape(tag, 0x10, 0x18), -EMSGSIZE);
++}
++
++static void callback_d411_internal_disp4(struct kunit *test)
++{
++	struct dcp_m4_cb_test_ctx ctx = {
++		.external = false,
++		.disp4_start = 0x382800000ULL,
++		.disp4_size = 0xbc000ULL,
++	};
++	const struct dcp_m4_callback_ops ops = {
++		.map_reg = cb_test_map_reg,
++	};
++	u32 tag = DCP_M4_TEST_TAG('D', '4', '1', '1');
++	u8 in[0x10] = { 0 };
++	u8 out[0x1c];
++
++	memcpy(in, "VORP", 4);
++	put_unaligned_le32(4, in + 4);
++	put_unaligned_le32(0x1, in + 8);
++	memset(out, 0xaa, sizeof(out));
++
++	KUNIT_ASSERT_FALSE(test, ctx.external);
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)), 0);
++	KUNIT_EXPECT_EQ(test, ctx.map_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx.last_index, 4U);
++	KUNIT_EXPECT_EQ(test, ctx.last_flags, 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out), 0x382800000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 8), 0x382800000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 16), 0xbc000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 24), 0U);
++}
++
++static void callback_d411_refusal_and_missing_hook(struct kunit *test)
++{
++	struct dcp_m4_cb_test_ctx ctx = {
++		.external = false,
++		.disp4_start = 0x382800000ULL,
++		.disp4_size = 0xbc000ULL,
++	};
++	const struct dcp_m4_callback_ops ops = {
++		.map_reg = cb_test_map_reg,
++	};
++	const struct dcp_m4_callback_ops no_map_ops = {};
++	u32 tag = DCP_M4_TEST_TAG('D', '4', '1', '1');
++	u8 in[0x10] = { 0 };
++	u8 out[0x1c];
++
++	/* Undescribed disp index gets status 1 and zeroed address/size. */
++	memcpy(in, "VORP", 4);
++	put_unaligned_le32(5, in + 4);
++	memset(out, 0x55, sizeof(out));
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)), 0);
++	KUNIT_EXPECT_EQ(test, ctx.map_calls, 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 8), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 16), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 24), 1U);
++
++	/* Non-VORP magic gets status 1 without invoking map_reg. */
++	memcpy(in, "NOPE", 4);
++	put_unaligned_le32(4, in + 4);
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)), 0);
++	KUNIT_EXPECT_EQ(test, ctx.map_calls, 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 24), 1U);
++
++	/* Absent map_reg hook fails rather than silently acknowledging. */
++	memcpy(in, "VORP", 4);
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&no_map_ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)),
++			-EOPNOTSUPP);
++}
++
++static void callback_d003_internal_bandwidth(struct kunit *test)
++{
++	struct dcp_m4_cb_test_ctx ctx = {
++		.external = false,
++		.bw_mailbox = 0x382820000ULL,
++	};
++	const struct dcp_m4_callback_ops ops = {
++		.bandwidth = cb_test_bandwidth,
++	};
++	const struct dcp_m4_callback_ops no_bw_ops = {};
++	u32 tag = DCP_M4_TEST_TAG('D', '0', '0', '3');
++	u8 in[4] = { 0 };
++	u8 out[60];
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 0x08), 0x382820000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 0x2c), 8U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 0x38), 0U);
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_callback_dispatch(&no_bw_ops, &ctx, tag, false,
++						       in, sizeof(in), out, sizeof(out)), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(out + 0x08), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(out + 0x38), 1U);
++}
++
++static struct kunit_case m4_callback_cases[] = {
++	KUNIT_CASE(callback_d411_shape),
++	KUNIT_CASE(callback_d411_internal_disp4),
++	KUNIT_CASE(callback_d411_refusal_and_missing_hook),
++	KUNIT_CASE(callback_d003_internal_bandwidth),
++	{}
++};
++
++static struct kunit_suite m4_callback_suite = {
++	.name = "apple-dcp-m4-callback",
++	.test_cases = m4_callback_cases,
++};
++
++kunit_test_suite(m4_callback_suite);
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback.h b/drivers/gpu/drm/apple/dcp-m4-callback.h
+index 7a6fb7385..2fa472734 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-callback.h
++++ b/drivers/gpu/drm/apple/dcp-m4-callback.h
+@@ -26,6 +26,12 @@ struct dcp_m4_callback_ops {
+ 	 * Absent: the optional service is declined (status 1).
+ 	 */
+ 	int (*bandwidth)(void *cookie, void *output);
++	/*
++	 * D411 mapDeviceMemoryWithIndex: resolve DT display register window
++	 * @index (disp-N) to its physical @addr and @size. Return 0 if mapped
++	 * or -ENOENT if the window is not described (answered with status 1).
++	 */
++	int (*map_reg)(void *cookie, u32 index, u32 flags, u64 *addr, u64 *size);
+ };
+ 
+ struct dcp_m4_callback_shape {
+@@ -47,7 +53,7 @@ static const struct dcp_m4_callback_shape dcp_m4_callbacks[] = {
+ 	{114, 4164, 4100}, {117, 12, 0}, {121, 0, 4}, {122, 0, 4}, {123, 0, 4},
+ 	{125, 100, 36}, {127, 4, 4}, {128, 4104, 4}, {129, 64, 4},
+ 	{201, 12, 16}, {203, 0, 4}, {206, 0, 4}, {207, 0, 4}, {209, 0, 8}, {300, 16, 0},
+-	{400, 76, 3076}, {401, 80, 12}, {406, 72, 0}, {408, 8, 8},
++	{400, 76, 3076}, {401, 80, 12}, {406, 72, 0}, {408, 8, 8}, {411, 16, 28},
+ 	{413, 4168, 4}, {414, 80, 4}, {415, 76, 4}, {451, 20, 28}, {454, 4, 4},
+ 	{552, 4164, 4}, {561, 4164, 4}, {563, 76, 4}, {565, 72, 4}, {567, 128, 4},
+ 	{572, 4, 4}, {575, 88, 76}, {576, 4, 0}, {578, 4, 4}, {579, 0, 0}, {580, 0, 0},
+@@ -188,6 +194,28 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 			return -EINVAL;
+ 		put_unaligned_le64(value ? 24000000 : 48000000, out);
+ 		return 0;
++	case 411: {
++		u64 addr = 0, size = 0;
++
++		if (!ops->map_reg)
++			return -EOPNOTSUPP;
++		value = get_unaligned_le32(in + 4);
++		if (memcmp(in, "VORP", 4)) {
++			put_unaligned_le32(1, out + 24);
++			return 0;
++		}
++		ret = ops->map_reg(cookie, value, get_unaligned_le32(in + 8), &addr, &size);
++		if (ret == -ENOENT) {
++			put_unaligned_le32(1, out + 24);
++			return 0;
++		}
++		if (ret)
++			return dcp_m4_callback_result(ret);
++		put_unaligned_le64(addr, out);
++		put_unaligned_le64(addr, out + 8);
++		put_unaligned_le64(size, out + 16);
++		return 0;
++	}
+ 	case 590:
+ 		value = get_unaligned_le32(in);
+ 		if (!value)
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 35faa271a..407abb362 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -2794,6 +2794,39 @@ static int dcp_m4_runtime_bandwidth(void *cookie, void *output)
+ 	return 0;
+ }
+ 
++/*
++ * D411 mapDeviceMemoryWithIndex, which the firmware asks for its register
++ * windows (the one holding the bandwidth mailbox among them): "VORP", the
++ * display register index and flags in; the window's DVA, address and
++ * length, then a u32 status out. Only a disp-N window the DT describes is
++ * given. As on the desktop 26.x firmware, the DVA is the physical address:
++ * the firmware reaches its register windows on its DART-bypass stream.
++ * Any other index gets status 1.
++ */
++static int dcp_m4_runtime_map_reg(void *cookie, u32 index, u32 flags,
++				  u64 *addr, u64 *size)
++{
++	struct dcp_m4_runtime *r = cookie;
++	struct resource *res = NULL;
++	char name[16];
++
++	if (index < MAX_DISP_REGISTERS) {
++		snprintf(name, sizeof(name), "disp-%u", index);
++		res = platform_get_resource_byname(to_platform_device(r->dcp->dev),
++						   IORESOURCE_MEM, name);
++	}
++	if (!res) {
++		dev_warn(r->dcp->dev, "D411: register index %u is not described: refused\n",
++			 index);
++		return -ENOENT;
++	}
++	*addr = res->start;
++	*size = resource_size(res);
++	dev_dbg(r->dcp->dev, "D411: register index %u (flags %#x) mapped: %pR\n",
++		index, flags, res);
++	return 0;
++}
++
+ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
+ 	.call = dcp_m4_runtime_call,
+ 	.property = dcp_m4_runtime_property,
+@@ -2802,6 +2835,7 @@ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
+ 	.swap_done = dcp_m4_runtime_swap_done,
+ 	.idle = dcp_m4_runtime_idle_cache,
+ 	.bandwidth = dcp_m4_runtime_bandwidth,
++	.map_reg = dcp_m4_runtime_map_reg,
+ };
+ 
+ static void dcp_m4_runtime_bad_word(struct dcp_m4_runtime *r, u64 word, int error)
+@@ -2957,9 +2991,6 @@ static int dcp_m4_external_shape(u32 tag, u32 input, u32 output)
+ 
+ 	if (method == 134)
+ 		return !input && output == 4 ? method : -EMSGSIZE;
+-	/* D411 mapDeviceMemoryWithIndex, see dcp_m4_external_callback(). */
+-	if (method == 411)
+-		return input == 0x10 && output == 0x1c ? method : -EMSGSIZE;
+ 	cb = method < 0 ? NULL : dcp_m4_ext_cb(method);
+ 	if (!cb)
+ 		return -EOPNOTSUPP;
+@@ -3110,43 +3141,6 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
+ 		put_unaligned_le32(0, output);
+ 		return 0;
+ 	}
+-	/*
+-	 * D411 mapDeviceMemoryWithIndex, which the firmware asks for its register
+-	 * windows (the one holding the bandwidth mailbox among them): "VORP", the
+-	 * display register index and flags in; the window's DVA, address and
+-	 * length, then a u32 status out. Only a disp-N window the DT describes is
+-	 * given. As on the desktop 26.x firmware, the DVA is the physical address:
+-	 * the firmware reaches its register windows on its DART-bypass stream.
+-	 * Any other index gets status 1.
+-	 */
+-	if (method == 411) {
+-		struct resource *res = NULL;
+-		u8 *o = output;
+-		char name[16];
+-		u32 index;
+-
+-		if (input_size != 0x10 || output_size != 0x1c)
+-			return -EMSGSIZE;
+-		index = get_unaligned_le32(input + 4);
+-		if (!memcmp(input, "VORP", 4) && index < MAX_DISP_REGISTERS) {
+-			snprintf(name, sizeof(name), "disp-%u", index);
+-			res = platform_get_resource_byname(to_platform_device(r->dcp->dev),
+-							   IORESOURCE_MEM, name);
+-		}
+-		memset(o, 0, 0x1c);
+-		if (!res) {
+-			put_unaligned_le32(1, o + 24);
+-			dev_warn(r->dcp->dev, "D411: register index %u is not described: refused\n",
+-				 index);
+-			return 0;
+-		}
+-		put_unaligned_le64(res->start, o);
+-		put_unaligned_le64(res->start, o + 8);
+-		put_unaligned_le64(resource_size(res), o + 16);
+-		dev_dbg(r->dcp->dev, "D411: register index %u (flags %#x) mapped: %pR\n", index,
+-			get_unaligned_le32(input + 8), res);
+-		return 0;
+-	}
+ 	/*
+ 	 * D575, the hotplug report: the connection state and a 76-byte
+ 	 * tiled-display record (its null flag at 84) in, a 76-byte record out.

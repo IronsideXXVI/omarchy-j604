@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 18:37:47 -0600
+Subject: [PATCH 1058/1064] drm/apple: iomfb_m4: preserve swap timing on idle
+ cache
+
+In the T8132 26.6.2 DCP firmware (M3 APT programmer), an A407 swap whose
+first presentation timing word (wire offset +0x00, swap[+0x2f0]) is zero
+with APTFixedRR == 0 clamps min_subframes and max_subframes to 4 (60 Hz
+on the 240 Hz subframe clock) instead of allowing ProMotion walkdown to
+10 subframes (24 Hz).
+
+dcp_m4_runtime_swap_full() previously skipped dcp_m4_swap_set_timing()
+whenever intent was non-zero, leaving wire[+0x00] = 0 on every
+DCP_M4_SWAP_INTENT_IDLE_CACHE (intent 8) swap submitted by
+dcp_m4_idle_cache_enter(). Stamp the constant 120 timing words on
+idle-cache swaps when swap_timestamps and a new 0644 module parameter
+idle_swap_timestamps (default: Y) are enabled, keeping swap_target
+restricted to normal presents.
+
+Also expand the opt-in dcp_m4_idle_prop_ids[] whitelist (and bump
+DCP_M4_IDLE_PROPS_MAX from 12 to 20, leaving the default 8-property set
+unchanged) with the remaining non-zero macOS J604 runtime properties
+(5, 99, 101, 114, 130, 140, 179, 185) and include 101 (APTEnableLogs) in
+idle_revert_ids[] so toggling panel_idle_rtp=N cleanly turns APT logs
+off again.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c | 53 +++++++++++++++++++++-----------
+ 1 file changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 30d196ab0..7c20c483f 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -254,15 +254,19 @@ static unsigned int dcal_props_count = 29;
+ static DEFINE_MUTEX(blm_props_lock);
+ 
+ /*
+- * Idle power-gating, VRR idle-detector, and LFC runtime properties for the
+- * internal panel (25G83/26.6.2 table): enablePowerGateDCS (92), APTFixedRR
+- * (97, opt-in via idle_props), APTEnableConfigExpired (104),
+- * APTEnableDefaultGray (113), IOMFBSupportsLFC (270), VRRIdleEnabled (273),
+- * VRRIdleThreshold (274), PowerGateADPIdleEnabled (279), and
+- * PowerGateADPIdleThreshold (280). Gated behind panel_idle_rtp (default: N)
+- * so boot behaviour is unchanged until opted in at boot or toggled at run time.
++ * Idle power-gating, VRR idle-detector, APT, and LFC runtime properties for
++ * the internal panel (25G83/26.6.2 table): enablePowerGateDCS (92),
++ * APTEnableConfigExpired (104), APTEnableDefaultGray (113),
++ * IOMFBSupportsLFC (270), VRRIdleEnabled (273), VRRIdleThreshold (274),
++ * PowerGateADPIdleEnabled (279), and PowerGateADPIdleThreshold (280), plus
++ * opt-in macOS properties IOMFBSupportsHeadOfLineSwaps (5), APTFixedRR (97),
++ * AODWaitForWalkdown (99), APTEnableLogs (101), APTDefaultGrayValue (114),
++ * IOMFBSupportsICC (130), IOMFBSupportsGPLite (140),
++ * IOMFBAllowAnnouncingPTS (179), and PDCSettleCount (185). Gated behind
++ * panel_idle_rtp (default: N) so boot behaviour is unchanged until opted in
++ * at boot or toggled at run time.
+  */
+-#define DCP_M4_IDLE_PROPS_MAX	12
++#define DCP_M4_IDLE_PROPS_MAX	20
+ static_assert(DCP_M4_IDLE_PROPS_MAX <= DCP_M4_PROPS_MAX);
+ 
+ static bool panel_idle_rtp;
+@@ -286,7 +290,8 @@ MODULE_PARM_DESC(panel_idle_rtp,
+ 		 "Internal panel: send idle/power-gate DCP runtime properties (idle_props) after dcal_props (default: N; applies after the next swap)");
+ 
+ static const u16 dcp_m4_idle_prop_ids[] = {
+-	92, 97, 104, 113, 270, 273, 274, 279, 280,
++	5, 92, 97, 99, 101, 104, 113, 114, 130, 140, 179, 185,
++	270, 273, 274, 279, 280,
+ };
+ 
+ static struct dcp_m4_blm_prop idle_props[DCP_M4_IDLE_PROPS_MAX] = {
+@@ -479,6 +484,11 @@ module_param(swap_timestamps, bool, 0644);
+ MODULE_PARM_DESC(swap_timestamps,
+ 		 "J604: stamp presents with the swap timing words so the 120 Hz panel shows them at 120 Hz, not 60 Hz (default: on; applies from the next swap; J713: no effect)");
+ 
++static bool idle_swap_timestamps = true;
++module_param(idle_swap_timestamps, bool, 0644);
++MODULE_PARM_DESC(idle_swap_timestamps,
++		 "J604: stamp idle-cache swaps (intent 8) with the constant 120 timing words so M3 APT does not clamp to 60 Hz (default: on; applies from the next idle-cache entry)");
++
+ static bool int_async_flip = true;
+ module_param(int_async_flip, bool, 0644);
+ MODULE_PARM_DESC(int_async_flip,
+@@ -3830,16 +3840,23 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
+ 					    keep, brightness_change, nits, check, width, height);
+ 	/*
+-	 * Internal panel presents only: a blank, an upper-only update, an
+-	 * intent and an external output keep zero words.
++	 * Internal panel presents (and idle-cache intent swaps when enabled)
++	 * stamp the swap timing words so M3 APT does not see swap[+0x2f0] == 0
++	 * and clamp to 4 subframes (60 Hz). Blanks, upper-only updates, other
++	 * intents and external outputs keep zero words.
+ 	 */
+-	if (!ret && !ext && primary && frame && !intent && dcp_m4_pf->swap_timestamps &&
++	if (!ret && !ext && primary && frame && dcp_m4_pf->swap_timestamps &&
+ 	    READ_ONCE(swap_timestamps)) {
+-		u64 target = dcp_m4_swap_target(r);
+-
+-		dcp_m4_swap_set_timing(input);
+-		if (target)
+-			put_unaligned_le64(target, input);
++		if (!intent) {
++			u64 target = dcp_m4_swap_target(r);
++
++			dcp_m4_swap_set_timing(input);
++			if (target)
++				put_unaligned_le64(target, input);
++		} else if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE &&
++			   READ_ONCE(idle_swap_timestamps)) {
++			dcp_m4_swap_set_timing(input);
++		}
+ 	}
+ 	if (!ret && intent)
+ 		dcp_m4_swap_set_intent(input, intent, surface_id);
+@@ -6056,7 +6073,7 @@ static void iomfb_m4_blm_work(struct work_struct *work)
+ 	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, blm_work);
+ 	struct dcp_m4_blm_prop props[DCP_M4_BLM_PROPS_MAX], cal[DCP_M4_PROPS_MAX];
+ 	struct dcp_m4_blm_prop idle[DCP_M4_IDLE_PROPS_MAX];
+-	static const u16 idle_revert_ids[] = { 92, 97, 273, 279 };
++	static const u16 idle_revert_ids[] = { 92, 97, 101, 273, 279 };
+ 	unsigned int i, n, m, k;
+ 	bool idle_on;
+ 	int gen, mode;

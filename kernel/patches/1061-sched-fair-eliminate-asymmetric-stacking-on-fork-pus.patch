@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 18:40:46 -0600
+Subject: [PATCH 1061/1064] sched/fair: eliminate asymmetric stacking on fork,
+ push, and idle unstack
+
+On asymmetric systems with MISFIT_ROTATE and EAS active, equal CPU-bound
+threads matching the total CPU count can still stack two tasks onto a
+higher-capacity CPU while leaving a smaller CPU idle for seconds:
+
+1. Rotated tasks carry big-CPU PELT utilization onto the smaller-CPU
+   group, pushing local->group_util past group_capacity even while one
+   or more smaller CPUs remain idle. group_classify() then marks local
+   as group_fully_busy (not group_has_spare), bypassing the existing
+   misfit_unstack branch and hitting local->avg_load >= busiest->avg_load
+   (imbalance = 0). In addition, !is_rd_overutilized() bails out before
+   calculate_imbalance() during ramp-up, and the previous
+   env->imbalance < SCHED_CAPACITY_SCALE check dropped back to
+   migrate_util whenever multiple smaller CPUs were idle.
+
+   Add misfit_can_unstack() and invoke it in both
+   sched_balance_find_src_group() (via force_balance) and at the top of
+   calculate_imbalance() (selecting migrate_task with imbalance = 1)
+   whenever an idle smaller CPU sees an overloaded higher-capacity group.
+
+2. In sched_balance_find_dst_group(), once all higher-capacity CPUs are
+   busy (group_fully_busy, idle_cpus == 0), newly forked or waking
+   tasks whose initial utilization does not fit a smaller CPU classify
+   the idle smaller-CPU group as group_misfit_task (> group_fully_busy)
+   and stack onto the busy higher-capacity CPUs instead. With
+   misfit_unstack and MISFIT_ROTATE active, prefer a group_misfit_task
+   group that still has idle CPUs over a group with no idle CPUs.
+
+3. In misfit_push_idle(), simultaneous ticks across multiple smaller
+   CPUs all scan from CPU 0, pick the same idle bigger CPU, and queue
+   active_load_balance_cpu_stop() without rechecking idle_cpu(),
+   stacking multiple pushed tasks onto one bigger CPU. Reserve each
+   target CPU atomically via a per-CPU flag, scan wrapped from
+   src_cpu + 1, and recheck idle_cpu(target_cpu) in
+   misfit_push_cpu_stop() before migrating.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ kernel/sched/fair.c | 135 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 107 insertions(+), 28 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index ba98d6d8f..84739b13c 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -13011,6 +13011,23 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
+ 	if (!local)
+ 		return idlest;
+ 
++	/*
++	 * With MISFIT_ROTATE and misfit_unstack, prefer a lower-capacity group
++	 * that still has idle CPUs over stacking onto a group with no idle
++	 * CPUs; MISFIT_ROTATE will share the higher-capacity CPUs once all
++	 * CPUs are busy.
++	 */
++	if (READ_ONCE(sysctl_sched_misfit_unstack) &&
++	    sched_feat(MISFIT_ROTATE) &&
++	    (sd->flags & SD_ASYM_CPUCAPACITY)) {
++		if (local_sgs.group_type == group_misfit_task &&
++		    local_sgs.idle_cpus && !idlest_sgs.idle_cpus)
++			return NULL;
++		if (idlest_sgs.group_type == group_misfit_task &&
++		    idlest_sgs.idle_cpus && !local_sgs.idle_cpus)
++			return idlest;
++	}
++
+ 	/*
+ 	 * If the local group is idler than the selected idlest group
+ 	 * don't try and push the task.
+@@ -13266,6 +13283,33 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
+ 	update_idle_cpu_scan(env, sum_util);
+ }
+ 
++/*
++ * On asymmetric systems with MISFIT_ROTATE, tasks rotated from higher-capacity
++ * CPUs carry their big-CPU PELT utilization onto the smaller-CPU group, which
++ * can push local->group_util past group_capacity even while one or more smaller
++ * CPUs are idle (classifying local as group_fully_busy with avg_load above
++ * busiest->avg_load). Allow an idle smaller CPU to pull one waiting task off an
++ * overloaded higher-capacity group regardless of local->group_type or rd
++ * overutilized state.
++ */
++static inline bool
++misfit_can_unstack(struct lb_env *env, struct sd_lb_stats *sds)
++{
++	struct sg_lb_stats *local = &sds->local_stat;
++	struct sg_lb_stats *busiest = &sds->busiest_stat;
++
++	return env->idle &&
++	       READ_ONCE(sysctl_sched_misfit_unstack) &&
++	       sched_feat(MISFIT_ROTATE) &&
++	       (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
++	       local->idle_cpus > 0 &&
++	       busiest->group_type == group_overloaded &&
++	       busiest->sum_nr_running > busiest->group_weight &&
++	       busiest->sum_h_nr_running > 0 &&
++	       capacity_greater(sds->busiest->sgc->max_capacity,
++				capacity_of(env->dst_cpu));
++}
++
+ /**
+  * calculate_imbalance - Calculate the amount of imbalance present within the
+  *			 groups of a given sched_domain during load balance.
+@@ -13279,6 +13323,12 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
+ 	local = &sds->local_stat;
+ 	busiest = &sds->busiest_stat;
+ 
++	if (misfit_can_unstack(env, sds)) {
++		env->migration_type = migrate_task;
++		env->imbalance = 1;
++		return;
++	}
++
+ 	if (busiest->group_type == group_misfit_task) {
+ 		if (env->sd->flags & SD_ASYM_CPUCAPACITY) {
+ 			/* Set imbalance to allow misfit tasks to be balanced. */
+@@ -13359,22 +13409,7 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
+ 			 * waiting task in this overloaded busiest group. Let's
+ 			 * try to pull it.
+ 			 */
+-			/*
+-			 * On asymmetric systems with MISFIT_ROTATE, a waiting
+-			 * big-CPU task's util_est can exceed an idle smaller
+-			 * CPU's spare capacity even when imbalance > 0, causing
+-			 * migrate_util in detach_tasks() to leave the smaller
+-			 * CPU idle while two tasks stack on a big CPU.
+-			 */
+-			if (env->idle &&
+-			    (env->imbalance == 0 ||
+-			     (READ_ONCE(sysctl_sched_misfit_unstack) &&
+-			      sched_feat(MISFIT_ROTATE) &&
+-			      (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
+-			      busiest->group_type == group_overloaded &&
+-			      capacity_greater(sds->busiest->sgc->max_capacity,
+-					       capacity_of(env->dst_cpu)) &&
+-			      env->imbalance < SCHED_CAPACITY_SCALE))) {
++			if (env->idle && env->imbalance == 0) {
+ 				env->migration_type = migrate_task;
+ 				env->imbalance = 1;
+ 			}
+@@ -13521,6 +13556,9 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
+ 	if (busiest->group_type == group_misfit_task)
+ 		goto force_balance;
+ 
++	if (misfit_can_unstack(env, &sds))
++		goto force_balance;
++
+ 	if (!is_rd_overutilized(env->dst_rq->rd) &&
+ 	    rcu_dereference_all(env->dst_rq->rd->pd))
+ 		goto out_balanced;
+@@ -15448,29 +15486,67 @@ out:
+  * With MISFIT_RUNTIME, an idle bigger CPU would pick up the misfit task only
+  * at its next newly-idle or nohz idle balance, which is skipped by chance
+  * (NI_RANDOM) or waits for the domain's balance interval. Push the task from
+- * its own tick instead, through the stopper that active load balancing uses.
++ * its own tick instead, through a stopper that reserves the target CPU and
++ * rechecks that it is still idle so simultaneous ticks on multiple smaller
++ * CPUs cannot stack several tasks onto one bigger CPU.
+  */
++static DEFINE_PER_CPU(atomic_t, misfit_push_reserved);
++
++static int misfit_push_cpu_stop(void *data)
++{
++	struct rq *busiest_rq = data;
++	int target_cpu = busiest_rq->push_cpu;
++	struct rq_flags rf;
++
++	if (!cpu_active(target_cpu) || !idle_cpu(target_cpu)) {
++		rq_lock_irq(busiest_rq, &rf);
++		busiest_rq->active_balance = 0;
++		rq_unlock_irq(busiest_rq, &rf);
++		atomic_set_release(per_cpu_ptr(&misfit_push_reserved,
++					       target_cpu), 0);
++		return 0;
++	}
++
++	__active_load_balance_cpu_stop(data, 0);
++	atomic_set_release(per_cpu_ptr(&misfit_push_reserved, target_cpu), 0);
++	return 0;
++}
++
+ static bool misfit_push_idle(struct rq *rq, struct task_struct *p)
+ {
+-	unsigned long best_cap = arch_scale_cpu_capacity(cpu_of(rq));
+-	int cpu, dst_cpu = -1;
++	int src_cpu = cpu_of(rq), dst_cpu;
++	unsigned long src_cap = arch_scale_cpu_capacity(src_cpu);
+ 	unsigned long flags;
+ 	bool push = false;
+ 
+-	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+-		unsigned long cap = arch_scale_cpu_capacity(cpu);
++	for (;;) {
++		unsigned long best_cap = src_cap;
++		int cpu;
++
++		dst_cpu = -1;
++		for_each_cpu_wrap(cpu, cpu_active_mask, src_cpu + 1) {
++			unsigned long cap;
+ 
+-		if (cap > best_cap && idle_cpu(cpu)) {
+-			best_cap = cap;
+-			dst_cpu = cpu;
++			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
++				continue;
++			cap = arch_scale_cpu_capacity(cpu);
++			if (cap > best_cap && idle_cpu(cpu) &&
++			    !atomic_read(per_cpu_ptr(&misfit_push_reserved,
++						     cpu))) {
++				best_cap = cap;
++				dst_cpu = cpu;
++			}
+ 		}
++		if (dst_cpu < 0)
++			return false;
++		if (atomic_cmpxchg(per_cpu_ptr(&misfit_push_reserved, dst_cpu),
++				   0, 1) == 0)
++			break;
+ 	}
+-	if (dst_cpu < 0)
+-		return false;
+ 
+ 	raw_spin_rq_lock_irqsave(rq, flags);
+ 	if (rq->curr == p && p->on_rq && !rq->active_balance &&
+-	    rq->misfit_task_load) {
++	    rq->misfit_task_load && idle_cpu(dst_cpu)) {
+ 		rq->active_balance = 1;
+ 		rq->push_cpu = dst_cpu;
+ 		push = true;
+@@ -15478,8 +15554,11 @@ static bool misfit_push_idle(struct rq *rq, struct task_struct *p)
+ 	preempt_disable();
+ 	raw_spin_rq_unlock_irqrestore(rq, flags);
+ 	if (push)
+-		stop_one_cpu_nowait(cpu_of(rq), active_load_balance_cpu_stop, rq,
++		stop_one_cpu_nowait(src_cpu, misfit_push_cpu_stop, rq,
+ 				    &rq->active_balance_work);
++	else
++		atomic_set_release(per_cpu_ptr(&misfit_push_reserved,
++					       dst_cpu), 0);
+ 	preempt_enable();
+ 
+ 	return push;

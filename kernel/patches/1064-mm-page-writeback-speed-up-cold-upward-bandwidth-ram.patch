@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 21:02:43 -0600
+Subject: [PATCH 1064/1064] mm/page-writeback: speed up cold upward bandwidth
+ ramp and guard idle collapse
+
+On fast NVMe devices (>3 GiB/s) tuned with small vm.dirty_bytes (64 MiB)
+for low durable flush latency, balance_dirty_pages() suffers a ~4-8 s
+cold-start throughput penalty whenever wb->avg_write_bandwidth and
+wb->dirty_ratelimit start cold (INIT_BW = 100 MiB/s) or after an idle
+period:
+
+1. In wb_update_write_bandwidth(), any tiny post-idle metadata/log flush
+   with elapsed > period (3 * HZ rounded up to 4096 ms at HZ=1000)
+   overwrites both write_bandwidth and avg_write_bandwidth with near-zero.
+2. Upward bandwidth tracking passes through a 4.1 s EWMA cascaded with a
+   1/8 smoothing filter on avg_write_bandwidth, while
+   wb_update_dirty_ratelimit() runs before wb_update_write_bandwidth() and
+   caps upward steps to <=1.125x per 200 ms interval.
+3. While avg_write_bandwidth lags far below true NVMe speed, wb_max_pause()
+   allows 20-45 ms io_schedule_timeout() sleeps during which a 3+ GiB/s
+   NVMe drains the 36 MiB freerun pool in ~11 ms and then starves idle.
+
+Fix this without changing BANDWIDTH_INTERVAL (zero idle wakeup impact) or
+weakening slow-device downward damping:
+
+- Guard the elapsed > period reset against tiny (<4 MiB) post-idle flushes.
+- Apply an asymmetric fast upward step when >=8 MiB of completed writeback
+  proves instantaneous device bandwidth exceeds the stale estimate.
+- Update write bandwidth before dirty_ratelimit in __wb_update_bandwidth()
+  and allow faster upward ratelimit convergence when dirty < setpoint.
+- Allow balance_dirty_pages() to sample every BANDWIDTH_INTERVAL / 4
+  (50 ms) only while actively ramping up above avg_write_bandwidth with
+  >=8 MiB completed.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ mm/page-writeback.c | 76 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 70 insertions(+), 6 deletions(-)
+
+diff --git a/mm/page-writeback.c b/mm/page-writeback.c
+index eeab25d6c..a3b282d03 100644
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -57,6 +57,9 @@
+  * Estimate write bandwidth or update dirty limit at 200ms intervals.
+  */
+ #define BANDWIDTH_INTERVAL	max(HZ/5, 1)
++#define WB_FAST_BW_INTERVAL	max(BANDWIDTH_INTERVAL / 4, 1)
++#define WB_FAST_BW_MIN_PAGES	MB_TO_PAGES(8UL)
++#define WB_IDLE_BW_MIN_PAGES	MB_TO_PAGES(4UL)
+ 
+ #define RATELIMIT_CALC_SHIFT	10
+ 
+@@ -1219,6 +1222,7 @@ static void wb_update_write_bandwidth(struct bdi_writeback *wb,
+ 	const unsigned long period = roundup_pow_of_two(3 * HZ);
+ 	unsigned long avg = wb->avg_write_bandwidth;
+ 	unsigned long old = wb->write_bandwidth;
++	unsigned long written_delta;
+ 	u64 bw;
+ 
+ 	/*
+@@ -1231,13 +1235,40 @@ static void wb_update_write_bandwidth(struct bdi_writeback *wb,
+ 	 * @written may have decreased due to folio_redirty_for_writepage().
+ 	 * Avoid underflowing @bw calculation.
+ 	 */
+-	bw = written - min(written, wb->written_stamp);
+-	bw *= HZ;
++	written_delta = written - min(written, wb->written_stamp);
++	bw = (u64)written_delta * HZ;
+ 	if (unlikely(elapsed > period)) {
++		/*
++		 * Ignore tiny post-idle metadata/log flushes so a fast storage
++		 * device does not collapse its learned bandwidth to near-zero.
++		 */
++		if (written_delta < WB_IDLE_BW_MIN_PAGES)
++			return;
+ 		bw = div64_ul(bw, elapsed);
+ 		avg = bw;
+ 		goto out;
+ 	}
++
++	/*
++	 * Completed writeback throughput directly proves a lower bound on
++	 * sustainable device speed. On fast NVMe drives, ramp upward quickly
++	 * when a meaningful burst completes faster than a cold or stale
++	 * estimate, while keeping full low-pass smoothing on downward moves.
++	 */
++	if (written_delta >= WB_FAST_BW_MIN_PAGES) {
++		unsigned long inst_bw = min_t(u64, div64_ul(bw, elapsed),
++					      ULONG_MAX);
++
++		if (inst_bw > old) {
++			unsigned long bw_ul = inst_bw - ((inst_bw - old) >> 2);
++
++			bw = bw_ul;
++			if (avg < bw_ul)
++				avg = bw_ul - ((bw_ul - avg) >> 2);
++			goto out;
++		}
++	}
++
+ 	bw += (u64)wb->write_bandwidth * (period - elapsed);
+ 	bw >>= ilog2(period);
+ 
+@@ -1434,6 +1465,14 @@ static void wb_update_dirty_ratelimit(struct dirty_throttle_control *dtc,
+ 	}
+ 
+ 	if (dirty < setpoint) {
++		if (dirty_ratelimit < balanced_dirty_ratelimit &&
++		    dirty_ratelimit < (balanced_dirty_ratelimit >> 1)) {
++			unsigned long gap =
++				balanced_dirty_ratelimit - dirty_ratelimit;
++
++			step = max(gap - (gap >> 2), 1UL);
++			goto apply_step;
++		}
+ 		x = min3(wb->balanced_dirty_ratelimit,
+ 			 balanced_dirty_ratelimit, task_ratelimit);
+ 		if (dirty_ratelimit < x)
+@@ -1456,6 +1495,10 @@ static void wb_update_dirty_ratelimit(struct dirty_throttle_control *dtc,
+ 	else
+ 		step = 0;
+ 
++	if (dirty < setpoint && dirty_ratelimit < balanced_dirty_ratelimit)
++		step = max(step, (balanced_dirty_ratelimit - dirty_ratelimit) >> 1);
++
++apply_step:
+ 	if (dirty_ratelimit < balanced_dirty_ratelimit)
+ 		dirty_ratelimit += step;
+ 	else
+@@ -1489,6 +1532,7 @@ static void __wb_update_bandwidth(struct dirty_throttle_control *gdtc,
+ 	dirtied = percpu_counter_read(&wb->stat[WB_DIRTIED]);
+ 	written = percpu_counter_read(&wb->stat[WB_WRITTEN]);
+ 
++	wb_update_write_bandwidth(wb, elapsed, written);
+ 	if (update_ratelimit) {
+ 		domain_update_dirty_limit(gdtc, now);
+ 		wb_update_dirty_ratelimit(gdtc, dirtied, elapsed);
+@@ -1502,10 +1546,9 @@ static void __wb_update_bandwidth(struct dirty_throttle_control *gdtc,
+ 			wb_update_dirty_ratelimit(mdtc, dirtied, elapsed);
+ 		}
+ 	}
+-	wb_update_write_bandwidth(wb, elapsed, written);
+ 
+ 	wb->dirtied_stamp = dirtied;
+-	wb->written_stamp = written;
++	WRITE_ONCE(wb->written_stamp, written);
+ 	WRITE_ONCE(wb->bw_time_stamp, now);
+ 	spin_unlock(&wb->list_lock);
+ }
+@@ -1788,6 +1831,28 @@ static void balance_wb_limits(struct dirty_throttle_control *dtc,
+  * If we're over `background_thresh' then the writeback threads are woken to
+  * perform some writeout.
+  */
++static bool wb_need_bandwidth_update(struct bdi_writeback *wb,
++				     unsigned long now)
++{
++	unsigned long stamp = READ_ONCE(wb->bw_time_stamp);
++	unsigned long written, delta;
++	u64 inst_bw;
++
++	if (time_after(now, stamp + BANDWIDTH_INTERVAL))
++		return true;
++
++	if (time_before(now, stamp + WB_FAST_BW_INTERVAL))
++		return false;
++
++	written = percpu_counter_read(&wb->stat[WB_WRITTEN]);
++	delta = written - min(written, READ_ONCE(wb->written_stamp));
++	if (delta < WB_FAST_BW_MIN_PAGES)
++		return false;
++
++	inst_bw = div64_ul((u64)delta * HZ, max(now - stamp, 1UL));
++	return inst_bw > READ_ONCE(wb->avg_write_bandwidth);
++}
++
+ static int balance_dirty_pages(struct bdi_writeback *wb,
+ 			       unsigned long pages_dirtied, unsigned int flags)
+ {
+@@ -1891,8 +1956,7 @@ free_running:
+ 
+ 		wb->dirty_exceeded = gdtc->dirty_exceeded ||
+ 				     (mdtc && mdtc->dirty_exceeded);
+-		if (time_is_before_jiffies(READ_ONCE(wb->bw_time_stamp) +
+-					   BANDWIDTH_INTERVAL))
++		if (wb_need_bandwidth_update(wb, now))
+ 			__wb_update_bandwidth(gdtc, mdtc, true);
+ 
+ 		/* throttle according to the chosen dtc */

@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 19:39:20 -0600
+Subject: [PATCH 1049/1064] PCI: apple: power off unmanaged radio port00 during
+ firmware deep sleep
+
+On T8132 laptops using the unmanaged PCIe relink path (such as J604),
+port00 (BCM4388 Wi-Fi + Bluetooth) previously kept its SMC power rail
+(pwren-gpios / gP13) asserted throughout firmware deep sleep, leaving the
+radio backplane and firmware energized under PERST#.
+
+When all endpoints beneath port00 are suspended to D3hot or deeper and
+pcie_apple.radio_sleep_poweroff is enabled (default on, runtime-writable
+0644), save and quiesce port00's DART in apple_pcie_relink_save(), stop
+the LTSSM, assert PERST#, and lower pwren-gpios (gP13) before the sleep
+commit. On wake (including refused/aborted deep sleeps), reassert power
+with a 150 ms Tpvperl settle delay before deasserting PERST#, retrain
+the link, and restore the port DART.
+
+Enable hci_bcm4377.power_loss_reboot by default (still 0644) and detect
+lost private BAR windows on aborted deep sleeps so Bluetooth cleanly
+reboots firmware from boot ROM on wake. Harden brcmfmac cold-resume
+reprobe against 0xffffffff intmask reads and console reads when ci is
+detached.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/bluetooth/hci_bcm4377.c               |  19 ++-
+ .../broadcom/brcm80211/brcmfmac/pcie.c        |  38 +++---
+ drivers/pci/controller/pcie-apple.c           | 109 +++++++++++++++++-
+ 3 files changed, 141 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_bcm4377.c b/drivers/bluetooth/hci_bcm4377.c
+index c86cfc876..29d8b9987 100644
+--- a/drivers/bluetooth/hci_bcm4377.c
++++ b/drivers/bluetooth/hci_bcm4377.c
+@@ -1405,10 +1405,10 @@ static int bcm4377_init_cfg(struct bcm4377_data *bcm4377);
+ static int bcm4377_boot(struct bcm4377_data *bcm4377);
+ static int bcm4377_setup_rti(struct bcm4377_data *bcm4377);
+ 
+-static bool power_loss_reboot;
++static bool power_loss_reboot = true;
+ module_param(power_loss_reboot, bool, 0644);
+ MODULE_PARM_DESC(power_loss_reboot,
+-		 "Boot the firmware again when a system sleep cut the controller's power (default: off)");
++		 "Boot the firmware again when a system sleep cut the controller's power (default: on)");
+ 
+ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
+ {
+@@ -3241,10 +3241,17 @@ static int bcm4377_resume_noirq(struct device *dev)
+ 	u32 before = 0, after = 0;
+ 	int ret;
+ 
+-	if (!pm_resume_via_firmware())
+-		return 0;
+-
+-	ret = pci_read_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &before);
++	if (!pm_resume_via_firmware()) {
++		ret = pci_read_config_dword(bcm4377->pdev,
++					    BCM4377_PCIECFG_BAR0_WINDOW1,
++					    &before);
++		if (ret || before == bcm4377->hw->bar0_window1)
++			return 0;
++	} else {
++		ret = pci_read_config_dword(bcm4377->pdev,
++					    BCM4377_PCIECFG_BAR0_WINDOW1,
++					    &before);
++	}
+ 	if (!ret)
+ 		ret = bcm4377_init_cfg(bcm4377);
+ 	if (!ret)
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 61ce675c6..da80137a6 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3260,7 +3260,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 		return;
+ 
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+-	brcmf_pcie_bus_console_read(devinfo, false);
++	if (devinfo->ci)
++		brcmf_pcie_bus_console_read(devinfo, false);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+@@ -3522,21 +3523,26 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	WRITE_ONCE(devinfo->d3_suspended, false);
+ 
+ 	/* Check if device is still up and running, if so we are ready */
+-	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+-		brcmf_dbg(PCIE, "Try to wakeup device....\n");
+-		/* Set the device up, so we can write the MB data message in ring mode */
+-		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
+-		if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
+-			goto cleanup;
+-		brcmf_dbg(PCIE, "Hot resume, continue....\n");
+-		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+-		brcmf_pcie_intr_enable(devinfo);
+-		brcmf_pcie_hostready(devinfo);
+-		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+-		brcmf_msgbuf_resume(bus->drvr);
+-		brcmf_pcie_fwcon_timer(devinfo, true);
+-		apple_radio_sleep_endpoint_resumed(dev, 0);
+-		return 0;
++	{
++		u32 intmask = brcmf_pcie_read_pcie32(devinfo,
++						     devinfo->reginfo->intmask);
++
++		if (intmask != 0 && intmask != 0xffffffff) {
++			brcmf_dbg(PCIE, "Try to wakeup device....\n");
++			/* Set the device up, so we can write the MB data message in ring mode */
++			devinfo->state = BRCMFMAC_PCIE_STATE_UP;
++			if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
++				goto cleanup;
++			brcmf_dbg(PCIE, "Hot resume, continue....\n");
++			brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
++			brcmf_pcie_intr_enable(devinfo);
++			brcmf_pcie_hostready(devinfo);
++			brcmf_bus_change_state(bus, BRCMF_BUS_UP);
++			brcmf_msgbuf_resume(bus->drvr);
++			brcmf_pcie_fwcon_timer(devinfo, true);
++			apple_radio_sleep_endpoint_resumed(dev, 0);
++			return 0;
++		}
+ 	}
+ 
+ cleanup:
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 2e169185a..484b1f2fd 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -78,6 +78,11 @@ module_param(radio_l1ss, bool, 0444);
+ MODULE_PARM_DESC(radio_l1ss,
+ 		 "J604: allow the L1.1 and L1.2 substates on the radio's link while the system runs, as the ADT has macOS run them (default on)");
+ 
++static bool radio_sleep_poweroff = true;
++module_param(radio_sleep_poweroff, bool, 0644);
++MODULE_PARM_DESC(radio_sleep_poweroff,
++		 "Power off unmanaged radio port00 (pwren-gpios) during firmware deep sleep (default on)");
++
+ /* The card reader ports whose slot can power them down (apple_pcie_sd_init()). */
+ static LIST_HEAD(apple_pcie_sd_ports);
+ static DEFINE_MUTEX(apple_pcie_sd_lock);
+@@ -621,6 +626,7 @@ struct apple_pcie_port {
+ 	/* Its link was up when a deep sleep began; clocked again after the wake */
+ 	bool			relink_up;
+ 	bool			relink_ok;
++	bool			radio_powered_off;
+ 	u8			relink_bus;
+ 	bool			needs_stop;
+ 	bool			link_failed;
+@@ -2914,10 +2920,15 @@ have_gpios:
+ 	 * The minimal Tperst-clk value is 100us (PCIe CEM r5.0, 2.9.2)
+ 	 * If powering up, the minimal Tpvperl is 100ms
+ 	 */
+-	if (pwren)
+-		msleep(pcie->hw->pwren_on_ms ?: 100);
+-	else
++	if (pwren) {
++		u32 on_ms = pcie->hw->pwren_on_ms ?: 100;
++
++		if (port->radio_powered_off && on_ms < 150)
++			on_ms = 150;
++		msleep(on_ms);
++	} else {
+ 		usleep_range(100, 200);
++	}
+ 
+ 	/* Deassert PERST# */
+ 	rmw_set(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
+@@ -6446,12 +6457,50 @@ static void apple_pcie_relink_probe(struct apple_pcie *pcie)
+ 		 pcie->nrelink_darts);
+ }
+ 
++static bool apple_pcie_port_endpoints_asleep(struct apple_pcie *pcie,
++					     struct apple_pcie_port *port)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	struct pci_dev *rp, *dev;
++	bool asleep = true;
++
++	if (!bridge->bus)
++		return false;
++	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
++	if (!rp)
++		return false;
++	if (rp->subordinate) {
++		list_for_each_entry(dev, &rp->subordinate->devices, bus_list) {
++			if (dev->current_state < PCI_D3hot) {
++				asleep = false;
++				break;
++			}
++		}
++	}
++	pci_dev_put(rp);
++	return asleep;
++}
++
++static void apple_pcie_relink_dart_quiesce(struct apple_pcie *pcie,
++					   struct apple_pcie_port *port)
++{
++	unsigned int i;
++
++	for (i = 0; i < pcie->nrelink_darts; i++) {
++		if (pcie->relink_dart_port[i] != port)
++			continue;
++		apple_dart_state_save(pcie->relink_dart[i]);
++		apple_dart_quiesce_commands(pcie->relink_dart[i]);
++	}
++}
++
+ static void apple_pcie_relink_save(struct apple_pcie *pcie)
+ {
+ 	struct apple_pcie_port *port;
+ 	int i;
+ 
+ 	list_for_each_entry(port, &pcie->ports, entry) {
++		port->radio_powered_off = false;
+ 		apple_pcie_port_disable_irq(port);
+ 		port->relink_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
+ 		if (!port->relink_up)
+@@ -6460,6 +6509,28 @@ static void apple_pcie_relink_save(struct apple_pcie *pcie)
+ 		for_each_set_bit(i, port->sid_map, port->sid_map_sz)
+ 			port->saved_rid2sid[i] =
+ 				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
++
++		if (!port->idx && READ_ONCE(radio_sleep_poweroff) &&
++		    port->pwren_gpio && port->perst_gpio &&
++		    apple_pcie_port_endpoints_asleep(pcie, port)) {
++			int ret;
++
++			apple_pcie_relink_dart_quiesce(pcie, port);
++			apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++			rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
++			gpiod_set_value_cansleep(port->perst_gpio, 1);
++			usleep_range(1000, 1500);
++			ret = gpiod_set_value_cansleep(port->pwren_gpio, 0);
++			port->radio_powered_off = true;
++			if (ret)
++				dev_warn(pcie->dev,
++					 "port %pOF: failed to lower pwren for deep sleep: %d\n",
++					 port->np, ret);
++			else
++				dev_info(pcie->dev,
++					 "port %pOF: radio powered off for deep sleep\n",
++					 port->np);
++		}
+ 	}
+ 	pcie->relink_armed = true;
+ }
+@@ -6538,6 +6609,7 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 			}
+ 			err = port->relink_up ? apple_pcie_relink_port(pcie, port) :
+ 						apple_pcie_relink_clock(pcie, port);
++			port->radio_powered_off = false;
+ 			port->relink_ok = !err;
+ 			if (port->relink_up) {
+ 				if (err) {
+@@ -6569,6 +6641,37 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 		list_for_each_entry(port, &pcie->ports, entry)
+ 			if (!port->idx && port->relink_ok && port->relink_up)
+ 				apple_sleep_radio_port_up();
++	} else {
++		/*
++		 * Refused/aborted deep sleep: if the radio port was powered off
++		 * during suspend_noirq, power it back on, retrain, and restore
++		 * its DART before endpoints resume.
++		 */
++		list_for_each_entry(port, &pcie->ports, entry) {
++			if (!port->radio_powered_off)
++				continue;
++			err = apple_pcie_relink_port(pcie, port);
++			port->radio_powered_off = false;
++			port->relink_ok = !err;
++			if (err) {
++				dev_err(pcie->dev,
++					"port %pOF not back after aborted deep sleep: %d\n",
++					port->np, err);
++				WRITE_ONCE(port->link_failed, true);
++				ret = ret ?: err;
++			} else {
++				WRITE_ONCE(port->link_failed, false);
++			}
++			for (i = 0; i < pcie->nrelink_darts; i++) {
++				if (pcie->relink_dart_port[i] != port)
++					continue;
++				if (!port->relink_ok)
++					continue;
++				err = apple_dart_host_resume(pcie->relink_dart[i]);
++				if (err)
++					ret = ret ?: err;
++			}
++		}
+ 	}
+ 	list_for_each_entry(port, &pcie->ports, entry)
+ 		if (!READ_ONCE(port->link_failed))
