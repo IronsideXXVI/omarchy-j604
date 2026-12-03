@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 22:19:13 -0600
+Subject: [PATCH 1066/1087] soc: apple: clpc: back off steady-state polling and
+ sub-budget SMC reads
+
+While a CPU or host-GPU workload holds a steady non-zero PMC floor,
+apple_clpc_sample() currently re-arms clpc->work every 4 ms (250 Hz),
+preempting busy user threads ~250 times/s even when the floor has not
+changed. In addition, apple_clpc_profile_limit() issues a blocking SMC
+PHPC mailbox read every 100 ms whenever all-core load is active, even
+when package power is well below the sustained budget and no frequency
+cap is engaged.
+
+Once a non-zero floor stays unchanged without hold for 8 consecutive
+4 ms samples (32 ms) on SoCs without gpu_pmgr outside low-power mode,
+back off active sampling to 16 ms (62.5 Hz, still half of the 32 ms
+release hold), snapping back to 4 ms immediately on any floor change,
+hold transition, or idle return. Cold-wake ramp latency and release
+hold duration are unchanged while active kworker preemptions drop 4x.
+
+When sustained power monitoring is active and no cluster is currently
+power-throttled with the last valid PHPC reading below 80% of
+sustained_mw, poll SMC PHPC every 500 ms instead of 100 ms, resuming
+100 ms polling immediately once power reaches 80% of budget or any
+power ceiling step engages.
+
+Add KUnit tests covering steady-state delay backoff/snapback and
+sub-budget SMC polling cadence.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/clpc.c | 135 ++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 125 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index b37db8f59..2479d3b3d 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -62,6 +62,10 @@ enum apple_clpc_rail {
+ 
+ /* Sampling period */
+ #define APPLE_CLPC_SAMPLE_MS	4
++/* Steady-state sampling period once a non-zero floor holds unchanged */
++#define APPLE_CLPC_STEADY_MS	16
++/* Consecutive unchanged non-zero floor samples before backing off */
++#define APPLE_CLPC_STEADY_SAMPLES	8
+ /* Busy threshold of a CPU cluster, percent of the sampling period */
+ #define APPLE_CLPC_BUSY_PCT	50
+ /* Time a rail keeps its last request after demand stops */
+@@ -75,6 +79,8 @@ enum apple_clpc_rail {
+ #define APPLE_CLPC_GPU_BACKOFF_MS	100
+ /* Package power readings in the low-power profile: every 100 ms */
+ #define APPLE_CLPC_POWER_MS	100
++/* Sustained SMC power poll interval while well below budget and unthrottled */
++#define APPLE_CLPC_SUB_BUDGET_MS	500
+ /* A CPU at least this busy (percent of the sample) counts for the all-core ceiling */
+ #define APPLE_CLPC_ALL_CORE_BUSY	90
+ 
+@@ -543,8 +549,10 @@ struct apple_clpc {
+ 	struct device_node *smc_np;
+ 	struct apple_smc *smc;
+ 	unsigned long power_next;
++	unsigned long power_poll_next;
+ 	unsigned long power_reads, power_updates;
+ 	int power_mw;
++	unsigned int steady_streak;
+ 	bool mcc_dramcfg_fast;
+ };
+ 
+@@ -1099,8 +1107,28 @@ static void apple_clpc_arm_idle(struct apple_clpc *clpc)
+ 	}
+ }
+ 
++static unsigned int apple_clpc_active_delay_ms(const struct apple_clpc *clpc)
++{
++	return clpc->steady_streak >= APPLE_CLPC_STEADY_SAMPLES ?
++	       APPLE_CLPC_STEADY_MS : APPLE_CLPC_SAMPLE_MS;
++}
++
++static void apple_clpc_steady_step(struct apple_clpc *clpc, u32 prev_floor,
++				   u32 floor, u32 reason)
++{
++	if (floor && floor == prev_floor && !(reason & APPLE_CLPC_REASON_HOLD) &&
++	    !clpc->gpu_pmgr && !READ_ONCE(clpc->low_power)) {
++		if (clpc->steady_streak < APPLE_CLPC_STEADY_SAMPLES)
++			clpc->steady_streak++;
++	} else {
++		clpc->steady_streak = 0;
++	}
++}
++
+ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+ {
++	unsigned int delay_ms = APPLE_CLPC_SAMPLE_MS;
++
+ 	if (READ_ONCE(clpc->stopped))
+ 		return;
+ 
+@@ -1122,6 +1150,8 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+ 	}
+ 
+ 	atomic_set(&clpc->idle_armed, 0);
++	if (!idle)
++		delay_ms = apple_clpc_active_delay_ms(clpc);
+ 	idle = idle && !apple_clpc_idle_on_time(clpc->hw);
+ 	/* A demand edge can queue work while the deferrable pass is pending.
+ 	 * Keep one sampling cadence once the serialized pass settles.
+@@ -1129,7 +1159,7 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
+ 	cancel_delayed_work(idle ? &clpc->work : &clpc->idle_work);
+ 	queue_delayed_work(system_freezable_power_efficient_wq,
+ 			   idle ? &clpc->idle_work : &clpc->work,
+-			   msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS));
++			   msecs_to_jiffies(delay_ms));
+ }
+ 
+ /*
+@@ -1461,6 +1491,16 @@ static unsigned int apple_clpc_effective_sustained_mw(const struct apple_clpc_hw
+ 	return (unsigned int)mw;
+ }
+ 
++static unsigned int apple_clpc_sustained_poll_ms(int power_mw,
++						 unsigned int sustained_mw,
++						 bool throttled)
++{
++	if (!throttled && sustained_mw && power_mw >= 0 &&
++	    power_mw < (int)(sustained_mw * 80 / 100))
++		return APPLE_CLPC_SUB_BUDGET_MS;
++	return APPLE_CLPC_POWER_MS;
++}
++
+ static unsigned int apple_clpc_sustained_step(struct cpufreq_policy *policy,
+ 					      unsigned int cur_khz,
+ 					      unsigned int top_khz,
+@@ -1641,16 +1681,32 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ 				any_sustained = true;
+ 		}
+ 		if (any_sustained) {
+-			mw = apple_clpc_read_power(clpc);
+-			clpc->power_reads++;
+-			if (mw >= 0 && mw != clpc->power_mw) {
+-				clpc->power_updates++;
+-				if (mw > (int)sustained_mw)
+-					s_step = -1;
+-				else if (mw < (int)sustained_mw * 92 / 100)
+-					s_step = 1;
++			bool any_throttled = false;
++
++			for (i = 0; i < clpc->nr_clusters; i++) {
++				if (!policy[i] || (have_slow && i == slow))
++					continue;
++				if (clpc->clusters[i].power_khz)
++					any_throttled = true;
++			}
++			if (time_after_eq(now, clpc->power_poll_next)) {
++				unsigned int poll_ms;
++
++				mw = apple_clpc_read_power(clpc);
++				clpc->power_reads++;
++				if (mw >= 0 && mw != clpc->power_mw) {
++					clpc->power_updates++;
++					if (mw > (int)sustained_mw)
++						s_step = -1;
++					else if (mw < (int)sustained_mw * 92 / 100)
++						s_step = 1;
++				}
++				clpc->power_mw = mw;
++				poll_ms = apple_clpc_sustained_poll_ms(mw, sustained_mw,
++								       any_throttled ||
++								       s_step < 0);
++				clpc->power_poll_next = now + msecs_to_jiffies(poll_ms);
+ 			}
+-			clpc->power_mw = mw;
+ 			for (i = 0; i < clpc->nr_clusters; i++) {
+ 				struct apple_clpc_cluster *cl = &clpc->clusters[i];
+ 
+@@ -1671,6 +1727,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ 			for (i = 0; i < clpc->nr_clusters; i++)
+ 				clpc->clusters[i].power_khz = 0;
+ 			clpc->power_mw = -1;
++			clpc->power_poll_next = now;
+ 		}
+ 		apple_clpc_e_cap(clpc, policy);
+ 	}
+@@ -1750,6 +1807,7 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
+ 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
+ 		if (state[rail] > demand[rail])
+ 			reason |= APPLE_CLPC_REASON_HOLD;
++	apple_clpc_steady_step(clpc, clpc->last_floor, floor, reason);
+ 	clpc->last_floor = floor;
+ 	clpc->last_reason = reason;
+ 	clpc->last_vote_ns = ktime_get_mono_fast_ns();
+@@ -1982,6 +2040,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
+ 	}
+ 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
+ 		clpc->vote[rail].state = 0;
++	clpc->steady_streak = 0;
+ 	if (clpc->ane_qos_khz &&
+ 	    freq_qos_update_request(&clpc->ane_qos, FREQ_QOS_MIN_DEFAULT_VALUE) >= 0)
+ 		clpc->ane_qos_khz = 0;
+@@ -2292,6 +2351,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
+ 
+ 	clpc->profile = PLATFORM_PROFILE_BALANCED;
+ 	clpc->power_next = jiffies;
++	clpc->power_poll_next = jiffies;
+ 	clpc->power_mw = -1;
+ 	if (!clpc->hw->low_power_machine || of_machine_is_compatible(clpc->hw->low_power_machine))
+ 		clpc->low_power_khz = clpc->hw->low_power_khz;
+@@ -2342,6 +2402,8 @@ static int apple_clpc_resume(struct device *dev)
+ 	for_each_possible_cpu(cpu)
+ 		clpc->wall[cpu] = 0;
+ 	clpc->power_next = jiffies;
++	clpc->power_poll_next = jiffies;
++	clpc->steady_streak = 0;
+ 	WRITE_ONCE(clpc->stopped, false);
+ 	apple_clpc_queue(clpc, true);
+ 	mutex_unlock(&clpc->sample_lock);
+@@ -3005,12 +3067,65 @@ static void apple_clpc_idle_timers_policy_test(struct kunit *test)
+ 	WRITE_ONCE(idle_on_time, saved);
+ }
+ 
++static void apple_clpc_steady_delay_test(struct kunit *test)
++{
++	struct apple_clpc clpc = {};
++	unsigned int i;
++
++	KUNIT_EXPECT_EQ(test, apple_clpc_active_delay_ms(&clpc),
++			(unsigned int)APPLE_CLPC_SAMPLE_MS);
++
++	for (i = 0; i < APPLE_CLPC_STEADY_SAMPLES - 1; i++) {
++		apple_clpc_steady_step(&clpc, 0x35, 0x35, APPLE_CLPC_REASON_CPU);
++		KUNIT_EXPECT_EQ(test, apple_clpc_active_delay_ms(&clpc),
++				(unsigned int)APPLE_CLPC_SAMPLE_MS);
++	}
++	apple_clpc_steady_step(&clpc, 0x35, 0x35, APPLE_CLPC_REASON_CPU);
++	KUNIT_EXPECT_EQ(test, apple_clpc_active_delay_ms(&clpc),
++			(unsigned int)APPLE_CLPC_STEADY_MS);
++
++	/* Entering hold immediately snaps back to 4 ms sampling. */
++	apple_clpc_steady_step(&clpc, 0x35, 0x35, APPLE_CLPC_REASON_HOLD);
++	KUNIT_EXPECT_EQ(test, clpc.steady_streak, 0U);
++	KUNIT_EXPECT_EQ(test, apple_clpc_active_delay_ms(&clpc),
++			(unsigned int)APPLE_CLPC_SAMPLE_MS);
++
++	/* Floor change or low-power mode resets streak too. */
++	clpc.steady_streak = APPLE_CLPC_STEADY_SAMPLES;
++	apple_clpc_steady_step(&clpc, 0x35, 0x12, APPLE_CLPC_REASON_CPU);
++	KUNIT_EXPECT_EQ(test, clpc.steady_streak, 0U);
++
++	clpc.steady_streak = APPLE_CLPC_STEADY_SAMPLES;
++	clpc.low_power = true;
++	apple_clpc_steady_step(&clpc, 0x35, 0x35, APPLE_CLPC_REASON_CPU);
++	KUNIT_EXPECT_EQ(test, clpc.steady_streak, 0U);
++}
++
++static void apple_clpc_sustained_poll_cadence_test(struct kunit *test)
++{
++	/* Sub-80% PHPC with no active throttle backs off to 500 ms. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_poll_ms(7100, 15500, false),
++			(unsigned int)APPLE_CLPC_SUB_BUDGET_MS);
++	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_poll_ms(12399, 15500, false),
++			(unsigned int)APPLE_CLPC_SUB_BUDGET_MS);
++
++	/* At or above 80% budget, or while throttled, stays at 100 ms. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_poll_ms(12400, 15500, false),
++			(unsigned int)APPLE_CLPC_POWER_MS);
++	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_poll_ms(7100, 15500, true),
++			(unsigned int)APPLE_CLPC_POWER_MS);
++	KUNIT_EXPECT_EQ(test, apple_clpc_sustained_poll_ms(-1, 15500, false),
++			(unsigned int)APPLE_CLPC_POWER_MS);
++}
++
+ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_all_core_window_test),
+ 	KUNIT_CASE(apple_clpc_sustained_power_test),
+ 	KUNIT_CASE(apple_clpc_j604_power_defaults_test),
+ 	KUNIT_CASE(apple_clpc_j604_idle_on_time_test),
+ 	KUNIT_CASE(apple_clpc_idle_timers_policy_test),
++	KUNIT_CASE(apple_clpc_steady_delay_test),
++	KUNIT_CASE(apple_clpc_sustained_poll_cadence_test),
+ 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
+ 	KUNIT_CASE(apple_clpc_ane_states_test),
+ 	KUNIT_CASE(apple_clpc_ane_cluster_test),

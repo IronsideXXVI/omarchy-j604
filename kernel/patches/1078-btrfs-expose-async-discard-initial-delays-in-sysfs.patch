@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 00:23:43 -0600
+Subject: [PATCH 1078/1087] btrfs: expose async discard initial delays in sysfs
+
+Btrfs async discard holds freed extents in active data block groups for a
+hardcoded 120 s (BTRFS_DISCARD_DELAY) and empty block groups for 10 s
+(BTRFS_DISCARD_UNUSED_DELAY). On fast NVMe SSDs with a dynamic pSLC write
+cache (such as Apple ANS2), holding multi-MiB freed extents untrimmed for
+up to two minutes leaves the FTL free pool under-provisioned during
+back-to-back write bursts and loses untrimmed state across quick reboots.
+
+Expose discard_delay_ms (default 120000 ms) and discard_unused_delay_ms
+(default 10000 ms) as read-write attributes under
+/sys/fs/btrfs/<uuid>/discard/, preserving existing defaults identically.
+When updated via sysfs, clamp already-queued block groups down to the new
+deadline and reschedule discard work immediately.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ fs/btrfs/discard.c | 53 ++++++++++++++++++++++++++++++++++------
+ fs/btrfs/discard.h |  8 ++++++
+ fs/btrfs/fs.h      |  2 ++
+ fs/btrfs/sysfs.c   | 61 ++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 116 insertions(+), 8 deletions(-)
+
+diff --git a/fs/btrfs/discard.c b/fs/btrfs/discard.c
+index 1c304bf47..2eb84b625 100644
+--- a/fs/btrfs/discard.c
++++ b/fs/btrfs/discard.c
+@@ -52,10 +52,6 @@
+  * tradeoff between discard state accuracy and the cost of accounting.
+  */
+ 
+-/* This is an initial delay to give some chance for block reuse */
+-#define BTRFS_DISCARD_DELAY		(120ULL * NSEC_PER_SEC)
+-#define BTRFS_DISCARD_UNUSED_DELAY	(10ULL * NSEC_PER_SEC)
+-
+ #define BTRFS_DISCARD_MIN_DELAY_MSEC	(1UL)
+ #define BTRFS_DISCARD_MAX_DELAY_MSEC	(1000UL)
+ #define BTRFS_DISCARD_MAX_IOPS		(1000U)
+@@ -97,10 +93,12 @@ static void __add_to_discard_list(struct btrfs_discard_ctl *discard_ctl,
+ 
+ 	if (list_empty(&block_group->discard_list) ||
+ 	    block_group->discard_index == BTRFS_DISCARD_INDEX_UNUSED) {
++		u64 delay_ns = (u64)READ_ONCE(discard_ctl->discard_delay_ms) *
++			       NSEC_PER_MSEC;
++
+ 		if (block_group->discard_index == BTRFS_DISCARD_INDEX_UNUSED)
+ 			block_group->discard_index = BTRFS_DISCARD_INDEX_START;
+-		block_group->discard_eligible_time = (ktime_get_ns() +
+-						      BTRFS_DISCARD_DELAY);
++		block_group->discard_eligible_time = ktime_get_ns() + delay_ns;
+ 		block_group->discard_state = BTRFS_DISCARD_RESET_CURSOR;
+ 	}
+ 	if (list_empty(&block_group->discard_list))
+@@ -128,6 +126,7 @@ static void add_to_discard_unused_list(struct btrfs_discard_ctl *discard_ctl,
+ 				       struct btrfs_block_group *block_group)
+ {
+ 	bool queued;
++	u64 delay_ns;
+ 
+ 	spin_lock(&discard_ctl->lock);
+ 
+@@ -140,9 +139,10 @@ static void add_to_discard_unused_list(struct btrfs_discard_ctl *discard_ctl,
+ 
+ 	list_del_init(&block_group->discard_list);
+ 
++	delay_ns = (u64)READ_ONCE(discard_ctl->discard_unused_delay_ms) *
++		   NSEC_PER_MSEC;
+ 	block_group->discard_index = BTRFS_DISCARD_INDEX_UNUSED;
+-	block_group->discard_eligible_time = (ktime_get_ns() +
+-					      BTRFS_DISCARD_UNUSED_DELAY);
++	block_group->discard_eligible_time = ktime_get_ns() + delay_ns;
+ 	block_group->discard_state = BTRFS_DISCARD_RESET_CURSOR;
+ 	if (!queued)
+ 		btrfs_get_block_group(block_group);
+@@ -480,6 +480,40 @@ void btrfs_discard_schedule_work(struct btrfs_discard_ctl *discard_ctl,
+ 	spin_unlock(&discard_ctl->lock);
+ }
+ 
++/*
++ * Update the initial async discard delay for unused or active block groups
++ * and clamp already-queued block groups down to the new deadline.
++ */
++void btrfs_discard_update_delay(struct btrfs_discard_ctl *discard_ctl,
++				bool unused_list, u32 delay_ms)
++{
++	const u64 now = ktime_get_ns();
++	const u64 max_eligible = now + (u64)delay_ms * NSEC_PER_MSEC;
++	struct btrfs_block_group *block_group;
++	int start_idx = unused_list ? BTRFS_DISCARD_INDEX_UNUSED :
++				      BTRFS_DISCARD_INDEX_START;
++	int end_idx = unused_list ? BTRFS_DISCARD_INDEX_START :
++				    BTRFS_NR_DISCARD_LISTS;
++	int i;
++
++	spin_lock(&discard_ctl->lock);
++	if (unused_list)
++		WRITE_ONCE(discard_ctl->discard_unused_delay_ms, delay_ms);
++	else
++		WRITE_ONCE(discard_ctl->discard_delay_ms, delay_ms);
++
++	for (i = start_idx; i < end_idx; i++) {
++		list_for_each_entry(block_group, &discard_ctl->discard_list[i],
++				    discard_list) {
++			if (block_group->discard_eligible_time > max_eligible)
++				block_group->discard_eligible_time = max_eligible;
++		}
++	}
++
++	__btrfs_discard_schedule_work(discard_ctl, now, true);
++	spin_unlock(&discard_ctl->lock);
++}
++
+ /*
+  * Determine next step of a block_group.
+  *
+@@ -813,6 +847,9 @@ void btrfs_discard_init(struct btrfs_fs_info *fs_info)
+ 	atomic64_set(&discard_ctl->discardable_bytes, 0);
+ 	discard_ctl->max_discard_size = BTRFS_ASYNC_DISCARD_DEFAULT_MAX_SIZE;
+ 	discard_ctl->delay_ms = BTRFS_DISCARD_MAX_DELAY_MSEC;
++	discard_ctl->discard_delay_ms = BTRFS_DISCARD_DEFAULT_DELAY_MS;
++	discard_ctl->discard_unused_delay_ms =
++		BTRFS_DISCARD_DEFAULT_UNUSED_DELAY_MS;
+ 	discard_ctl->iops_limit = BTRFS_DISCARD_MAX_IOPS;
+ 	discard_ctl->kbps_limit = 0;
+ 	discard_ctl->discard_extent_bytes = 0;
+diff --git a/fs/btrfs/discard.h b/fs/btrfs/discard.h
+index 2c5e85394..d0e3a4696 100644
+--- a/fs/btrfs/discard.h
++++ b/fs/btrfs/discard.h
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/types.h>
+ #include <linux/sizes.h>
++#include <linux/time64.h>
+ 
+ struct btrfs_fs_info;
+ struct btrfs_discard_ctl;
+@@ -15,6 +16,11 @@ struct btrfs_block_group;
+ #define BTRFS_ASYNC_DISCARD_MAX_FILTER			(SZ_1M)
+ #define BTRFS_ASYNC_DISCARD_MIN_FILTER			(SZ_32K)
+ 
++/* Default and maximum configurable initial delays before async discard */
++#define BTRFS_DISCARD_DEFAULT_DELAY_MS			(120U * MSEC_PER_SEC)
++#define BTRFS_DISCARD_DEFAULT_UNUSED_DELAY_MS		(10U * MSEC_PER_SEC)
++#define BTRFS_DISCARD_MAX_CONFIG_DELAY_MS		(24U * 3600U * MSEC_PER_SEC)
++
+ /* List operations */
+ void btrfs_discard_check_filter(struct btrfs_block_group *block_group, u64 bytes);
+ 
+@@ -25,6 +31,8 @@ void btrfs_discard_queue_work(struct btrfs_discard_ctl *discard_ctl,
+ 			      struct btrfs_block_group *block_group);
+ void btrfs_discard_schedule_work(struct btrfs_discard_ctl *discard_ctl,
+ 				 bool override);
++void btrfs_discard_update_delay(struct btrfs_discard_ctl *discard_ctl,
++				bool unused_list, u32 delay_ms);
+ 
+ /* Update operations */
+ void btrfs_discard_calc_delay(struct btrfs_discard_ctl *discard_ctl);
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+index 10e15a319..777375c47 100644
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -447,6 +447,8 @@ struct btrfs_discard_ctl {
+ 	atomic64_t discardable_bytes;
+ 	u64 max_discard_size;
+ 	u64 delay_ms;
++	u32 discard_delay_ms;
++	u32 discard_unused_delay_ms;
+ 	u32 iops_limit;
+ 	u32 kbps_limit;
+ 	u64 discard_extent_bytes;
+diff --git a/fs/btrfs/sysfs.c b/fs/btrfs/sysfs.c
+index 39cb01ee4..54c188501 100644
+--- a/fs/btrfs/sysfs.c
++++ b/fs/btrfs/sysfs.c
+@@ -614,6 +614,65 @@ static ssize_t btrfs_discard_max_discard_size_store(struct kobject *kobj,
+ BTRFS_ATTR_RW(discard, max_discard_size, btrfs_discard_max_discard_size_show,
+ 	      btrfs_discard_max_discard_size_store);
+ 
++static ssize_t btrfs_discard_delay_ms_show(struct kobject *kobj,
++					   struct kobj_attribute *a,
++					   char *buf)
++{
++	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
++
++	return sysfs_emit(buf, "%u\n",
++			  READ_ONCE(fs_info->discard_ctl.discard_delay_ms));
++}
++
++static ssize_t btrfs_discard_delay_ms_store(struct kobject *kobj,
++					    struct kobj_attribute *a,
++					    const char *buf, size_t len)
++{
++	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
++	struct btrfs_discard_ctl *discard_ctl = &fs_info->discard_ctl;
++	u32 delay_ms;
++	int ret;
++
++	ret = kstrtou32(buf, 10, &delay_ms);
++	if (ret || delay_ms > BTRFS_DISCARD_MAX_CONFIG_DELAY_MS)
++		return -EINVAL;
++
++	btrfs_discard_update_delay(discard_ctl, false, delay_ms);
++	return len;
++}
++BTRFS_ATTR_RW(discard, discard_delay_ms, btrfs_discard_delay_ms_show,
++	      btrfs_discard_delay_ms_store);
++
++static ssize_t btrfs_discard_unused_delay_ms_show(struct kobject *kobj,
++						  struct kobj_attribute *a,
++						  char *buf)
++{
++	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
++
++	return sysfs_emit(buf, "%u\n",
++			  READ_ONCE(fs_info->discard_ctl.discard_unused_delay_ms));
++}
++
++static ssize_t btrfs_discard_unused_delay_ms_store(struct kobject *kobj,
++						   struct kobj_attribute *a,
++						   const char *buf, size_t len)
++{
++	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
++	struct btrfs_discard_ctl *discard_ctl = &fs_info->discard_ctl;
++	u32 delay_ms;
++	int ret;
++
++	ret = kstrtou32(buf, 10, &delay_ms);
++	if (ret || delay_ms > BTRFS_DISCARD_MAX_CONFIG_DELAY_MS)
++		return -EINVAL;
++
++	btrfs_discard_update_delay(discard_ctl, true, delay_ms);
++	return len;
++}
++BTRFS_ATTR_RW(discard, discard_unused_delay_ms,
++	      btrfs_discard_unused_delay_ms_show,
++	      btrfs_discard_unused_delay_ms_store);
++
+ /*
+  * Per-filesystem stats for discard (when mounted with discard=async).
+  *
+@@ -625,6 +684,8 @@ static const struct attribute *discard_attrs[] = {
+ 	BTRFS_ATTR_PTR(discard, discard_bitmap_bytes),
+ 	BTRFS_ATTR_PTR(discard, discard_bytes_saved),
+ 	BTRFS_ATTR_PTR(discard, discard_extent_bytes),
++	BTRFS_ATTR_PTR(discard, discard_delay_ms),
++	BTRFS_ATTR_PTR(discard, discard_unused_delay_ms),
+ 	BTRFS_ATTR_PTR(discard, iops_limit),
+ 	BTRFS_ATTR_PTR(discard, kbps_limit),
+ 	BTRFS_ATTR_PTR(discard, max_discard_size),

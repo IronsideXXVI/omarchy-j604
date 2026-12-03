@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 22:22:50 -0600
+Subject: [PATCH 1067/1087] soc: apple: sleep: add optional T8132 AMCC1 stop
+ and AON/MCC sleep diagnostics
+
+On T8132 (J604), the live ADT exposes two AMCC apertures (0x220000000 and
+0x222000000, two planes each) and four enabled LPDDR5X DCS channels
+(amcc-enable-mask 0x55: CH0 0x220400580, CH2 0x220800580, CH4 0x222400580,
+CH6 0x222800580). t8132_sleep_mcc_stop() currently steps down only AMCC0
+(amcc0..1, mcc0..1) and MCC_LANES on mcc0.
+
+- Add amcc2 (0x222024000), amcc3 (0x222064000), mcc2 (0x222400580), and
+  mcc3 (0x222800580) to t8132.dtsi and map optional extra numbered
+  amcc/mcc blocks in apple_sleep_map_regs() without breaking older DTBs.
+- Add runtime-writable apple_sleep.t8132_stop_amcc1 (default 0): bit 0
+  steps down all mapped AMCC planes and DCS channel enables; bit 1 also
+  steps down MCC_LANES on every active channel.
+- Add runtime-writable apple_sleep.t8132_dump_aon_ps (default off) to log
+  pre-stop AMCC/MCC register values and all non-zero AON PMGR words
+  (including apple,ps-aon-absent entries) at commit vs wake, stored
+  inline in struct apple_sleep so t8132_pre_commit() cleans them to PoC.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ arch/arm64/boot/dts/apple/t8132.dtsi |   9 +-
+ drivers/soc/apple/sleep.c            | 152 ++++++++++++++++++++++++++-
+ 2 files changed, 154 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t8132.dtsi b/arch/arm64/boot/dts/apple/t8132.dtsi
+index 0f8ee8a51..892adcd3a 100644
+--- a/arch/arm64/boot/dts/apple/t8132.dtsi
++++ b/arch/arm64/boot/dts/apple/t8132.dtsi
+@@ -606,13 +606,18 @@
+ 			      <0x3 0x803d0bc8 0x0 0x10>,
+ 			      <0x3 0x80058000 0x0 0x10004>,
+ 			      <0x3 0x80780010 0x0 0x4>,
+-			      <0x3 0x8079c000 0x0 0x4000>;
++			      <0x3 0x8079c000 0x0 0x4000>,
++			      <0x2 0x22024000 0x0 0x1000>,
++			      <0x2 0x22064000 0x0 0x1000>,
++			      <0x2 0x22400580 0x0 0x10>,
++			      <0x2 0x22800580 0x0 0x10>;
+ 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
+ 				    "commit", "wdt", "aon-misc", "wake",
+ 				    "amcc0", "amcc1", "pmc-dcp",
+ 				    "dvfm-e", "dvfm-p", "spmi", "pmc-voters", "dcs",
+ 				    "ps-aon", "spmi-a0", "clk-mux", "mcc0", "mcc1",
+-				    "ptd", "clk-perf", "cluster-dcs", "ps-prot";
++				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
++				    "amcc2", "amcc3", "mcc2", "mcc3";
+ 			/*
+ 			 * The same sources as T8140's, by name, from the J713 ADT's
+ 			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,
+diff --git a/drivers/soc/apple/sleep.c b/drivers/soc/apple/sleep.c
+index 86442df4f..d7f16b8db 100644
+--- a/drivers/soc/apple/sleep.c
++++ b/drivers/soc/apple/sleep.c
+@@ -350,6 +350,16 @@ module_param(t8132_aon_auto_gate, bool, 0644);
+ MODULE_PARM_DESC(t8132_aon_auto_gate,
+ 		 "T8132: enable PMGR AUTO_ENABLE on AON blocks (0x0, 0x58..0x70, 0xa8) at commit as macOS does (default on)");
+ 
++static unsigned int t8132_stop_amcc1;
++module_param(t8132_stop_amcc1, uint, 0644);
++MODULE_PARM_DESC(t8132_stop_amcc1,
++		 "T8132: bit 0 steps down AMCC1 planes (amcc2..3) and DCS channels (mcc2..3) at commit; bit 1 also steps down MCC_LANES on mcc1..3 (default 0)");
++
++static bool t8132_dump_aon_ps;
++module_param(t8132_dump_aon_ps, bool, 0644);
++MODULE_PARM_DESC(t8132_dump_aon_ps,
++		 "T8132: log all non-zero AON PMGR words (including absent list) and AMCC/MCC pre-stop values across deep sleep (default off)");
++
+ /*
+  * How the J604's macOS takes its displays down (q-pwr-s2r-1 and the Nov 13 record): every
+  * complex raised to on with AUTO_ENABLE and its power-gate retention released first, then
+@@ -394,6 +404,7 @@ MODULE_PARM_DESC(display_bridge,
+ #define SLEEP_CLK_MUX_MAX	4
+ #define SLEEP_CLLT_MAX		4
+ #define SLEEP_AMCC_MAX		16
++#define SLEEP_PS_AON_DIAG_MAX	64
+ 
+ /* cpm-dvfm */
+ #define DVFM_CTL		0x178
+@@ -627,6 +638,15 @@ struct apple_sleep {
+ 	unsigned long *driver_down;
+ 	void __iomem *clk_mux;
+ 	void __iomem *mcc[MCC_CHANNELS];
++	unsigned int nmcc_mapped;
++	unsigned int namcc_mapped;
++	bool ps_aon_diag_valid;
++	u32 ps_aon_diag_commit[SLEEP_PS_AON_DIAG_MAX];
++	bool mcc_diag_valid;
++	u64 amcc_en_pre[4];
++	u64 amcc_st_pre[4];
++	u32 mcc_en_pre[4];
++	u32 mcc_ln_pre[4];
+ 	void __iomem *ptd;
+ 	void __iomem *clk_perf;
+ 	void __iomem *cluster_dcs;
+@@ -2923,6 +2943,53 @@ static void sleep_ps_report_off(struct apple_sleep *s, const char *name,
+ 		dev_info(s->dev, "%s: all words on at the commit were on at the wake\n", name);
+ }
+ 
++static void sleep_ps_report_aon_diag(struct apple_sleep *s)
++{
++	const struct apple_sleep_words *aon = &s->soc->ps_aon_all;
++	unsigned int count = min_t(unsigned int, aon->count,
++				   ARRAY_SIZE(s->ps_aon_diag_commit));
++	char buf[384];
++	unsigned int i;
++	int len = 0;
++
++	if (s->mcc_diag_valid) {
++		unsigned int namcc = min_t(unsigned int, s->namcc_mapped,
++					   ARRAY_SIZE(s->amcc_en_pre));
++		unsigned int nmcc = min_t(unsigned int, s->nmcc_mapped,
++					  ARRAY_SIZE(s->mcc_en_pre));
++
++		s->mcc_diag_valid = false;
++		for (i = 0; i < namcc; i++)
++			dev_info(s->dev, "AMCC%u pre-stop: enables %#llx stages %#llx\n",
++				 i, s->amcc_en_pre[i], s->amcc_st_pre[i]);
++		for (i = 0; i < nmcc; i++)
++			dev_info(s->dev, "MCC%u pre-stop: enables %#x lanes %#x\n",
++				 i, s->mcc_en_pre[i], s->mcc_ln_pre[i]);
++	}
++
++	if (!s->ps_aon_diag_valid)
++		return;
++	s->ps_aon_diag_valid = false;
++
++	for (i = 0; i < count; i++) {
++		u32 off = aon->offset[i];
++		u32 pre = s->ps_aon_diag_commit[i];
++		u32 post = s->ps_aon_woke[i];
++
++		if (!pre && !post)
++			continue;
++		if (len > (int)sizeof(buf) - 48) {
++			dev_info(s->dev, "AON PS dump:%s\n", buf);
++			len = 0;
++		}
++		len += scnprintf(buf + len, sizeof(buf) - len, " %#x%s=%#x->%#x",
++				 off, sleep_ps_absent(s, true, off) ? "*" : "",
++				 pre, post);
++	}
++	if (len)
++		dev_info(s->dev, "AON PS dump:%s\n", buf);
++}
++
+ static void sleep_ps_rewake_report(struct apple_sleep *s)
+ {
+ 	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
+@@ -2932,6 +2999,7 @@ static void sleep_ps_rewake_report(struct apple_sleep *s)
+ 		sleep_ps_report_off(s, "PMGR", all, s->ps_commit, s->ps_woke);
+ 		sleep_ps_report_off(s, "AON PMGR", aon, s->ps_aon_commit, s->ps_aon_woke);
+ 	}
++	sleep_ps_report_aon_diag(s);
+ 
+ 	dev_dbg(s->dev, "power words: %u written back, %u not on in time\n", s->ps_rewoken,
+ 		s->ps_rewake_timeouts);
+@@ -3556,18 +3624,44 @@ static void t8132_sleep_mcc_stop(struct apple_sleep *s)
+ {
+ 	static const u8 order[] = { 8, 0, 1, 2, 3, 4, 9, 5, 6, 7 };
+ 	static const u8 stages[] = { 0, 1, 2 };
+-	int i, plane, ch;
++	unsigned int mode = READ_ONCE(t8132_stop_amcc1);
++	unsigned int namcc = (mode & BIT(0)) ? s->namcc_mapped : s->soc->namcc;
++	unsigned int nmcc = (mode & BIT(0)) ? s->nmcc_mapped : s->soc->nmcc;
++	unsigned int i, plane, ch;
++
++	s->mcc_diag_valid = false;
++	if (READ_ONCE(t8132_dump_aon_ps) || mode) {
++		unsigned int diag_amcc = min_t(unsigned int, s->namcc_mapped,
++					       ARRAY_SIZE(s->amcc_en_pre));
++		unsigned int diag_mcc = min_t(unsigned int, s->nmcc_mapped,
++					      ARRAY_SIZE(s->mcc_en_pre));
++
++		for (plane = 0; plane < diag_amcc; plane++) {
++			s->amcc_en_pre[plane] = readq(s->amcc[plane] + T8132_AMCC_ENABLES);
++			s->amcc_st_pre[plane] = readq(s->amcc[plane] + T8132_AMCC_STAGES);
++		}
++		for (ch = 0; ch < diag_mcc; ch++) {
++			s->mcc_en_pre[ch] = readl(s->mcc[ch] + MCC_ENABLES);
++			s->mcc_ln_pre[ch] = readl(s->mcc[ch] + MCC_LANES);
++		}
++		s->mcc_diag_valid = true;
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(order); i++)
+-		for (plane = 0; plane < s->soc->namcc; plane++)
++		for (plane = 0; plane < namcc; plane++)
+ 			t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_ENABLES, &order[i], 1);
+ 
+-	for (ch = 0; ch < s->soc->nmcc; ch++)
++	for (ch = 0; ch < nmcc; ch++)
+ 		t8132_mcc_step_down(s->mcc[ch] + MCC_ENABLES);
+ 
+-	t8132_mcc_step_down(s->mcc[0] + MCC_LANES);
++	if (mode & BIT(1)) {
++		for (ch = 0; ch < nmcc; ch++)
++			t8132_mcc_step_down(s->mcc[ch] + MCC_LANES);
++	} else {
++		t8132_mcc_step_down(s->mcc[0] + MCC_LANES);
++	}
+ 
+-	for (plane = 0; plane < s->soc->namcc; plane++)
++	for (plane = 0; plane < namcc; plane++)
+ 		t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_STAGES, stages,
+ 				      ARRAY_SIZE(stages));
+ }
+@@ -3637,6 +3731,17 @@ static void t8132_last_mile(struct apple_sleep *s)
+ 			       s->ps_aon + off);
+ 		}
+ 	}
++
++	s->ps_aon_diag_valid = false;
++	if (READ_ONCE(t8132_dump_aon_ps)) {
++		const struct apple_sleep_words *aon = &soc->ps_aon_all;
++		unsigned int count = min_t(unsigned int, aon->count,
++					   ARRAY_SIZE(s->ps_aon_diag_commit));
++
++		for (i = 0; i < count; i++)
++			s->ps_aon_diag_commit[i] = readl(s->ps_aon + aon->offset[i]);
++		s->ps_aon_diag_valid = true;
++	}
+ }
+ 
+ /* What the commit has dirtied since the sweep: this stack and the driver's state. */
+@@ -4703,6 +4808,33 @@ static int apple_sleep_map_numbered(struct apple_sleep *s, const char *prefix,
+ 	return 0;
+ }
+ 
++static int apple_sleep_map_numbered_opt(struct apple_sleep *s, const char *prefix,
++					void __iomem **regs, unsigned int start,
++					unsigned int max, unsigned int *mapped)
++{
++	char name[16];
++	unsigned int i;
++
++	for (i = start; i < max; i++) {
++		void __iomem *base;
++
++		snprintf(name, sizeof(name), "%s%u", prefix, i);
++		base = apple_sleep_map(s->dev, name);
++		if (IS_ERR(base)) {
++			int err = PTR_ERR(base);
++
++			if (err == -ENOMEM)
++				return dev_err_probe(s->dev, err, "cannot map %s registers\n",
++						     name);
++			break;
++		}
++		regs[i] = base;
++	}
++
++	*mapped = i;
++	return 0;
++}
++
+ static int apple_sleep_map_regs(struct apple_sleep *s)
+ {
+ 	int i, ret;
+@@ -4719,10 +4851,18 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
+ 	ret = apple_sleep_map_numbered(s, "mcc", s->mcc, s->soc->nmcc);
+ 	if (ret)
+ 		return ret;
++	ret = apple_sleep_map_numbered_opt(s, "mcc", s->mcc, s->soc->nmcc, MCC_CHANNELS,
++					   &s->nmcc_mapped);
++	if (ret)
++		return ret;
+ 
+ 	ret = apple_sleep_map_numbered(s, "amcc", s->amcc, s->soc->namcc);
+ 	if (ret)
+ 		return ret;
++	ret = apple_sleep_map_numbered_opt(s, "amcc", s->amcc, s->soc->namcc, SLEEP_AMCC_MAX,
++					   &s->namcc_mapped);
++	if (ret)
++		return ret;
+ 
+ 	/* Lowering an unbound display clears its clock protection first. */
+ 	if (s->soc->lower_unbound_displays) {
+@@ -5357,6 +5497,8 @@ static const u32 t8132_ps_aon_all[] = {
+ 	0x8080, 0x8088,
+ };
+ 
++static_assert(ARRAY_SIZE(t8132_ps_aon_all) <= SLEEP_PS_AON_DIAG_MAX);
++
+ static const u32 t8132_ps_wake_order[] = {
+ 	0xc00, 0x110, 0x118, 0x120, 0x178, 0x2d0, 0x2d8, 0x2e0,
+ 	0x3c8, 0x3d0, 0x3d8, 0x3e0, 0x3e8, 0x3f0, 0x488, 0x490,

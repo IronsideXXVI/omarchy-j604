@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 20:12:34 -0600
+Subject: [PATCH 1072/1087] PCI: apple, wifi: brcmfmac: power off radio port00
+ in s2idle when wake disabled
+
+Extend the unmanaged radio port00 power-off path (pwren-gpios / gP13)
+to PM_SUSPEND_TO_IDLE behind runtime-writable
+pcie_apple.radio_s2idle_poweroff (0644, default on).
+
+During suspend-to-idle noirq, power off port00 only when every child
+endpoint beneath port00 has saved PCI state and has neither
+device_may_wakeup() nor a wake IRQ armed, keeping WoWLAN and Bluetooth
+remote wakeup intact whenever enabled. On wake, reuse the existing
+non-firmware relink path to reassert pwren with the 150 ms Tpvperl
+settle delay, retrain the link, and restore the port DART.
+
+In brcmf_pcie_pm_leave_D3(), detect a cold-powered-off chip on the
+s2idle_d0 resume path (intmask == 0 or 0xffffffff after
+pci_restore_state) and proceed to the existing cold reprobe path, while
+keeping instant hot wake whenever radio_s2idle_poweroff is disabled or a
+wake source kept the rail powered.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        |  18 ++-
+ drivers/pci/controller/pcie-apple.c           | 120 ++++++++++++++----
+ 2 files changed, 113 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index da80137a6..27bcebea9 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3508,10 +3508,24 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	}
+ 
+ 	if (devinfo->s2idle_d0) {
++		u32 intmask;
++
+ 		devinfo->s2idle_d0 = false;
+ 		pci_restore_state(devinfo->pdev);
+-		brcmf_pcie_wowl_wake(bus, devinfo);
+-		return 0;
++		if (!pci_device_is_present(devinfo->pdev)) {
++			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
++			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
++			return -ENODEV;
++		}
++		intmask = brcmf_pcie_read_pcie32(devinfo,
++						 devinfo->reginfo->intmask);
++		if (intmask != 0 && intmask != 0xffffffff) {
++			brcmf_pcie_wowl_wake(bus, devinfo);
++			return 0;
++		}
++		/* Radio rail was cut during s2idle: run cold reprobe. */
++		goto cleanup;
+ 	}
+ 
+ 	if (!pci_device_is_present(devinfo->pdev)) {
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 484b1f2fd..4163943a7 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -23,6 +23,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/kernel.h>
+ #include <linux/iopoll.h>
++#include <linux/irq.h>
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/irqchip/irq-msi-lib.h>
+ #include <linux/irqdomain.h>
+@@ -83,6 +84,11 @@ module_param(radio_sleep_poweroff, bool, 0644);
+ MODULE_PARM_DESC(radio_sleep_poweroff,
+ 		 "Power off unmanaged radio port00 (pwren-gpios) during firmware deep sleep (default on)");
+ 
++static bool radio_s2idle_poweroff = true;
++module_param(radio_s2idle_poweroff, bool, 0644);
++MODULE_PARM_DESC(radio_s2idle_poweroff,
++		 "Power off unmanaged radio port00 (pwren-gpios) during suspend-to-idle when wake is disabled (default on)");
++
+ /* The card reader ports whose slot can power them down (apple_pcie_sd_init()). */
+ static LIST_HEAD(apple_pcie_sd_ports);
+ static DEFINE_MUTEX(apple_pcie_sd_lock);
+@@ -6481,6 +6487,34 @@ static bool apple_pcie_port_endpoints_asleep(struct apple_pcie *pcie,
+ 	return asleep;
+ }
+ 
++static bool apple_pcie_port_endpoints_s2idle_ok(struct apple_pcie *pcie,
++						struct apple_pcie_port *port)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	struct pci_dev *rp, *dev;
++	bool ok = true;
++
++	if (!bridge->bus)
++		return false;
++	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
++	if (!rp)
++		return false;
++	if (rp->subordinate) {
++		list_for_each_entry(dev, &rp->subordinate->devices, bus_list) {
++			struct irq_data *irqd = dev->irq ? irq_get_irq_data(dev->irq) : NULL;
++
++			if (device_may_wakeup(&dev->dev) ||
++			    (irqd && irqd_is_wakeup_set(irqd)) ||
++			    !dev->state_saved) {
++				ok = false;
++				break;
++			}
++		}
++	}
++	pci_dev_put(rp);
++	return ok;
++}
++
+ static void apple_pcie_relink_dart_quiesce(struct apple_pcie *pcie,
+ 					   struct apple_pcie_port *port)
+ {
+@@ -6494,6 +6528,29 @@ static void apple_pcie_relink_dart_quiesce(struct apple_pcie *pcie,
+ 	}
+ }
+ 
++static void apple_pcie_radio_poweroff_port(struct apple_pcie *pcie,
++					   struct apple_pcie_port *port,
++					   const char *reason)
++{
++	int ret;
++
++	apple_pcie_relink_dart_quiesce(pcie, port);
++	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++	rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
++	gpiod_set_value_cansleep(port->perst_gpio, 1);
++	usleep_range(1000, 1500);
++	ret = gpiod_set_value_cansleep(port->pwren_gpio, 0);
++	port->radio_powered_off = true;
++	if (ret)
++		dev_warn(pcie->dev,
++			 "port %pOF: failed to lower pwren for %s: %d\n",
++			 port->np, reason, ret);
++	else
++		dev_info(pcie->dev,
++			 "port %pOF: radio powered off for %s\n",
++			 port->np, reason);
++}
++
+ static void apple_pcie_relink_save(struct apple_pcie *pcie)
+ {
+ 	struct apple_pcie_port *port;
+@@ -6512,29 +6569,38 @@ static void apple_pcie_relink_save(struct apple_pcie *pcie)
+ 
+ 		if (!port->idx && READ_ONCE(radio_sleep_poweroff) &&
+ 		    port->pwren_gpio && port->perst_gpio &&
+-		    apple_pcie_port_endpoints_asleep(pcie, port)) {
+-			int ret;
+-
+-			apple_pcie_relink_dart_quiesce(pcie, port);
+-			apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+-			rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
+-			gpiod_set_value_cansleep(port->perst_gpio, 1);
+-			usleep_range(1000, 1500);
+-			ret = gpiod_set_value_cansleep(port->pwren_gpio, 0);
+-			port->radio_powered_off = true;
+-			if (ret)
+-				dev_warn(pcie->dev,
+-					 "port %pOF: failed to lower pwren for deep sleep: %d\n",
+-					 port->np, ret);
+-			else
+-				dev_info(pcie->dev,
+-					 "port %pOF: radio powered off for deep sleep\n",
+-					 port->np);
+-		}
++		    apple_pcie_port_endpoints_asleep(pcie, port))
++			apple_pcie_radio_poweroff_port(pcie, port, "deep sleep");
+ 	}
+ 	pcie->relink_armed = true;
+ }
+ 
++static void apple_pcie_relink_s2idle_save(struct apple_pcie *pcie)
++{
++	struct apple_pcie_port *port;
++	int i;
++
++	list_for_each_entry(port, &pcie->ports, entry) {
++		port->radio_powered_off = false;
++		if (port->idx || !port->pwren_gpio || !port->perst_gpio)
++			continue;
++		port->relink_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
++		if (!port->relink_up)
++			continue;
++		if (!apple_pcie_port_endpoints_s2idle_ok(pcie, port))
++			continue;
++
++		apple_pcie_port_disable_irq(port);
++		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
++		for_each_set_bit(i, port->sid_map, port->sid_map_sz)
++			port->saved_rid2sid[i] =
++				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
++
++		apple_pcie_radio_poweroff_port(pcie, port, "s2idle");
++		pcie->relink_armed = true;
++	}
++}
++
+ /*
+  * The commit sets the reference buffer off on the glue it stops and the power-off resets it
+  * there on the other ports; the loader clears it at boot, which probe relies on. Clear it,
+@@ -6643,9 +6709,9 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 				apple_sleep_radio_port_up();
+ 	} else {
+ 		/*
+-		 * Refused/aborted deep sleep: if the radio port was powered off
+-		 * during suspend_noirq, power it back on, retrain, and restore
+-		 * its DART before endpoints resume.
++		 * Refused/aborted deep sleep or s2idle radio power-off: power the
++		 * radio port back on, retrain, and restore its DART before endpoints
++		 * resume.
+ 		 */
+ 		list_for_each_entry(port, &pcie->ports, entry) {
+ 			if (!port->radio_powered_off)
+@@ -6655,7 +6721,7 @@ static int apple_pcie_relink(struct apple_pcie *pcie)
+ 			port->relink_ok = !err;
+ 			if (err) {
+ 				dev_err(pcie->dev,
+-					"port %pOF not back after aborted deep sleep: %d\n",
++					"port %pOF not back after radio power-off: %d\n",
+ 					port->np, err);
+ 				WRITE_ONCE(port->link_failed, true);
+ 				ret = ret ?: err;
+@@ -6723,6 +6789,14 @@ static int apple_pcie_suspend_noirq(struct device *dev)
+ 		return 0;
+ 	}
+ 
++	if (pcie->relink && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	    READ_ONCE(radio_s2idle_poweroff)) {
++		apple_pcie_relink_s2idle_save(pcie);
++		if (pm_suspend_no_platform() && pcie->num_pds)
++			return apple_pcie_hold_domains(pcie);
++		return 0;
++	}
++
+ 	/*
+ 	 * The managed J713 radio has a native port/DART recovery transaction.
+ 	 * Suspend-to-idle leaves its link in place (no power domain).

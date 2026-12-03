@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 00:20:08 -0600
+Subject: [PATCH 1075/1087] thermal: apple-pmp: probe cluster awake before
+ expiring cool dark hold
+
+On T8132 laptops with low idle wakeup rates (~68/s after TEO/PSI/G16
+idle fixes) or during GPU-bound workloads where CPU threads sleep on
+fences, microsecond poll wakes return to WFI-CL before PMP firmware
+scans the cluster thermal diode. All six die sensor records then stay
+-ENODATA until the dark hold expires (30 s on cool idle or 2 s under
+GPU load), causing spurious level-8 minimum CPU caps and 1.85 s 5 ms
+fast-poll recovery storms even though PMP immediately returns a valid
+die temperature within 5 ms once a cluster remains awake briefly.
+
+Add a strictly bounded pre-expiry cluster-wake probe in
+apple-pmp-thermal:
+- Add apple_pmp_dark_probe_clamp_ms() and apple_pmp_dark_probe_due() in
+  drivers/thermal/apple-pmp-hold.h to trigger only on the exact cool
+  (< 90 C) -ENODATA poll that would otherwise expire the dark hold while
+  the thermal zone is enabled and not in fault, cooling, or recovery.
+- Keep one CPU out of WFI with cpu_relax() + cond_resched() in 500 us
+  steps for at most dark_probe_ms (0644 module parameter, default 30 ms,
+  clamped to 0..50 ms, 0 disables), re-sampling PMP SRAM until a valid
+  reading or non-ENODATA error appears, and count probe invocations in
+  dark_probed_count (0444).
+- Preserve immediate fail-closed behavior for hot dies (>= 90 C),
+  non-ENODATA errors (-ENODEV/-EIO/-EAGAIN), disabled zones, active
+  cooling/recovery, and genuinely broken sensors that remain -ENODATA
+  past the bounded probe window.
+
+Extend apple-pmp-policy KUnit tests to cover clamping, idle and busy
+expiry triggers, non-mutation of hold state, and all fail-closed
+exclusions.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/thermal/apple-pmp-hold.h        | 40 ++++++++++
+ drivers/thermal/apple-pmp-policy-test.c | 98 +++++++++++++++++++++++++
+ drivers/thermal/apple-pmp-thermal.c     | 83 ++++++++++++++++++++-
+ 3 files changed, 217 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/thermal/apple-pmp-hold.h b/drivers/thermal/apple-pmp-hold.h
+index 99fe9b906..9f642b7f9 100644
+--- a/drivers/thermal/apple-pmp-hold.h
++++ b/drivers/thermal/apple-pmp-hold.h
+@@ -283,6 +283,46 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
+ 						  APPLE_PMP_GATED_IDLE_CAP_NS);
+ }
+ 
++/*
++ * Bounded pre-expiry cluster-wake probe policy:
++ * On quiet idle systems or GPU-heavy workloads with sleeping CPUs, brief
++ * microsecond poll wakes return to WFI-CL before PMP firmware scans the
++ * cluster's thermal diode, leaving all six die records -ENODATA until the
++ * dark hold expires. On the exact cool (< APPLE_PMP_GATED_HOLD_MC) poll that
++ * would otherwise fail closed with -ENODATA, hold one CPU out of WFI for at
++ * most @probe_ms (clamped to <= 50 ms) so PMP can publish a real hardware
++ * reading. A genuinely failed sensor still fails closed immediately once the
++ * bounded probe finishes.
++ */
++#define APPLE_PMP_DARK_PROBE_DEFAULT_MS	30U
++#define APPLE_PMP_DARK_PROBE_MAX_MS	50U
++#define APPLE_PMP_DARK_PROBE_STEP_US	500U
++
++static inline unsigned int apple_pmp_dark_probe_clamp_ms(unsigned int ms)
++{
++	return ms > APPLE_PMP_DARK_PROBE_MAX_MS ?
++	       APPLE_PMP_DARK_PROBE_MAX_MS : ms;
++}
++
++static inline bool
++apple_pmp_dark_probe_due(const struct apple_pmp_gated_hold *h,
++			 u64 now, int raw_ret, bool idle, u64 cap_ns,
++			 unsigned int probe_ms, bool enabled, bool cooling_busy)
++{
++	struct apple_pmp_gated_hold probe_copy;
++	long dummy = 0;
++
++	if (raw_ret != -ENODATA || !probe_ms || !enabled || cooling_busy)
++		return false;
++	if (!h->valid_ns || !h->real_valid_ns ||
++	    h->valid_mc >= APPLE_PMP_GATED_HOLD_MC)
++		return false;
++	probe_copy = *h;
++	return apple_pmp_gated_hold_sample_capped(&probe_copy, now, &dummy,
++						  raw_ret, idle, cap_ns) ==
++	       -ENODATA;
++}
++
+ /*
+  * Whether a zone disable comes from the thermal core giving up on the sensor.
+  * thermal_zone_broken_disable() runs in the task whose temperature read just
+diff --git a/drivers/thermal/apple-pmp-policy-test.c b/drivers/thermal/apple-pmp-policy-test.c
+index c59bb7df0..82a24c419 100644
+--- a/drivers/thermal/apple-pmp-policy-test.c
++++ b/drivers/thermal/apple-pmp-policy-test.c
+@@ -906,6 +906,103 @@ static void apple_pmp_test_cool_30s_hold_and_debounce(struct kunit *test)
+ 			-ENODATA);
+ }
+ 
++static void apple_pmp_test_dark_probe_policy(struct kunit *test)
++{
++	struct apple_pmp_gated_hold hold;
++	u64 t0 = 50000000000ULL;
++	long mc = 36000;
++
++	/* Probe duration clamping: 0 disables, >50 ms clamps to 50 ms. */
++	KUNIT_EXPECT_EQ(test, apple_pmp_dark_probe_clamp_ms(0), 0U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_dark_probe_clamp_ms(30), 30U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_dark_probe_clamp_ms(50), 50U);
++	KUNIT_EXPECT_EQ(test, apple_pmp_dark_probe_clamp_ms(250),
++			APPLE_PMP_DARK_PROBE_MAX_MS);
++
++	/* Seed a cool 36 C reading at t0. */
++	apple_pmp_gated_hold_reset(&hold);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t0, &mc, 0, true,
++							   APPLE_PMP_GATED_HOLD_MAX_NS),
++			0);
++
++	/* Before the 30 s idle cap expires, no probe is needed. */
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 29800000000ULL,
++						    -ENODATA, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, true, false));
++
++	/* At 30.0 s (expiry boundary), cool idle hold requests one bounded probe. */
++	KUNIT_EXPECT_TRUE(test,
++			  apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						   -ENODATA, true,
++						   APPLE_PMP_GATED_HOLD_MAX_NS,
++						   30, true, false));
++	/* Pure check must not mutate hold timestamps. */
++	KUNIT_EXPECT_EQ(test, hold.valid_ns, t0);
++	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, t0);
++
++	/* GPU-busy or CPU-busy expiry at 2.0 s while cool (< 90 C) also probes. */
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 1800000000ULL,
++						    -ENODATA, false,
++						    APPLE_PMP_GATED_HOLD_NS,
++						    30, true, false));
++	KUNIT_EXPECT_TRUE(test,
++			  apple_pmp_dark_probe_due(&hold, t0 + 2000000000ULL,
++						   -ENODATA, false,
++						   APPLE_PMP_GATED_HOLD_NS,
++						   30, true, false));
++
++	/* Disabled param, disabled zone, active cooling/fault, or non-ENODATA never probe. */
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -ENODATA, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    0, true, false));
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -ENODATA, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, false, false));
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -ENODATA, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, true, true));
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -ENODEV, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, true, false));
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -EIO, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, true, false));
++
++	/* Hot die (>= 90 C) never probes: fails closed immediately. */
++	mc = APPLE_PMP_GATED_HOLD_MC;
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_gated_hold_sample_capped(&hold, t0, &mc, 0, true,
++							   APPLE_PMP_GATED_HOLD_NS),
++			0);
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 2000000000ULL,
++						    -ENODATA, false,
++						    APPLE_PMP_GATED_HOLD_NS,
++						    30, true, false));
++
++	/* Unprimed hold (startup or post-fault) never probes. */
++	apple_pmp_gated_hold_reset(&hold);
++	KUNIT_EXPECT_FALSE(test,
++			   apple_pmp_dark_probe_due(&hold, t0 + 30000000000ULL,
++						    -ENODATA, true,
++						    APPLE_PMP_GATED_HOLD_MAX_NS,
++						    30, true, false));
++}
++
+ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_fault_recovery),
+ 	KUNIT_CASE(apple_pmp_test_poll_cadence),
+@@ -924,6 +1021,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
+ 	KUNIT_CASE(apple_pmp_test_gated_hold),
+ 	KUNIT_CASE(apple_pmp_test_gpu_gate_debounce),
+ 	KUNIT_CASE(apple_pmp_test_cool_30s_hold_and_debounce),
++	KUNIT_CASE(apple_pmp_test_dark_probe_policy),
+ 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
+ 	KUNIT_CASE(apple_pmp_test_zone_notify),
+ 	KUNIT_CASE(apple_pmp_test_fault_disable_origin),
+diff --git a/drivers/thermal/apple-pmp-thermal.c b/drivers/thermal/apple-pmp-thermal.c
+index 5b92f0c48..24370f61f 100644
+--- a/drivers/thermal/apple-pmp-thermal.c
++++ b/drivers/thermal/apple-pmp-thermal.c
+@@ -25,6 +25,7 @@
+ #include <linux/percpu.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_qos.h>
++#include <linux/processor.h>
+ #include <linux/sched.h>
+ #include <linux/soc/apple/cpufreq-thermal.h>
+ #include <linux/soc/apple/pmp-temps.h>
+@@ -105,7 +106,8 @@ static struct {
+ 	struct apple_pmp_gpu_gate gpu_gate;
+ 	struct apple_pmp_idle_tracker idle;
+ 	struct apple_pmp_zone_notify zone_notify;
+-	unsigned long long sample_count, governor_count, dark_held_count, dark_gated_count;
++	unsigned long long sample_count, governor_count, dark_held_count;
++	unsigned long long dark_gated_count, dark_probed_count;
+ 	struct apple_pmp_confirmation critical;
+ 	bool shutdown_requested;
+ 	struct hrtimer poll_timer;
+@@ -133,6 +135,8 @@ module_param_named(ready, pmp_thermal.ready, bool, 0444);
+ module_param_named(dark_held_count, pmp_thermal.dark_held_count, ullong, 0444);
+ /* Samples past the fixed 2 s that the scaled hold would keep but the GPU gate did not. */
+ module_param_named(dark_gated_count, pmp_thermal.dark_gated_count, ullong, 0444);
++/* Pre-expiry cluster-wake probes executed before failing closed on -ENODATA. */
++module_param_named(dark_probed_count, pmp_thermal.dark_probed_count, ullong, 0444);
+ 
+ /* Hold a cool die through a long all-dark spell while CPUs and GPU are idle
+  * (pmp-cooling.h, apple-pmp-hold.h). Off restores the fixed 2 s hold at the
+@@ -142,6 +146,10 @@ static bool dark_hold_scaled = true;
+ module_param(dark_hold_scaled, bool, 0644);
+ MODULE_PARM_DESC(dark_hold_scaled, "Scale the all-dark hold of a cool die up to 30 s while the GPU is idle (default Y)");
+ 
++static unsigned int dark_probe_ms = APPLE_PMP_DARK_PROBE_DEFAULT_MS;
++module_param(dark_probe_ms, uint, 0644);
++MODULE_PARM_DESC(dark_probe_ms, "Bounded cluster-wake probe in ms (0=off, max 50) before expiring a cool dark hold (default 30)");
++
+ static int apple_pmp_power_read_rails(unsigned int mw[3]);
+ 
+ static int apple_pmp_power_status(char *buffer, const struct kernel_param *kp)
+@@ -547,24 +555,91 @@ static int apple_pmp_sample(bool cpus_idle)
+ 	return ret;
+ }
+ 
++static bool apple_pmp_should_probe_dark(const struct apple_pmp_snapshot *snapshot,
++					int raw_ret, bool cpus_idle,
++					bool scaled, unsigned int probe_ms)
++{
++	struct apple_pmp_gpu_gate gate_copy;
++	long mc;
++	bool idle_gpu;
++	u64 probe_cap = APPLE_PMP_GATED_HOLD_NS;
++
++	if (raw_ret != -ENODATA || !probe_ms)
++		return false;
++
++	guard(mutex)(&pmp_thermal.lock);
++	gate_copy = pmp_thermal.gpu_gate;
++	mc = pmp_thermal.hold.valid_mc;
++	idle_gpu = apple_pmp_gpu_gate_idle(&gate_copy,
++					   pmp_thermal.power_error,
++					   pmp_thermal.rail_ns,
++					   pmp_thermal.rail_mw[2],
++					   snapshot->finished_ns, mc,
++					   pmp_thermal.hold.real_valid_ns != 0);
++	if (scaled && idle_gpu)
++		probe_cap = apple_pmp_gated_hold_ns(mc, true);
++	return apple_pmp_dark_probe_due(&pmp_thermal.hold,
++					snapshot->finished_ns, raw_ret,
++					cpus_idle && idle_gpu && scaled,
++					probe_cap, probe_ms,
++					pmp_thermal.enabled,
++					pmp_thermal.cooling.hard ||
++					pmp_thermal.cooling.level);
++}
++
++/*
++ * Keep one CPU out of WFI for a strictly bounded window so its cluster stays
++ * powered long enough for PMP firmware to publish a fresh die temperature
++ * record before a cool dark hold fails closed.
++ */
++static int apple_pmp_dark_probe(struct apple_pmp_snapshot *snapshot,
++				long *value, unsigned int probe_ms)
++{
++	u64 deadline = ktime_get_ns() + (u64)probe_ms * NSEC_PER_MSEC;
++	int ret = -ENODATA;
++
++	for (;;) {
++		u64 step_end = ktime_get_ns() +
++			       APPLE_PMP_DARK_PROBE_STEP_US * NSEC_PER_USEC;
++
++		if (step_end > deadline)
++			step_end = deadline;
++		while (ktime_get_ns() < step_end) {
++			cpu_relax();
++			cond_resched();
++		}
++		ret = apple_pmp_sample_all(snapshot, value);
++		if (ret != -ENODATA || ktime_get_ns() >= deadline)
++			return ret;
++	}
++}
++
+ static int __apple_pmp_sample(bool cpus_idle)
+ {
+ 	struct apple_pmp_snapshot snapshot;
+ 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
+ 	long value = 0;
+ 	bool was_confirmed;
+-	unsigned int old_level, level, poll_ms, i;
++	unsigned int old_level, level, poll_ms, probe_ms, i;
+ 	int old_reason, channel = -1, raw_ret, ret, guard_ret;
+ 	const char *reason;
+ 	bool scaled = READ_ONCE(dark_hold_scaled);
+-	bool gpu_idle, past_fixed = false;
++	bool gpu_idle, past_fixed = false, probed;
+ 	long prev_valid_mc;
+ 	u64 dark_ns = 0, cap_ns = APPLE_PMP_GATED_HOLD_NS;
+ 
++	probe_ms = apple_pmp_dark_probe_clamp_ms(READ_ONCE(dark_probe_ms));
++	raw_ret = apple_pmp_sample_all(&snapshot, &value);
++	probed = apple_pmp_should_probe_dark(&snapshot, raw_ret, cpus_idle,
++					     scaled, probe_ms);
++	if (probed)
++		raw_ret = apple_pmp_dark_probe(&snapshot, &value, probe_ms);
++
+ 	guard(mutex)(&pmp_thermal.lock);
++	if (probed)
++		pmp_thermal.dark_probed_count++;
+ 	old_level = pmp_thermal.guard_level;
+ 	old_reason = cooling->reason;
+-	raw_ret = apple_pmp_sample_all(&snapshot, &value);
+ 	ret = raw_ret;
+ 	prev_valid_mc = pmp_thermal.hold.valid_mc;
+ 	gpu_idle = apple_pmp_gpu_gate_idle(&pmp_thermal.gpu_gate,

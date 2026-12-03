@@ -1,0 +1,639 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 00:05:49 -0600
+Subject: [PATCH 1079/1087] ASoC: apple: aop_spkr: defer pw1 for idle
+ ring-backed sense capture
+
+The speaker protection daemon (speakersafetyd) keeps the ring-backed
+speaker sense capture front-end (j616-pcm-2 / pcm2c, stream.ring=true)
+open continuously while the playback stream (j616-pcm-1 / pcm1p) is
+closed. Today both be_startup() on the spkr capture back-end and
+pcm_open() on the ring front-end take a Service(spkr) user reference,
+pinning the AOP spkr service in STATE_PW1 (audio fabric and base-ns
+ADMAC powered) across the entire idle uptime and s2idle even though the
+sense ring allocates no ADMAC channel and transfers zero frames until
+playback prepare (be_prepare() -> Service::run()).
+
+Add a runtime-writable (0644) boolean module parameter
+snd_soc_aop.ring_idle_pw (default N / off) so the speaker service tracks
+non-ring users and ring-capture holders separately:
+
+- With ring_idle_pw=0 (default): behavior is unchanged; ring capture
+  holds STATE_PW1 as before.
+- With ring_idle_pw=1: ring-backed sense capture (be_startup/be_shutdown
+  on spkr capture and pcm_open/pcm_close on stream.ring=true) does not
+  pin STATE_PW1. When playback is closed, Service(spkr) releases the
+  sense ring and transitions cleanly to STATE_IDLE. When playback opens,
+  be_startup() raises STATE_PW1 before playback requests its ADMAC
+  channel, and be_prepare() arms SenseRing on the stopped serializer
+  before STATE_PWRD and before ASoC unmutes the SN012776 amps,
+  preserving frame-0 V/I sense alignment and Speaker Volume Unlock
+  protection.
+- Runtime writes to /sys/module/snd_soc_aop/parameters/ring_idle_pw
+  immediately reconcile STATE_PW1 <-> STATE_IDLE under the service
+  mutex (deferring to resume if suspended and rolling back on error),
+  without restarting speakersafetyd or disturbing active playback.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ sound/soc/apple/aop_spkr.rs | 449 ++++++++++++++++++++++++++++++------
+ 1 file changed, 379 insertions(+), 70 deletions(-)
+
+diff --git a/sound/soc/apple/aop_spkr.rs b/sound/soc/apple/aop_spkr.rs
+index b01158a65..dee915464 100644
+--- a/sound/soc/apple/aop_spkr.rs
++++ b/sound/soc/apple/aop_spkr.rs
+@@ -60,7 +60,8 @@
+ //! Contributors).
+ 
+ use core::{
+-    ffi::c_void,
++    cell::UnsafeCell,
++    ffi::{c_char, c_int, c_void},
+     mem, ptr, slice,
+     sync::atomic::{
+         fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
+@@ -97,6 +98,183 @@ const PWRD_OUTPUT: u32 = 2;
+ /// The same for an input stream (the microphones' `pwrd` request uses 1).
+ const PWRD_INPUT: u32 = 1;
+ 
++/// Defer AOP `spkr` `pw1 ` power-up for idle ring-backed capture (`pcm2c`), keeping the service
++/// in `idle` until playback opens it. Default off (`N`); runtime-writable (`0644`) via
++/// `/sys/module/snd_soc_aop/parameters/ring_idle_pw`.
++static RING_IDLE_PW: AtomicBool = AtomicBool::new(false);
++
++fn ring_idle_pw_enabled() -> bool {
++    RING_IDLE_PW.load(Ordering::Acquire)
++}
++
++/// Whether a service should hold `pw1 ` given its active non-ring users, open ring-capture
++/// holders, and whether ring-only `pw1 ` pinning is deferred.
++fn want_powered(users: u32, ring_users: u32, defer_ring: bool) -> bool {
++    users > 0 || (!defer_ring && ring_users > 0)
++}
++
++/// Tracks the live speaker [`Service`] so runtime writes to `ring_idle_pw` immediately reconcile
++/// `pw1 ` <-> `idle` without restarting userspace daemons.
++struct ActiveSpkr {
++    locked: AtomicBool,
++    svc: UnsafeCell<Option<Arc<Service>>>,
++}
++
++// SAFETY: `svc` is accessed only while holding `locked`, which is only taken in process context
++// (probe, remove, and module parameter sysfs writes) and never from IRQ context.
++unsafe impl Sync for ActiveSpkr {}
++
++impl ActiveSpkr {
++    const fn new() -> Self {
++        Self {
++            locked: AtomicBool::new(false),
++            svc: UnsafeCell::new(None),
++        }
++    }
++
++    fn with_lock<R>(&self, f: impl FnOnce(&mut Option<Arc<Service>>) -> R) -> R {
++        while self
++            .locked
++            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
++            .is_err()
++        {
++            core::hint::spin_loop();
++        }
++        // SAFETY: `self.locked` guarantees exclusive access to `self.svc`.
++        let res = f(unsafe { &mut *self.svc.get() });
++        self.locked.store(false, Ordering::Release);
++        res
++    }
++
++    fn set(&self, svc: Arc<Service>) {
++        self.with_lock(|slot| *slot = Some(svc));
++    }
++
++    fn clear_if(&self, svc: &Arc<Service>) {
++        self.with_lock(|slot| {
++            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, svc)) {
++                *slot = None;
++            }
++        });
++    }
++
++    fn get(&self) -> Option<Arc<Service>> {
++        self.with_lock(|slot| slot.as_ref().map(Arc::clone))
++    }
++}
++
++static ACTIVE_SPKR: ActiveSpkr = ActiveSpkr::new();
++
++/// `set` of `snd_soc_aop.ring_idle_pw`: boolean (`0`/`1`/`N`/`Y`/`false`/`true`, or no value).
++///
++/// # Safety
++///
++/// Called by the module-parameter core with `val` NULL or a NUL-terminated string.
++unsafe extern "C" fn ring_idle_pw_set(
++    val: *const c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let enable = if val.is_null() {
++        true
++    } else {
++        // SAFETY: `val` is a non-null NUL-terminated string per the function contract.
++        let Ok(text) = unsafe { core::ffi::CStr::from_ptr(val) }.to_str() else {
++            return EINVAL.to_errno();
++        };
++        let Ok(v) = kernel::str::kstrtobool_bytes(text.trim().as_bytes()) else {
++            return EINVAL.to_errno();
++        };
++        v
++    };
++    let prev = RING_IDLE_PW.swap(enable, Ordering::AcqRel);
++    if let Some(svc) = ACTIVE_SPKR.get() {
++        if let Err(e) = svc.sync_ring_idle() {
++            RING_IDLE_PW.store(prev, Ordering::Release);
++            return e.to_errno();
++        }
++    }
++    0
++}
++
++/// `get` of `snd_soc_aop.ring_idle_pw`.
++///
++/// # Safety
++///
++/// `buffer` is the module-parameter core's PAGE_SIZE output buffer.
++unsafe extern "C" fn ring_idle_pw_get(
++    buffer: *mut c_char,
++    _kp: *const bindings::kernel_param,
++) -> c_int {
++    let ch = if ring_idle_pw_enabled() { b'Y' } else { b'N' };
++    // SAFETY: the buffer holds PAGE_SIZE bytes; three are written.
++    unsafe {
++        *buffer.cast::<u8>() = ch;
++        *buffer.cast::<u8>().add(1) = b'\n';
++        *buffer.cast::<u8>().add(2) = 0;
++    }
++    2
++}
++
++static RING_IDLE_PW_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
++    flags: bindings::KERNEL_PARAM_OPS_FL_NOARG as u32,
++    set: Some(ring_idle_pw_set),
++    get: Some(ring_idle_pw_get),
++    free: None,
++};
++
++#[link_section = "__param"]
++#[used(compiler)]
++static RING_IDLE_PW_PARAM: kernel::module_param::KernelParam =
++    kernel::module_param::KernelParam::new(bindings::kernel_param {
++        name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
++            c_str!("ring_idle_pw")
++        } else {
++            c_str!("snd_soc_aop.ring_idle_pw")
++        }),
++        // `__this_module` is constructed by the kernel at load time and is not freed until the
++        // module is unloaded.
++        #[cfg(MODULE)]
++        mod_: (&raw const bindings::__this_module).cast_mut(),
++        #[cfg(not(MODULE))]
++        mod_: ptr::null_mut(),
++        ops: ptr::from_ref(&RING_IDLE_PW_OPS),
++        perm: 0o644,
++        level: -1,
++        flags: 0,
++        __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
++            arg: ptr::from_ref(&RING_IDLE_PW).cast_mut().cast(),
++        },
++    });
++
++const fn modinfo_bytes<const N: usize>(text: &[u8]) -> [u8; N] {
++    let mut out = [0u8; N];
++    let mut i = 0;
++    while i < N {
++        out[i] = text[i];
++        i += 1;
++    }
++    out
++}
++
++#[cfg(MODULE)]
++const RING_IDLE_PW_PARMTYPE: &[u8] = b"parmtype=ring_idle_pw:bool\0";
++#[cfg(MODULE)]
++const RING_IDLE_PW_PARM: &[u8] =
++    b"parm=ring_idle_pw:Defer AOP spkr pw1 for idle sense ring (default N; 0644)\0";
++#[cfg(not(MODULE))]
++const RING_IDLE_PW_PARMTYPE: &[u8] = b"snd_soc_aop.parmtype=ring_idle_pw:bool\0";
++#[cfg(not(MODULE))]
++const RING_IDLE_PW_PARM: &[u8] =
++    b"snd_soc_aop.parm=ring_idle_pw:Defer AOP spkr pw1 for idle sense ring (default N; 0644)\0";
++
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static RING_IDLE_PW_MODINFO_TYPE: [u8; RING_IDLE_PW_PARMTYPE.len()] =
++    modinfo_bytes(RING_IDLE_PW_PARMTYPE);
++#[link_section = ".modinfo"]
++#[used(compiler)]
++static RING_IDLE_PW_MODINFO_DESC: [u8; RING_IDLE_PW_PARM.len()] = modinfo_bytes(RING_IDLE_PW_PARM);
++
+ /// Property read (0xc3000004): the same header as the property write, with a trailing 1.
+ #[repr(C, packed(4))]
+ #[derive(Clone, Copy, Default)]
+@@ -129,9 +307,18 @@ impl AudioGetDeviceProp {
+ /// A firmware audio service: attachment, power-state users and whether the serializer runs.
+ struct ServiceState {
+     attached: bool,
+-    /// back-end directions started plus front-ends holding a DMA channel
++    /// Active non-ring users holding `pw1 ` (playback BE/FE, jack BE/FE).
+     users: u32,
++    /// Open ring-backed sense capture holders (BE capture + FE `stream.ring`), which hold
++    /// `pw1 ` only when `ring_idle_pw` is disabled.
++    ring_users: u32,
++    /// Whether the firmware service is currently held at `pw1 ` (or `pwrd`).
++    powered: bool,
+     running: bool,
++    /// System sleep is active; runtime parameter sync defers to resume.
++    suspended: bool,
++    /// Component has been unregistered; runtime parameter sync is a no-op.
++    unregistered: bool,
+     /// The serializer ran when the system suspended: resume brings it back.
+     resume_run: bool,
+     sequence: u32,
+@@ -169,7 +356,11 @@ impl Service {
+                 state <- new_mutex!(ServiceState {
+                     attached: false,
+                     users: 0,
++                    ring_users: 0,
++                    powered: false,
+                     running: false,
++                    suspended: false,
++                    unregistered: false,
+                     resume_run: false,
+                     sequence: 0,
+                 }),
+@@ -241,60 +432,57 @@ impl Service {
+         Ok(())
+     }
+ 
+-    /// A user of the service: the first one attaches it (once per firmware lifetime) and raises
+-    /// `pw1 `.
+-    fn get(&self) -> Result<()> {
+-        let mut st = self.state.lock();
+-        if st.users == 0 {
+-            // A power-down that failed or timed out can leave the firmware in another state than
+-            // ours: note it; pw1 is valid from any.
+-            if st.attached {
+-                match self.power_state() {
+-                    Ok(now) if now != STATE_IDLE => {
+-                        dev_warn!(
+-                            self.aop.dev,
+-                            "{} found state {:#x} at startup\n",
+-                            self.tag,
+-                            now
+-                        )
+-                    }
+-                    _ => {}
+-                }
+-            }
+-            if !st.attached {
+-                let ret = self
+-                    .aop
+-                    .epic_wrapped_call(&AudioAttachDevice::new(self.dev_id))?;
+-                if ret != 0 && ret != AUDIO_RET_BUSY {
+-                    dev_err!(
++    fn ring_idle_deferred(&self) -> bool {
++        self.ring.is_some() && ring_idle_pw_enabled()
++    }
++
++    /// Brings an unpowered service to `pw1 ` (attaching it once per firmware lifetime).
++    fn power_up_locked(&self, st: &mut ServiceState) -> Result<()> {
++        if st.powered {
++            return Ok(());
++        }
++        // A power-down that failed or timed out can leave the firmware in another state than
++        // ours: note it; pw1 is valid from any.
++        if st.attached {
++            match self.power_state() {
++                Ok(now) if now != STATE_IDLE => {
++                    dev_warn!(
+                         self.aop.dev,
+-                        "{} attach failed, return code {:#x}\n",
++                        "{} found state {:#x} at startup\n",
+                         self.tag,
+-                        ret
+-                    );
+-                    return Err(EIO);
++                        now
++                    )
+                 }
+-                st.attached = true;
++                _ => {}
+             }
+-            self.set_power(&mut st, STATE_PW1, 0)?;
+         }
+-        st.users += 1;
++        if !st.attached {
++            let ret = self
++                .aop
++                .epic_wrapped_call(&AudioAttachDevice::new(self.dev_id))?;
++            if ret != 0 && ret != AUDIO_RET_BUSY {
++                dev_err!(
++                    self.aop.dev,
++                    "{} attach failed, return code {:#x}\n",
++                    self.tag,
++                    ret
++                );
++                return Err(EIO);
++            }
++            st.attached = true;
++        }
++        self.set_power(st, STATE_PW1, 0)?;
++        st.powered = true;
+         Ok(())
+     }
+ 
+-    /// The last user takes the service back through `pw1 ` (if it still runs) to `idle`.
+-    fn put(&self) {
+-        let mut st = self.state.lock();
+-        if st.users == 0 {
+-            dev_warn!(self.aop.dev, "{} unbalanced put\n", self.tag);
+-            return;
+-        }
+-        st.users -= 1;
+-        if st.users != 0 {
++    /// Takes a powered service back through `pw1 ` (if it still runs) and ring release to `idle`.
++    fn power_down_locked(&self, st: &mut ServiceState) {
++        if !st.powered {
+             return;
+         }
+         if st.running {
+-            if let Err(e) = self.set_power(&mut st, STATE_PW1, 0) {
++            if let Err(e) = self.set_power(st, STATE_PW1, 0) {
+                 dev_err!(
+                     self.aop.dev,
+                     "{} pw1 at shutdown failed: {:?}\n",
+@@ -308,9 +496,78 @@ impl Service {
+         if let Some(ring) = &self.ring {
+             ring.release();
+         }
+-        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
++        if let Err(e) = self.set_power(st, STATE_IDLE, 0) {
+             dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+         }
++        st.powered = false;
++    }
++
++    /// A user of the service: the first one attaches it (once per firmware lifetime) and raises
++    /// `pw1 `.
++    fn get(&self) -> Result<()> {
++        let mut st = self.state.lock();
++        self.power_up_locked(&mut st)?;
++        st.users += 1;
++        Ok(())
++    }
++
++    /// The last user takes the service back through `pw1 ` (if it still runs) to `idle`.
++    fn put(&self) {
++        let mut st = self.state.lock();
++        if st.users == 0 {
++            dev_warn!(self.aop.dev, "{} unbalanced put\n", self.tag);
++            return;
++        }
++        st.users -= 1;
++        if !want_powered(st.users, st.ring_users, self.ring_idle_deferred()) {
++            self.power_down_locked(&mut st);
++        }
++    }
++
++    /// A ring-backed sense capture holder: raises `pw1 ` only when `ring_idle_pw` is disabled,
++    /// otherwise defers `pw1 ` until playback opens the service.
++    fn get_ring(&self) -> Result<()> {
++        let mut st = self.state.lock();
++        if !self.ring_idle_deferred() {
++            self.power_up_locked(&mut st)?;
++        }
++        st.ring_users += 1;
++        Ok(())
++    }
++
++    /// Releases a ring-backed sense capture holder and powers down to `idle` if no `pw1 ` holder
++    /// remains.
++    fn put_ring(&self) {
++        let mut st = self.state.lock();
++        if st.ring_users == 0 {
++            dev_warn!(self.aop.dev, "{} unbalanced ring put\n", self.tag);
++            return;
++        }
++        st.ring_users -= 1;
++        if !want_powered(st.users, st.ring_users, self.ring_idle_deferred()) {
++            self.power_down_locked(&mut st);
++        }
++    }
++
++    /// Reconciles `pw1 ` <-> `idle` after a runtime toggle of `ring_idle_pw`.
++    fn sync_ring_idle(&self) -> Result<()> {
++        let mut st = self.state.lock();
++        if st.suspended || st.unregistered {
++            return Ok(());
++        }
++        if want_powered(st.users, st.ring_users, self.ring_idle_deferred()) {
++            self.power_up_locked(&mut st)?;
++        } else {
++            self.power_down_locked(&mut st);
++        }
++        Ok(())
++    }
++
++    /// Blocks further runtime parameter syncs after component unregistration.
++    fn mark_unregistered(&self) {
++        let mut st = self.state.lock();
++        st.unregistered = true;
++        self.power_down_locked(&mut st);
+     }
+ 
+     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
+@@ -324,7 +581,7 @@ impl Service {
+     /// resume or an xrun) must not see their clocks stop.
+     fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
+         let mut st = self.state.lock();
+-        if st.users == 0 {
++        if st.users == 0 || !st.powered {
+             return Err(EINVAL);
+         }
+         let Some(ring) = &self.ring else {
+@@ -378,6 +635,7 @@ impl Service {
+     /// serializer and the sense ring stop.
+     fn suspend(&self) {
+         let mut st = self.state.lock();
++        st.suspended = true;
+         st.resume_run = st.running;
+         self.stop_locked(&mut st);
+     }
+@@ -387,7 +645,16 @@ impl Service {
+     /// restarts it once more, with its DMA.
+     fn resume(&self) -> Result<()> {
+         let mut st = self.state.lock();
+-        if !mem::take(&mut st.resume_run) || st.users == 0 {
++        st.suspended = false;
++        let resume_run = mem::take(&mut st.resume_run);
++        if !want_powered(st.users, st.ring_users, self.ring_idle_deferred()) {
++            self.power_down_locked(&mut st);
++            return Ok(());
++        }
++        if !st.powered {
++            self.power_up_locked(&mut st)?;
++        }
++        if !resume_run || st.users == 0 {
+             return Ok(());
+         }
+         match &self.ring {
+@@ -1036,18 +1303,21 @@ unsafe extern "C" fn pcm_open(
+         return ENODEV.to_errno();
+     };
+     let svc = ctx.service(stream.svc);
+-    if let Err(e) = svc.get() {
+-        return e.to_errno();
+-    }
+     if let (true, Some(ring)) = (stream.ring, &svc.ring) {
++        if let Err(e) = svc.get_ring() {
++            return e.to_errno();
++        }
+         let ret = sense_open(substream);
+         if ret < 0 {
+-            svc.put();
++            svc.put_ring();
+             return ret;
+         }
+         ring.attach(substream);
+         return 0;
+     }
++    if let Err(e) = svc.get() {
++        return e.to_errno();
++    }
+     // SAFETY: the device is live and the name NUL-terminated.
+     let chan = match from_err_ptr(unsafe {
+         bindings::dma_request_chan(svc.aop.dev.as_raw(), stream.dma.as_char_ptr())
+@@ -1160,7 +1430,7 @@ unsafe extern "C" fn pcm_close(
+     if let (true, Some(ring)) = (stream.ring, &svc.ring) {
+         // SAFETY: the attached sense front-end, in its close.
+         unsafe { ring.detach(substream) };
+-        svc.put();
++        svc.put_ring();
+         return 0;
+     }
+     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
+@@ -1318,7 +1588,9 @@ unsafe extern "C" fn be_startup(
+     dai: *mut bindings::snd_soc_dai,
+ ) -> i32 {
+     // SAFETY: by the caller's contract.
+-    match unsafe { be_service(dai, substream) }.0.get() {
++    let (svc, runs) = unsafe { be_service(dai, substream) };
++    let res = if runs { svc.get() } else { svc.get_ring() };
++    match res {
+         Ok(()) => 0,
+         Err(e) => e.to_errno(),
+     }
+@@ -1391,7 +1663,12 @@ unsafe extern "C" fn be_shutdown(
+     dai: *mut bindings::snd_soc_dai,
+ ) {
+     // SAFETY: by the caller's contract.
+-    unsafe { be_service(dai, substream) }.0.put();
++    let (svc, runs) = unsafe { be_service(dai, substream) };
++    if runs {
++        svc.put();
++    } else {
++        svc.put_ring();
++    }
+ }
+ 
+ struct DaiOps {
+@@ -1673,6 +1950,7 @@ unsafe extern "C" fn jack_resume(component: *mut bindings::snd_soc_component) ->
+ 
+ /// The speaker and jack components, each where the audio node lists its DMA channels.
+ pub(crate) struct SpeakerComponent {
++    spkr_svc: Option<Arc<Service>>,
+     _spkr: Option<Registration>,
+     _jack: Option<Registration>,
+ }
+@@ -1712,32 +1990,46 @@ impl SpeakerComponent {
+             .fwnode
+             .property_match_string(c_str!("dma-names"), c_str!("spkr"))
+             .is_ok();
+-        let spkr = if has_spkr {
++        let (spkr_svc, spkr_reg) = if has_spkr {
+             let mut spkr_driver = component_driver(c_str!("t6040-aop-spkr"));
+             spkr_driver.suspend = Some(spkr_suspend);
+             spkr_driver.resume = Some(spkr_resume);
+-            Some(
+-                Registration::new(&aop, services, spkr_driver, |ops| {
+-                    to_kvec(speaker_dais(ops))
+-                })
+-                .inspect_err(|e| {
+-                    dev_err!(
+-                        aop.dev,
+-                        "Unable to register the speaker ASoC component: {}\n",
+-                        e.to_errno()
+-                    )
+-                })?,
+-            )
++            let reg = Registration::new(&aop, services, spkr_driver, |ops| {
++                to_kvec(speaker_dais(ops))
++            })
++            .inspect_err(|e| {
++                dev_err!(
++                    aop.dev,
++                    "Unable to register the speaker ASoC component: {}\n",
++                    e.to_errno()
++                )
++            })?;
++            ACTIVE_SPKR.set(Arc::clone(&spkr));
++            (Some(spkr), Some(reg))
+         } else {
+-            None
++            (None, None)
+         };
+         Ok(Self {
+-            _spkr: spkr,
++            spkr_svc,
++            _spkr: spkr_reg,
+             _jack: jack,
+         })
+     }
+ }
+ 
++impl Drop for SpeakerComponent {
++    fn drop(&mut self) {
++        if let Some(svc) = &self.spkr_svc {
++            ACTIVE_SPKR.clear_if(svc);
++        }
++        self._spkr = None;
++        self._jack = None;
++        if let Some(svc) = &self.spkr_svc {
++            svc.mark_unregistered();
++        }
++    }
++}
++
+ // SAFETY: the raw pointers in the contexts are C descriptors that are only read after
+ // registration.
+ unsafe impl Send for SpeakerComponent {}
+@@ -1784,4 +2076,21 @@ mod tests {
+         assert_eq!(SENSE_RING_NS, 80_000_000);
+         assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+     }
++
++    #[test]
++    fn ring_idle_power_policy() {
++        // Default (defer_ring = false): ring capture pins pw1 just like non-ring users.
++        assert!(!want_powered(0, 0, false));
++        assert!(want_powered(0, 1, false));
++        assert!(want_powered(0, 2, false));
++        assert!(want_powered(1, 0, false));
++        assert!(want_powered(2, 2, false));
++        // Deferred (defer_ring = true): ring capture alone idles; playback still powers pw1.
++        assert!(!want_powered(0, 0, true));
++        assert!(!want_powered(0, 1, true));
++        assert!(!want_powered(0, 2, true));
++        assert!(want_powered(1, 0, true));
++        assert!(want_powered(1, 2, true));
++        assert!(want_powered(2, 2, true));
++    }
+ }

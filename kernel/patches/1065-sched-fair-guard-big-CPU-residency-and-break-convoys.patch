@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 22:18:09 -0600
+Subject: [PATCH 1065/1087] sched/fair: guard big-CPU residency and break
+ convoys in misfit rotation
+
+On asymmetric systems with more small CPUs than big CPUs (such as Apple
+T8132 with 6 E-cores and 4 P-cores), equal parallel workloads launch all
+small-CPU threads simultaneously so every small CPU crosses the
+MISFIT_ROTATE threshold on the same scheduler tick. Because
+misfit_rotate_work() previously selected round-robin victims without
+checking how long the victim had executed on the bigger CPU, the excess
+small CPUs immediately evicted freshly promoted tasks after <1 ms,
+wasting one-third of all stop_two_cpus() swaps on immediate ping-pong
+migrations.
+
+Skip any destination big CPU whose running task has executed less than
+3/8 of the rotation interval since its last migration or wakeup
+(c->burst_runtime, already maintained on wakeup and migration). When all
+big CPUs are inside that residency window, rewind p->misfit_runtime by
+half a rotation period under src_rq lock so remaining small CPUs
+automatically stagger out of phase and break the lockstep convoy without
+starving.
+
+Also raise default misfit_rotate_mult from 16 (~45 ms) to 48 (~134 ms)
+and allow debugfs tuning up to 1024, reducing stop_two_cpus() overhead
+3x further while keeping per-thread big/small fairness under 1% across
+5 s parallel workloads.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ kernel/sched/fair.c | 41 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 0ad93b184..e590108a9 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -146,9 +146,9 @@ __read_mostly unsigned int sysctl_sched_misfit_unstack		= 1;
+ /*
+  * misfit_rotate_mult: multiple of sysctl_sched_base_slice a misfit task must
+  * run on a smaller CPU before MISFIT_ROTATE swaps it onto a bigger CPU.
+- * Clamped to [1, 256] when read; write 4 in debugfs for the prior cadence.
++ * Clamped to [1, 1024] when read; write 16 or 4 in debugfs for shorter turns.
+  */
+-__read_mostly unsigned int sysctl_sched_misfit_rotate_mult	= 16;
++__read_mostly unsigned int sysctl_sched_misfit_rotate_mult	= 48;
+ 
+ static int __init setup_sched_thermal_decay_shift(char *str)
+ {
+@@ -15410,11 +15410,19 @@ static bool misfit_rotate_candidate(struct task_struct *p)
+ 	       p->nr_cpus_allowed > 1;
+ }
+ 
++static inline u64 misfit_rotate_interval_ns(void)
++{
++	return (u64)clamp(READ_ONCE(sysctl_sched_misfit_rotate_mult),
++			  1U, 1024U) * sysctl_sched_base_slice;
++}
++
+ static void misfit_rotate_work(struct work_struct *work)
+ {
+ 	struct rq *src_rq = container_of(work, struct rq, misfit_rotate_work);
+ 	int src_cpu = cpu_of(src_rq), dst_cpu = -1, cpu, start;
+ 	unsigned long src_cap = arch_scale_cpu_capacity(src_cpu);
++	u64 rotate_ns = misfit_rotate_interval_ns();
++	u64 min_big_ns = (rotate_ns * 3) >> 3;
+ 	struct task_struct *p, *t = NULL;
+ 	bool idle = false;
+ 	int ret = -EINVAL;
+@@ -15440,6 +15448,7 @@ static void misfit_rotate_work(struct work_struct *work)
+ 	for_each_cpu_wrap(cpu, p->cpus_ptr, start + 1) {
+ 		struct rq *rq = cpu_rq(cpu);
+ 		struct task_struct *c;
++		u64 exec_rt, burst_rt;
+ 
+ 		if (arch_scale_cpu_capacity(cpu) <= src_cap || !cpu_active(cpu))
+ 			continue;
+@@ -15465,6 +15474,15 @@ static void misfit_rotate_work(struct work_struct *work)
+ 		    uclamp_eff_value(c, UCLAMP_MIN) > uclamp_eff_value(p, UCLAMP_MIN))
+ 			continue;
+ 
++		/*
++		 * Do not evict a task that only just rotated onto this bigger
++		 * CPU when more small CPUs than big CPUs trigger on one tick.
++		 */
++		exec_rt = READ_ONCE(c->se.sum_exec_runtime);
++		burst_rt = READ_ONCE(c->burst_runtime);
++		if (exec_rt < burst_rt || exec_rt - burst_rt < min_big_ns)
++			continue;
++
+ 		t = c;
+ 		dst_cpu = cpu;
+ 	}
+@@ -15480,6 +15498,19 @@ static void misfit_rotate_work(struct work_struct *work)
+ 		ret = migrate_swap(p, t, dst_cpu, src_cpu);
+ 		if (!ret)
+ 			misfit_rotate_last_cpu = dst_cpu;
++	} else if (!idle) {
++		/*
++		 * Every bigger CPU is still inside its minimum residency window;
++		 * retry after half a rotation interval to break lockstep convoys.
++		 */
++		struct rq_flags rf;
++		u64 half = rotate_ns >> 1;
++
++		rq_lock_irq(src_rq, &rf);
++		if (task_cpu(p) == src_cpu && task_on_rq_queued(p))
++			p->misfit_runtime = p->se.sum_exec_runtime > half ?
++					    p->se.sum_exec_runtime - half : 0;
++		rq_unlock_irq(src_rq, &rf);
+ 	}
+ out:
+ 	trace_sched_misfit_rotate(p, t, src_cpu, dst_cpu, ret);
+@@ -15592,9 +15623,9 @@ static void misfit_rotate_trigger(struct rq *rq)
+ 		return;
+ 
+ 	/* Preemption must not restart a CPU-bound task's misfit interval. */
+-	if (p->se.sum_exec_runtime - p->misfit_runtime <
+-	    (u64)clamp(READ_ONCE(sysctl_sched_misfit_rotate_mult), 1U, 256U) *
+-	    sysctl_sched_base_slice)
++	if (p->se.sum_exec_runtime < p->misfit_runtime ||
++	    p->se.sum_exec_runtime - p->misfit_runtime <
++	    misfit_rotate_interval_ns())
+ 		return;
+ 
+ 	if (READ_ONCE(rq->misfit_rotate_p))
