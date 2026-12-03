@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1697` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1698` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1697` (`a5a1a339c1f9`), the carried kernel series is 1,098 patches (`0001`–`1098`, adding `1094`–`1098` atop `1093` — `apple-dart` CIO clock-protection wake restore and slice release, `iomfb_m4` external display DART clock-protection check/release before power-gate, `pcie-apple` clearing `skip_bus_pm` on radio `port00` after s2idle power-off, `hci_bcm4377` resume BAR MMIO guards + KUnit, and opt-in default-OFF `iomfb_m4` `dcal_pre_power` + `idle_d117` telemetry).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1698` (`2ad4e7099725`), the carried kernel series is 1,100 patches (`0001`–`1100`, adding `1099`–`1100` atop `1098` — promoted Row 19 s2idle L2 power-saving defaults with `pcie0` PD release removed, and `iomfb_m4` `dcal_pre_power=Y` default).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1126 |
+| Dylan Ironside | 1128 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |
