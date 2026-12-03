@@ -6,8 +6,8 @@ Last synced **2026-12-03** from GitHub (`60` merged, `71` open across upstream r
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 37 | 16 | 7 |
-| [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 10 | 8 | 4 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 37 | 18 | 7 |
+| [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 10 | 6 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
 | [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs) | 3 | 12 | 1 |
@@ -88,6 +88,8 @@ Last synced **2026-12-03** from GitHub (`60` merged, `71` open across upstream r
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
+| [aurora-silicon/linux#4212](https://github.com/aurora-silicon/linux/pull/4212) | ready | 2026-12-03 | 2026-12-03 | mm/page-writeback: speed up cold upward bandwidth ramp and guard idle collapse |
+| [aurora-silicon/linux#4211](https://github.com/aurora-silicon/linux/pull/4211) | ready | 2026-12-03 | 2026-12-03 | media: apple-prores: skip error-detail MMIO reads on normal IRQ completion |
 | [aurora-silicon/linux#4194](https://github.com/aurora-silicon/linux/pull/4194) | ready | 2026-12-03 | 2026-12-03 | drm/asahi: g16: provide syncobj wait hint on GPU-bound streams |
 | [aurora-silicon/linux#4193](https://github.com/aurora-silicon/linux/pull/4193) | ready | 2026-12-03 | 2026-12-03 | ASoC: apple: aop-spkr: defer pw1 for idle ring-backed sense capture |
 | [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | ready | 2026-12-03 | 2026-12-03 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
@@ -114,8 +116,6 @@ Last synced **2026-12-03** from GitHub (`60` merged, `71` open across upstream r
 | [aurora-silicon/mesa#1597](https://github.com/aurora-silicon/mesa/pull/1597) | ready | 2026-12-03 | 2026-12-03 | gallium/asahi: keep graphics contexts direct (unwrapped) on G16G |
 | [aurora-silicon/mesa#1596](https://github.com/aurora-silicon/mesa/pull/1596) | ready | 2026-12-03 | 2026-12-03 | asahi: keep agx_chip_gen9_extended_compression scoped to G17P |
 | [aurora-silicon/mesa#1595](https://github.com/aurora-silicon/mesa/pull/1595) | ready | 2026-12-03 | 2026-12-03 | agx: bound AGX3B compute dynamic load hoisting to occupancy steps |
-| [aurora-silicon/mesa#1594](https://github.com/aurora-silicon/mesa/pull/1594) | ready | 2026-12-03 | 2026-12-03 | hk: keep write-combined command memory on G16G |
-| [aurora-silicon/mesa#1593](https://github.com/aurora-silicon/mesa/pull/1593) | ready | 2026-12-03 | 2026-12-03 | asahi/lib: keep CDM word0 bit 19 set for 1D native dispatches on G16G |
 | [aurora-silicon/mesa#1592](https://github.com/aurora-silicon/mesa/pull/1592) | ready | 2026-12-03 | 2026-12-03 | asahi: enable DRM_FORMAT_MOD_APPLE_INTERCHANGE on G16G |
 | [aurora-silicon/mesa#1560](https://github.com/aurora-silicon/mesa/pull/1560) | ready | 2026-12-02 | 2026-12-03 | agx: interleave provably disjoint shared-memory stores before workgroup barriers |
 | [aurora-silicon/mesa#1498](https://github.com/aurora-silicon/mesa/pull/1498) | ready | 2026-12-01 | 2026-12-03 | hk: specialize aligned uniform-stride multi-row compute loops on G16G |
@@ -166,7 +166,7 @@ Last synced **2026-12-03** from GitHub (`60` merged, `71` open across upstream r
 - [omacom/omarchy-pkgs#4281](https://github.com/omacom/omarchy-pkgs/pull/4281) (merged 2026-12-02, Marcelo Alcantara): `aurora-audio 4.1.aurora4-1` landed J604 speaker and protection profiles upstream, superseding our `#4265` packaging PR.
 - [omacom/omarchy#18229](https://github.com/omacom/omarchy/issues/18229) & [omacom/omarchy-mac-pkgs#66](https://github.com/omacom/omarchy-mac-pkgs/issues/66): `/etc/mpv/mpv.conf` ownership and Apple Silicon hardware-decode defaults (addressed via [omacom/omarchy-mac-pkgs#227](https://github.com/omacom/omarchy-mac-pkgs/pull/227), merged 2026-12-02).
 - Earlier G16G fragment-compiler PRs originally filed against `omacom/mesa` (`#48`–`#51`) were closed and moved upstream to `aurora-silicon/mesa` (`#604`–`#607`).
-- `aurora-silicon/linux#3819` (`drm/apple` nonblocking commits on `system_highpri_wq`) was closed on 2026-12-03 after review confirmed it is no longer needed; `aurora-silicon/linux#3881` (`apple-mcc` DRAMCFG fast mode) was closed unmerged on 2026-12-02 after J604 A/B testing showed negligible `-0.19 ns` impact; `omacom/omarchy-mac-pkgs#147` (`udev` settle before `speakersafetyd`) was closed on 2026-12-02 after hardware testing showed udev drains before `snd-soc`.
+- `aurora-silicon/mesa#1593` (G16G 1D native CDM bit 19) and `aurora-silicon/mesa#1594` (G16G write-combined command memory) were closed on 2026-12-03 after isolated J773g A/B testing showed no compute gain above noise (and `#1594` failed `Q4_K_M` output determinism on J773g); `aurora-silicon/linux#3819` (`drm/apple` nonblocking commits on `system_highpri_wq`) was closed on 2026-12-03 after review confirmed it is no longer needed; `aurora-silicon/linux#3881` (`apple-mcc` DRAMCFG fast mode) was closed unmerged on 2026-12-02 after J604 A/B testing showed negligible `-0.19 ns` impact; `omacom/omarchy-mac-pkgs#147` (`udev` settle before `speakersafetyd`) was closed on 2026-12-02 after hardware testing showed udev drains before `snd-soc`.
 - `libfprint-git` Touch ID v5 Secure Enclave support and `libva-v4l2_request-avd` `aurora_drv_video.so` alias have both shipped in the official `omacom/omarchy-pkgs` packages and are no longer carried locally.
 - PipeWire `1:1.6.11-2.604` (`packages/pipewire/`, `filter-graph.c` idempotent `softVolumes` fix) is carried locally on J604 while preparing the upstream freedesktop GitLab merge request.
 

@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 10:26:04 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: add pre-power dcal_props and idle_d117
+ telemetry
+
+On T8132 internal panels, DCP firmware rejects several BLM and image
+calibration runtime properties (ModeBlm 167, BypassPCC2DLed 150,
+DisablePCC2DBrc 153, and enableLinearToPanel 180) with status 0x8000000a
+when sent while the display is already on, and only consults PCC2DEnable
+(147) during A473(1) display power-on. Previously iomfb_m4_blm_work()
+sent blm_props and dcal_props only after a swap (display_on=1) and
+ignored non-zero applyProperty status codes.
+
+Add an opt-in module parameter dcal_pre_power (default N, 0644) that
+sends blm_ah_mode, blm_props, and dcal_props under dcp->lock right
+before dcp_m4_set_power_state(dcp, true) on internal panel unblank and
+resume while display_on=0, skipping redundant post-swap retransmission
+when the same generation was already delivered pre-power. Log any
+non-zero RPC or applyProperty status for blm_props, dcal_props, and
+idle_props with dev_warn_ratelimited().
+
+Also record the D117 set_idle_caching_state_ap size and flag fields
+(zero AP MMIO), print idle_d117 size=%u flag=%u in eDP-1/iomfb_m4
+debugfs, and whitelist DCP logging and PDC runtime property ids 100,
+110, 111, 152, 186, and 187 in dcp_m4_idle_prop_ids[].
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c | 131 ++++++++++++++++++++++++++-----
+ 1 file changed, 112 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index c65c3e2ab..2d12dfe10 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -264,6 +264,11 @@ static struct dcp_m4_blm_prop dcal_props[DCP_M4_PROPS_MAX] = {
+ static unsigned int dcal_props_count = 29;
+ static DEFINE_MUTEX(blm_props_lock);
+ 
++static bool dcal_pre_power;
++module_param(dcal_pre_power, bool, 0644);
++MODULE_PARM_DESC(dcal_pre_power,
++		 "Internal panel: send blm_props and dcal_props before display power-on (A473(1)) while display_on=0 (default: N)");
++
+ /*
+  * Idle power-gating, VRR idle-detector, APT, and LFC runtime properties for
+  * the internal panel (25G83/26.6.2 table): enablePowerGateDCS (92),
+@@ -271,13 +276,14 @@ static DEFINE_MUTEX(blm_props_lock);
+  * IOMFBSupportsLFC (270), VRRIdleEnabled (273), VRRIdleThreshold (274),
+  * PowerGateADPIdleEnabled (279), and PowerGateADPIdleThreshold (280), plus
+  * opt-in macOS properties IOMFBSupportsHeadOfLineSwaps (5), APTFixedRR (97),
+- * AODWaitForWalkdown (99), APTEnableLogs (101), APTDefaultGrayValue (114),
+- * IOMFBSupportsICC (130), IOMFBSupportsGPLite (140),
+- * IOMFBAllowAnnouncingPTS (179), and PDCSettleCount (185). Gated behind
+- * panel_idle_rtp (default: N) so boot behaviour is unchanged until opted in
+- * at boot or toggled at run time.
++ * AODWaitForWalkdown (99), PCCEnableLogs (100), APTEnableLogs (101),
++ * APTEnableEvents (110), APTEventsMask (111), APTDefaultGrayValue (114),
++ * IOMFBSupportsICC (130), IOMFBSupportsGPLite (140), PCC2DLedAccelLog (152),
++ * IOMFBAllowAnnouncingPTS (179), PDCSettleCount (185), PDCSaveLongFrames (186),
++ * and PDCSaveRepeatUnstablePCC (187). Gated behind panel_idle_rtp (default: N)
++ * so boot behaviour is unchanged until opted in at boot or toggled at run time.
+  */
+-#define DCP_M4_IDLE_PROPS_MAX	20
++#define DCP_M4_IDLE_PROPS_MAX	24
+ static_assert(DCP_M4_IDLE_PROPS_MAX <= DCP_M4_PROPS_MAX);
+ 
+ static bool panel_idle_rtp;
+@@ -301,8 +307,8 @@ MODULE_PARM_DESC(panel_idle_rtp,
+ 		 "Internal panel: send idle/power-gate DCP runtime properties (idle_props) after dcal_props (default: N; applies after the next swap)");
+ 
+ static const u16 dcp_m4_idle_prop_ids[] = {
+-	5, 92, 97, 99, 101, 104, 113, 114, 130, 140, 179, 185,
+-	270, 273, 274, 279, 280,
++	5, 92, 97, 99, 100, 101, 104, 110, 111, 113, 114, 130, 140,
++	152, 179, 185, 186, 187, 270, 273, 274, 279, 280,
+ };
+ 
+ static struct dcp_m4_blm_prop idle_props[DCP_M4_IDLE_PROPS_MAX] = {
+@@ -914,6 +920,7 @@ struct iomfb_m4 {
+ 	/* Sends blm_ah_mode; blm_gen is the blm_ah_gen it last handled. */
+ 	struct delayed_work blm_work;
+ 	int blm_gen;
++	int dcal_pre_gen;
+ 	/* panel_idle_rtp / idle_props delivery state and counters */
+ 	bool idle_rtp_applied;
+ 	u64 idle_rtp_sent, idle_rtp_ok, idle_rtp_err;
+@@ -1801,6 +1808,7 @@ struct dcp_m4_runtime {
+ 	void *idle_cpu;
+ 	struct dcp_m4_frame idle_frame;
+ 	u32 idle_state, idle_fences;
++	u32 idle_size, idle_flag;
+ 	bool idle_registered;	/* from its first intent swap until D580 */
+ 	bool idle_unavailable;
+ 	u64 idle_entries;
+@@ -2775,6 +2783,8 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 	switch (method) {
+ 	case 117: /* set_idle_caching_state_ap(state, size, flag) */
+ 		r->idle_state = get_unaligned_le32(input);
++		r->idle_size = get_unaligned_le32((const u8 *)input + 4);
++		r->idle_flag = *((const u8 *)input + 8);
+ 		if (r->idle_state)
+ 			return 0;
+ 		/* Leaving the cache completes every fence first. */
+@@ -6089,12 +6099,70 @@ static const struct attribute_group iomfb_m4_ctm_group = {
+ 	.attrs = iomfb_m4_ctm_attrs,
+ };
+ 
++static int iomfb_m4_send_prop_array(struct iomfb_m4 *dcp,
++				    const struct dcp_m4_blm_prop *arr,
++				    unsigned int count, const char *what)
++{
++	unsigned int i;
++	int ret = 0;
++
++	lockdep_assert_held(&dcp->lock);
++	for (i = 0; i < count; i++) {
++		u32 status = 0;
++
++		ret = iomfb_m4_blm_send(dcp, arr[i].id, arr[i].value, &status);
++		if (ret || status)
++			dev_warn_ratelimited(dcp->dev,
++					     "%s prop %u=%u: rpc %d status %#x\n",
++					     what, arr[i].id, arr[i].value, ret,
++					     status);
++		if (ret)
++			break;
++	}
++	return ret;
++}
++
++static int iomfb_m4_send_dcal_pre_power(struct iomfb_m4 *dcp)
++{
++	struct dcp_m4_blm_prop props[DCP_M4_BLM_PROPS_MAX], cal[DCP_M4_PROPS_MAX];
++	unsigned int n, m;
++	int gen, mode, ret = 0;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(dcal_pre_power))
++		return 0;
++	gen = atomic_read(&blm_ah_gen);
++	mode = READ_ONCE(blm_ah_mode);
++	mutex_lock(&blm_props_lock);
++	n = blm_props_count;
++	memcpy(props, blm_props, n * sizeof(props[0]));
++	m = dcal_props_count;
++	memcpy(cal, dcal_props, m * sizeof(cal[0]));
++	mutex_unlock(&blm_props_lock);
++	if (mode >= 0) {
++		u32 status = 0;
++
++		ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, &status);
++		if (ret || status)
++			dev_warn_ratelimited(dcp->dev,
++					     "blm_ah_mode=%d (pre-power): rpc %d status %#x\n",
++					     mode, ret, status);
++	}
++	if (!ret)
++		ret = iomfb_m4_send_prop_array(dcp, props, n, "blm pre-power");
++	if (!ret)
++		ret = iomfb_m4_send_prop_array(dcp, cal, m, "dcal pre-power");
++	if (!ret)
++		dcp->dcal_pre_gen = gen;
++	return ret;
++}
++
+ static void iomfb_m4_blm_work(struct work_struct *work)
+ {
+ 	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, blm_work);
+ 	struct dcp_m4_blm_prop props[DCP_M4_BLM_PROPS_MAX], cal[DCP_M4_PROPS_MAX];
+ 	struct dcp_m4_blm_prop idle[DCP_M4_IDLE_PROPS_MAX];
+-	static const u16 idle_revert_ids[] = { 92, 97, 101, 273, 279 };
++	static const u16 idle_revert_ids[] = { 92, 97, 100, 101, 110, 152, 273, 279 };
+ 	unsigned int i, n, m, k;
+ 	bool idle_on;
+ 	int gen, mode;
+@@ -6117,12 +6185,20 @@ static void iomfb_m4_blm_work(struct work_struct *work)
+ 	k = idle_props_count;
+ 	memcpy(idle, idle_props, k * sizeof(idle[0]));
+ 	mutex_unlock(&blm_props_lock);
+-	if (mode >= 0)
+-		iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, NULL);
+-	for (i = 0; i < n; i++)
+-		iomfb_m4_blm_send(dcp, props[i].id, props[i].value, NULL);
+-	for (i = 0; i < m; i++)
+-		iomfb_m4_blm_send(dcp, cal[i].id, cal[i].value, NULL);
++	if (dcp->dcal_pre_gen != gen) {
++		if (mode >= 0) {
++			u32 status = 0;
++			int ret;
++
++			ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, &status);
++			if (ret || status)
++				dev_warn_ratelimited(dcp->dev,
++						     "blm_ah_mode=%d: rpc %d status %#x\n",
++						     mode, ret, status);
++		}
++		iomfb_m4_send_prop_array(dcp, props, n, "blm");
++		iomfb_m4_send_prop_array(dcp, cal, m, "dcal");
++	}
+ 	if (idle_on) {
+ 		for (i = 0; i < k; i++) {
+ 			u32 status = 0;
+@@ -6136,6 +6212,10 @@ static void iomfb_m4_blm_work(struct work_struct *work)
+ 				dcp->idle_rtp_err++;
+ 				dcp->idle_rtp_last_err_id = idle[i].id;
+ 				dcp->idle_rtp_last_status = ret ? (u32)ret : status;
++				dev_warn_ratelimited(dcp->dev,
++						     "idle prop %u=%u: rpc %d status %#x\n",
++						     idle[i].id, idle[i].value, ret,
++						     status);
+ 			}
+ 		}
+ 		dcp->idle_rtp_applied = true;
+@@ -6454,9 +6534,12 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		ret = iomfb_m4_power_ungate(dcp);
+ 	/* The first frame after a blank powers the display back up. */
+ 	if (!ret && dcp->display_off) {
+-		ktime_t start = ktime_get();
++		ktime_t start;
+ 
+-		ret = dcp_m4_set_power_state(dcp, true);
++		ret = iomfb_m4_send_dcal_pre_power(dcp);
++		start = ktime_get();
++		if (!ret)
++			ret = dcp_m4_set_power_state(dcp, true);
+ 		if (!ret) {
+ 			dcp->display_off = false;
+ 			dcp->display_on_us = ktime_us_delta(ktime_get(), start);
+@@ -6659,6 +6742,8 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
+ 	if (!ret && on) {
+ 		dcp->runtime->idle_state = 0;
+ 		dcp->runtime->idle_fences = 0;
++		dcp->runtime->idle_size = 0;
++		dcp->runtime->idle_flag = 0;
+ 	}
+ 	return ret;
+ }
+@@ -6847,6 +6932,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
+ 	dcp->ctm_pending |= dcp->ctm_active;
+ 	/* The BLM properties went with the DCP's power: send them again. */
+ 	dcp->blm_gen = -1;
++	dcp->dcal_pre_gen = -1;
+ 
+ 	step = "A414";
+ 	ret = dcp_m4_runtime_call(r, 414, false, prepare, sizeof(prepare),
+@@ -6947,6 +7033,7 @@ static int __iomfb_m4_recover(struct iomfb_m4 *dcp, bool deep)
+ 	/* The power-up sends the matrix and the BLM properties again. */
+ 	dcp->ctm_pending |= dcp->ctm_active;
+ 	dcp->blm_gen = -1;
++	dcp->dcal_pre_gen = -1;
+ 	dev_warn(dcp->dev, "quarantined session (%d) recovered: powered down, up with the next frame\n",
+ 		 error);
+ 	return 0;
+@@ -9679,7 +9766,10 @@ int iomfb_m4_resume(struct apple_dcp *owner)
+ 		/* Stays down until the next frame. */
+ 		ret = 0;
+ 	} else if (dcp->powered_off) {
+-		ret = dcp_m4_set_power_state(dcp, true);
++		dcp->dcal_pre_gen = -1;
++		ret = iomfb_m4_send_dcal_pre_power(dcp);
++		if (!ret)
++			ret = dcp_m4_set_power_state(dcp, true);
+ 		if (!ret) {
+ 			dcp->powered_off = false;
+ 			dcp->blm_gen = -1;
+@@ -9928,11 +10018,14 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   r->pace_over_hist[0], r->pace_over_hist[1], r->pace_over_hist[2],
+ 			   r->pace_over_hist[3], r->pace_over_hist[4], r->pace_over_hist[5]);
+ 	}
+-	if (r)
++	if (r) {
+ 		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu\n",
+ 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
+ 			   r->idle_fences, r->idle_registered, r->idle_entries,
+ 			   dcp->idle_blm_swaps);
++		seq_printf(s, "idle_d117 size=%u flag=%u\n",
++			   r->idle_size, r->idle_flag);
++	}
+ 	if (!dcp->external)
+ 		seq_printf(s, "rt_bw enabled=%c mailbox=%#llx calls=%u granted=%u declined=%u\n",
+ 			   READ_ONCE(int_rt_bw) ? 'Y' : 'N', dcp->bw_mailbox,

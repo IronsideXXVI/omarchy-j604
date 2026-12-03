@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1696` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1697` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1696` (`66786a38649d`), the carried kernel series is 1,093 patches (`0001`–`1093`, adding `1087`–`1093` atop `1086` — G16 `syncobj_wait_hint()`, `aop_spkr` `ring_idle_pw` default-ON, `iomfb_m4` `idle_blm_settle_swaps=0`, `macsmc-power` inhibit-charge inflow clearing & `CHIE` key-info validation, and opt-in s2idle `pcie0` / `aop` / `macsmc pmVC` hooks — while dropping the unused `src_llc_all_busy` check).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1697` (`a5a1a339c1f9`), the carried kernel series is 1,098 patches (`0001`–`1098`, adding `1094`–`1098` atop `1093` — `apple-dart` CIO clock-protection wake restore and slice release, `iomfb_m4` external display DART clock-protection check/release before power-gate, `pcie-apple` clearing `skip_bus_pm` on radio `port00` after s2idle power-off, `hci_bcm4377` resume BAR MMIO guards + KUnit, and opt-in default-OFF `iomfb_m4` `dcal_pre_power` + `idle_d117` telemetry).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1121 |
+| Dylan Ironside | 1126 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |

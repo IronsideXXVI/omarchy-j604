@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 10:51:37 -0600
+Subject: [PATCH] Bluetooth: hci_bcm4377: guard resume BAR accesses against
+ absent or unconfigured PCIe device
+
+In bcm4377_resume_noirq(), when pm_resume_via_firmware() is false
+(suspend-to-idle), a failed config read of BCM4377_PCIECFG_BAR0_WINDOW1
+(e.g. PCIBIOS_DEVICE_NOT_FOUND after a failed link relink) previously
+returned 0, mistaking a dead link for an intact controller. Furthermore,
+even when bcm4377_resume_noirq() returned -EIO after failing to restore
+private windows, the PM core still invokes bcm4377_resume(), which
+unconditionally issued iowrite32()/ioread32() to BAR0 SLEEP_CONTROL
+(UNQUIESCE). On Apple Silicon APCIe, an MMIO access to an absent or
+unconfigured endpoint (PCI_COMMAND_MEMORY cleared) triggers a fatal
+fabric SError instead of a recoverable resume error.
+
+Add bcm4377_mmio_ready() to verify pci_device_is_present() and
+PCI_COMMAND_MEMORY, track resume_noirq failures in bcm4377->resume_failed,
+and refuse BAR2/BAR0 MMIO accesses in bcm4377_resume_noirq() and
+bcm4377_resume() whenever the device is absent, memory decoding is off,
+or private PCI window restoration failed.
+
+Update the bcm4377-resume host fixture and add KUnit coverage
+(hci-bcm4377-resume) for absent-device, disabled-MMIO, window-failure,
+and s2idle cold/hot resume paths.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ MAINTAINERS                           |   1 +
+ drivers/bluetooth/Kconfig             |  10 ++
+ drivers/bluetooth/hci_bcm4377-test.c  | 211 ++++++++++++++++++++++++++
+ drivers/bluetooth/hci_bcm4377.c       |  66 ++++++--
+ tools/asahi/bcm4377-resume-tests.py   |   2 +-
+ tools/asahi/bcm4377-resume/controls.c |   1 +
+ tools/asahi/bcm4377-resume/fixture.h  |  12 +-
+ 7 files changed, 287 insertions(+), 16 deletions(-)
+ create mode 100644 drivers/bluetooth/hci_bcm4377-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index b27bf12ae..c29d3752f 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2772,6 +2772,7 @@ F:	Documentation/devicetree/bindings/watchdog/apple,wdt.yaml
+ F:	Documentation/hwmon/macsmc-hwmon.rst
+ F:	Documentation/power/apple-s2idle.rst
+ F:	arch/arm64/boot/dts/apple/
++F:	drivers/bluetooth/hci_bcm4377-test.c
+ F:	drivers/bluetooth/hci_bcm4377.c
+ F:	tools/asahi/bcm4377-sleep-config-tests.*
+ F:	drivers/clk/clk-apple-nco.c
+diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
+index 002a8985c..9105f35ff 100644
+--- a/drivers/bluetooth/Kconfig
++++ b/drivers/bluetooth/Kconfig
+@@ -345,6 +345,16 @@ config BT_HCIBCM4377
+ 	  Say Y here to compile support for HCI BCM4377 family devices into the
+ 	  kernel or say M to compile it as module (hci_bcm4377).
+ 
++config BT_HCIBCM4377_KUNIT_TEST
++	bool "KUnit tests for HCI BCM4377 resume guards" if !KUNIT_ALL_TESTS
++	depends on BT_HCIBCM4377=y && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Test BCM4377/BCM4388 PCIe suspend/resume private-window restoration
++	  and MMIO safety guards without accessing hardware. The tests verify
++	  absent-device, memory-decode-disabled, window-restore-failure, and
++	  s2idle cold/hot resume handling.
++
+ config BT_HCIBPA10X
+ 	tristate "HCI BPA10x USB driver"
+ 	depends on BT_HCIUART
+diff --git a/drivers/bluetooth/hci_bcm4377-test.c b/drivers/bluetooth/hci_bcm4377-test.c
+new file mode 100644
+index 000000000..656b36f88
+--- /dev/null
++++ b/drivers/bluetooth/hci_bcm4377-test.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Included by hci_bcm4377.c when CONFIG_BT_HCIBCM4377_KUNIT_TEST is enabled. */
++#include <kunit/test.h>
++#include <linux/vmalloc.h>
++
++struct bcm4377_kunit_cfg {
++	u32 regs[64];
++	bool absent;
++	bool ignore_window1_write;
++};
++
++static int bcm4377_kunit_cfg_read(struct pci_bus *bus, unsigned int devfn,
++				  int where, int size, u32 *val)
++{
++	struct bcm4377_kunit_cfg *cfg = bus->sysdata;
++	u32 word;
++
++	if (where < 0 || where + size > sizeof(cfg->regs))
++		return PCIBIOS_BAD_REGISTER_NUMBER;
++	if (cfg->absent) {
++		*val = size == 1 ? 0xff : (size == 2 ? 0xffff : 0xffffffff);
++		return PCIBIOS_SUCCESSFUL;
++	}
++	word = cfg->regs[where / 4];
++	if (size == 1)
++		*val = (word >> ((where & 3) * 8)) & 0xff;
++	else if (size == 2)
++		*val = (word >> ((where & 2) * 8)) & 0xffff;
++	else
++		*val = word;
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static int bcm4377_kunit_cfg_write(struct pci_bus *bus, unsigned int devfn,
++				   int where, int size, u32 val)
++{
++	struct bcm4377_kunit_cfg *cfg = bus->sysdata;
++
++	if (where < 0 || where + size > sizeof(cfg->regs) || size != 4)
++		return PCIBIOS_BAD_REGISTER_NUMBER;
++	if (cfg->absent)
++		return PCIBIOS_SUCCESSFUL;
++	if (cfg->ignore_window1_write && where == BCM4377_PCIECFG_BAR0_WINDOW1)
++		return PCIBIOS_SUCCESSFUL;
++	cfg->regs[where / 4] = val;
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static struct pci_ops bcm4377_kunit_pci_ops = {
++	.read = bcm4377_kunit_cfg_read,
++	.write = bcm4377_kunit_cfg_write,
++};
++
++static void bcm4377_kunit_vfree(void *ptr)
++{
++	vfree(ptr);
++}
++
++static struct bcm4377_data *bcm4377_kunit_alloc(struct kunit *test,
++						struct bcm4377_kunit_cfg **cfg_out)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377;
++	struct pci_bus *bus;
++	struct pci_dev *pdev;
++
++	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
++	bus = kunit_kzalloc(test, sizeof(*bus), GFP_KERNEL);
++	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
++	bcm4377 = kunit_kzalloc(test, sizeof(*bcm4377), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, cfg);
++	KUNIT_ASSERT_NOT_NULL(test, bus);
++	KUNIT_ASSERT_NOT_NULL(test, pdev);
++	KUNIT_ASSERT_NOT_NULL(test, bcm4377);
++
++	cfg->regs[PCI_VENDOR_ID / 4] =
++		PCI_VENDOR_ID_BROADCOM | ((u32)BCM4388_DEVICE_ID << 16);
++	cfg->regs[PCI_COMMAND / 4] = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++
++	bus->ops = &bcm4377_kunit_pci_ops;
++	bus->sysdata = cfg;
++	pdev->bus = bus;
++	pdev->devfn = PCI_DEVFN(0, 1);
++	pdev->vendor = PCI_VENDOR_ID_BROADCOM;
++	pdev->device = BCM4388_DEVICE_ID;
++	dev_set_drvdata(&pdev->dev, bcm4377);
++
++	bcm4377->pdev = pdev;
++	bcm4377->hw = &bcm4377_hw_variants[BCM4388];
++	*cfg_out = cfg;
++	return bcm4377;
++}
++
++static void bcm4377_resume_absent_skips_mmio_test(struct kunit *test)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377 = bcm4377_kunit_alloc(test, &cfg);
++
++	cfg->absent = true;
++	bcm4377->quiesced = true;
++	/* NULL BAR0/BAR2 ensures any MMIO dereference faults the test. */
++	bcm4377->bar0 = NULL;
++	bcm4377->bar2 = NULL;
++
++	KUNIT_EXPECT_FALSE(test, bcm4377_mmio_ready(bcm4377->pdev));
++	KUNIT_EXPECT_EQ(test, bcm4377_resume_noirq(&bcm4377->pdev->dev), -ENODEV);
++	KUNIT_EXPECT_TRUE(test, bcm4377->resume_failed);
++	KUNIT_EXPECT_FALSE(test, bcm4377->power_lost);
++
++	KUNIT_EXPECT_EQ(test, bcm4377_resume(&bcm4377->pdev->dev), -ENODEV);
++	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
++	KUNIT_EXPECT_FALSE(test, bcm4377->resume_failed);
++}
++
++static void bcm4377_resume_mmio_disabled_skips_bar_test(struct kunit *test)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377 = bcm4377_kunit_alloc(test, &cfg);
++
++	/* PCI_COMMAND_MEMORY cleared simulates an unconfigured endpoint. */
++	cfg->regs[PCI_COMMAND / 4] = 0;
++	bcm4377->quiesced = true;
++	bcm4377->bar0 = NULL;
++	bcm4377->bar2 = NULL;
++
++	KUNIT_EXPECT_FALSE(test, bcm4377_mmio_ready(bcm4377->pdev));
++	KUNIT_EXPECT_EQ(test, bcm4377_resume_noirq(&bcm4377->pdev->dev), -EIO);
++	KUNIT_EXPECT_TRUE(test, bcm4377->resume_failed);
++	KUNIT_EXPECT_EQ(test, bcm4377_resume(&bcm4377->pdev->dev), -ENODEV);
++	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
++
++	/* Even if resume_noirq did not run or passed, disabled MMIO blocks BAR0. */
++	bcm4377->quiesced = true;
++	bcm4377->resume_failed = false;
++	KUNIT_EXPECT_EQ(test, bcm4377_resume(&bcm4377->pdev->dev), -ENODEV);
++	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
++}
++
++static void bcm4377_resume_window_fail_skips_bar_test(struct kunit *test)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377 = bcm4377_kunit_alloc(test, &cfg);
++
++	cfg->ignore_window1_write = true;
++	bcm4377->quiesced = true;
++	bcm4377->bar0 = NULL;
++	bcm4377->bar2 = NULL;
++
++	KUNIT_EXPECT_EQ(test, bcm4377_resume_noirq(&bcm4377->pdev->dev), -EIO);
++	KUNIT_EXPECT_TRUE(test, bcm4377->resume_failed);
++	KUNIT_EXPECT_EQ(test, bcm4377_resume(&bcm4377->pdev->dev), -ENODEV);
++	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
++}
++
++static void bcm4377_resume_s2idle_power_loss_test(struct kunit *test)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377 = bcm4377_kunit_alloc(test, &cfg);
++	size_t bar2_sz = bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS + sizeof(u32);
++	void *bar2;
++
++	bar2 = vzalloc(bar2_sz);
++	KUNIT_ASSERT_NOT_NULL(test, bar2);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, bcm4377_kunit_vfree, bar2), 0);
++	bcm4377->bar2 = (void __iomem *)bar2;
++
++	/*
++	 * Emulate s2idle wake after radio_s2idle_poweroff cut pwren and
++	 * pci_pm_resume_noirq() restored 00:00.0 and 01:00.1: MMIO is enabled,
++	 * BAR0_WINDOW1 is at its cold reset value, and BAR2 shows boot ROM (0/0).
++	 */
++	KUNIT_EXPECT_TRUE(test, bcm4377_mmio_ready(bcm4377->pdev));
++	KUNIT_EXPECT_EQ(test, bcm4377_resume_noirq(&bcm4377->pdev->dev), 0);
++	KUNIT_EXPECT_FALSE(test, bcm4377->resume_failed);
++	KUNIT_EXPECT_EQ(test, cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4],
++			bcm4377->hw->bar0_window1);
++	KUNIT_EXPECT_TRUE(test, bcm4377->power_lost);
++	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
++}
++
++static void bcm4377_resume_s2idle_hot_wake_test(struct kunit *test)
++{
++	struct bcm4377_kunit_cfg *cfg;
++	struct bcm4377_data *bcm4377 = bcm4377_kunit_alloc(test, &cfg);
++
++	/* Hot s2idle wake: private window intact, BAR2 must not be probed. */
++	cfg->regs[BCM4377_PCIECFG_BAR0_WINDOW1 / 4] = bcm4377->hw->bar0_window1;
++	bcm4377->bar2 = NULL;
++
++	KUNIT_EXPECT_TRUE(test, bcm4377_mmio_ready(bcm4377->pdev));
++	KUNIT_EXPECT_EQ(test, bcm4377_resume_noirq(&bcm4377->pdev->dev), 0);
++	KUNIT_EXPECT_FALSE(test, bcm4377->resume_failed);
++	KUNIT_EXPECT_FALSE(test, bcm4377->power_lost);
++	KUNIT_EXPECT_FALSE(test, bcm4377->needs_reset);
++}
++
++static struct kunit_case bcm4377_resume_cases[] = {
++	KUNIT_CASE(bcm4377_resume_absent_skips_mmio_test),
++	KUNIT_CASE(bcm4377_resume_mmio_disabled_skips_bar_test),
++	KUNIT_CASE(bcm4377_resume_window_fail_skips_bar_test),
++	KUNIT_CASE(bcm4377_resume_s2idle_power_loss_test),
++	KUNIT_CASE(bcm4377_resume_s2idle_hot_wake_test),
++	{}
++};
++
++static struct kunit_suite bcm4377_resume_suite = {
++	.name = "hci-bcm4377-resume",
++	.test_cases = bcm4377_resume_cases,
++};
++
++kunit_test_suite(bcm4377_resume_suite);
+diff --git a/drivers/bluetooth/hci_bcm4377.c b/drivers/bluetooth/hci_bcm4377.c
+index 29d8b9987..f71ba38a6 100644
+--- a/drivers/bluetooth/hci_bcm4377.c
++++ b/drivers/bluetooth/hci_bcm4377.c
+@@ -633,6 +633,7 @@ struct bcm4377_data {
+ 	/* System sleep: firmware quiesced, or kept running to wake us. */
+ 	bool quiesced;
+ 	bool wake_armed;
++	bool resume_failed;
+ 
+ 	struct bcm4377_context *ctx;
+ 	dma_addr_t ctx_dma;
+@@ -3118,6 +3119,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ static int bcm4377_resume(struct device *dev);
+ 
++static bool bcm4377_mmio_ready(struct pci_dev *pdev)
++{
++	u16 cmd = 0;
++
++	if (!pci_device_is_present(pdev))
++		return false;
++	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == 0xffff)
++		return false;
++	return !!(cmd & PCI_COMMAND_MEMORY);
++}
++
+ static int bcm4377_suspend(struct device *dev)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(dev);
+@@ -3186,6 +3198,15 @@ static int bcm4377_resume(struct device *dev)
+ 		bcm4377->wake_armed = false;
+ 	}
+ 
++	if (bcm4377->resume_failed || !bcm4377_mmio_ready(pdev)) {
++		bcm4377->resume_failed = false;
++		bcm4377->quiesced = false;
++		bcm4377->resume_powered = false;
++		dev_err(dev,
++			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
++		return -ENODEV;
++	}
++
+ 	/*
+ 	 * Power lost (bcm4377_resume_noirq()): nothing runs on the controller
+ 	 * to unquiesce or to answer the resume commands. Close and open the HCI
+@@ -3237,33 +3258,46 @@ static int bcm4377_resume(struct device *dev)
+  */
+ static int bcm4377_resume_noirq(struct device *dev)
+ {
+-	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+ 	u32 before = 0, after = 0;
+ 	int ret;
+ 
+-	if (!pm_resume_via_firmware()) {
+-		ret = pci_read_config_dword(bcm4377->pdev,
+-					    BCM4377_PCIECFG_BAR0_WINDOW1,
+-					    &before);
+-		if (ret || before == bcm4377->hw->bar0_window1)
+-			return 0;
+-	} else {
+-		ret = pci_read_config_dword(bcm4377->pdev,
+-					    BCM4377_PCIECFG_BAR0_WINDOW1,
+-					    &before);
++	bcm4377->resume_failed = false;
++	if (!pci_device_is_present(pdev)) {
++		bcm4377->resume_failed = true;
++		dev_err(dev, "PCIe device absent on resume_noirq, skipping window restore\n");
++		return -ENODEV;
+ 	}
++
++	ret = pci_read_config_dword(pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &before);
++	if (ret > 0)
++		ret = pcibios_err_to_errno(ret);
++	if (ret) {
++		bcm4377->resume_failed = true;
++		dev_err(dev, "failed to read private PCI window on resume: %d\n", ret);
++		return ret;
++	}
++	if (!pm_resume_via_firmware() && before == bcm4377->hw->bar0_window1)
++		return 0;
++
++	ret = bcm4377_init_cfg(bcm4377);
+ 	if (!ret)
+-		ret = bcm4377_init_cfg(bcm4377);
+-	if (!ret)
+-		ret = pci_read_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &after);
++		ret = pci_read_config_dword(pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &after);
+ 	if (ret > 0)
+ 		ret = pcibios_err_to_errno(ret);
+ 	if (!ret && after != bcm4377->hw->bar0_window1)
+ 		ret = -EIO;
+ 	if (ret) {
++		bcm4377->resume_failed = true;
+ 		dev_err(dev, "private PCI windows not restored after a power loss: %d\n", ret);
+ 		return ret;
+ 	}
++	if (!bcm4377_mmio_ready(pdev)) {
++		bcm4377->resume_failed = true;
++		dev_err(dev, "PCIe MMIO disabled after power loss, skipping BAR2 probe\n");
++		return -EIO;
++	}
+ 	/*
+ 	 * The windows say the PCIe side went through a reset; the firmware may
+ 	 * still run (the radio keeps its power under PERST). Only a controller
+@@ -3432,3 +3466,7 @@ MODULE_FIRMWARE("brcm/brcmbt4387*.bin");
+ MODULE_FIRMWARE("brcm/brcmbt4387*.ptb");
+ MODULE_FIRMWARE("brcm/brcmbt4388*.bin");
+ MODULE_FIRMWARE("brcm/brcmbt4388*.ptb");
++
++#if IS_ENABLED(CONFIG_BT_HCIBCM4377_KUNIT_TEST)
++#include "hci_bcm4377-test.c"
++#endif
+diff --git a/tools/asahi/bcm4377-resume-tests.py b/tools/asahi/bcm4377-resume-tests.py
+index eba893449..06010dd59 100755
+--- a/tools/asahi/bcm4377-resume-tests.py
++++ b/tools/asahi/bcm4377-resume-tests.py
+@@ -12,7 +12,7 @@ def extract(s,n):
+  while depth:depth+=(s[b]=='{')-(s[b]=='}');b+=1
+  return s[m.start():b]+'\n'
+ s=(r/'drivers/bluetooth/hci_bcm4377.c').read_text();core=(r/'net/bluetooth/hci_sync.c').read_text();core_hci=(r/'net/bluetooth/hci_core.c').read_text()
+-names=['bcm4377_setup_retry_allowed','bcm4377_queue_setup_retry','bcm4377_setup_retry_work','bcm4377_resume_recovery_supported','bcm4377_resume_recovery_allowed','bcm4377_resume_recovery_invalidate','bcm4377_resume_recovery_sync','bcm4377_resume_recovery_destroy','bcm4377_resume_recovery_work','bcm4377_hci_timeout','bcm4377_resume_recovery_stop','bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_setup_once','bcm4377_hci_setup','bcm4377_hci_post_init','bcm4377_hci_unregister_dev','bcm4377_suspend','bcm4377_resume','bcm4377_resume_noirq']
++names=['bcm4377_setup_retry_allowed','bcm4377_queue_setup_retry','bcm4377_setup_retry_work','bcm4377_resume_recovery_supported','bcm4377_resume_recovery_allowed','bcm4377_resume_recovery_invalidate','bcm4377_resume_recovery_sync','bcm4377_resume_recovery_destroy','bcm4377_resume_recovery_work','bcm4377_hci_timeout','bcm4377_resume_recovery_stop','bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_setup_once','bcm4377_hci_setup','bcm4377_hci_post_init','bcm4377_hci_unregister_dev','bcm4377_mmio_ready','bcm4377_suspend','bcm4377_resume','bcm4377_resume_noirq']
+ bodies={n:extract(s,n) for n in names};shared=[]
+ if a.old_ref:
+  old=subprocess.check_output(['git','show',a.old_ref+':drivers/bluetooth/hci_bcm4377.c'],cwd=r,text=True)
+diff --git a/tools/asahi/bcm4377-resume/controls.c b/tools/asahi/bcm4377-resume/controls.c
+index 4916cc645..0d7c9a848 100644
+--- a/tools/asahi/bcm4377-resume/controls.c
++++ b/tools/asahi/bcm4377-resume/controls.c
+@@ -117,6 +117,7 @@ int main(int argc,char **argv) {
+ 		break;
+ 	case 46: /* power kept (no resume via firmware): nothing booted, usual unquiesce */
+ 		power_loss_reboot = true;
++		fixture_window1 = hw.bar0_window1;
+ 		power_cycle(&dev);
+ 		assert(!init_cfg_count && !b.power_lost && !reset_count && !open_count);
+ 		assert(quiesces == 1 && !b.quiesced);
+diff --git a/tools/asahi/bcm4377-resume/fixture.h b/tools/asahi/bcm4377-resume/fixture.h
+index f1ec5517f..37f24b56e 100644
+--- a/tools/asahi/bcm4377-resume/fixture.h
++++ b/tools/asahi/bcm4377-resume/fixture.h
+@@ -56,7 +56,7 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
+ struct bcm4377_data {
+  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
+ 	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
+-	bool power_lost;
++	bool power_lost, resume_failed;
+ 	char *bar2;
+ 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
+ 	struct delayed_work setup_retry_work;
+@@ -145,9 +145,19 @@ static int fixture_fw_state;
+ static int ioread32(void *addr) { return fixture_fw_state; }
+ /* tb-14f: the module parameter, a resume via firmware, and the private window across it. */
+ static bool power_loss_reboot, fixture_firmware_resume;
++static bool fixture_present = true;
++#define PCI_COMMAND 0x04
++#define PCI_COMMAND_MEMORY 0x02
++static uint16_t fixture_pci_cmd = PCI_COMMAND_MEMORY;
+ static uint32_t fixture_window1;
+ static int init_cfg_count;
+ static bool pm_resume_via_firmware(void) { return fixture_firmware_resume; }
++static bool pci_device_is_present(struct pci_dev *p) { return fixture_present; }
++static int pci_read_config_word(struct pci_dev *p, int off, uint16_t *v)
++{
++	*v = fixture_pci_cmd;
++	return 0;
++}
+ static int pci_read_config_dword(struct pci_dev *p, int off, uint32_t *v) { *v = fixture_window1; return 0; }
+ static int pcibios_err_to_errno(int e) { return -EIO; }
+ static int bcm4377_init_cfg(struct bcm4377_data *b) { init_cfg_count++; fixture_window1 = b->hw->bar0_window1; return 0; }

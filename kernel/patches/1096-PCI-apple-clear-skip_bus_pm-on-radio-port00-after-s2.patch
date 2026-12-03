@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 10:44:26 -0600
+Subject: [PATCH] PCI: apple: clear skip_bus_pm on radio port00 after s2idle
+ power-off
+
+During suspend-to-idle on T8132 (J604), brcmfmac (0000:01:00.0) leaves
+the Wi-Fi function in D0 with state_saved set so pci_pm_suspend_noirq()
+sets skip_bus_pm on both 0000:01:00.0 and its parent root port
+0000:00:00.0, while hci_bcm4377 (0000:01:00.1) enters D3hot with
+skip_bus_pm cleared.
+
+When pcie_apple.radio_s2idle_poweroff powers port00 down in
+apple_pcie_suspend_noirq(), clearing PORT_PERST_OFF resets root port
+0000:00:00.0 back to its hardware defaults (bus numbers 0, no memory
+window, memory decoding off) and lowering pwren cuts power to both
+downstream functions. On s2idle wake (pm_suspend_no_platform() == true),
+pci_pm_resume_noirq() skips pci_pm_default_resume_early() for 0000:00:00.0
+because skip_bus_pm is still set. As a result, 0000:01:00.1 runs
+pci_restore_state() while bus 1 is unrouted, dropping its BAR/COMMAND
+writes and clearing state_saved, and bcm4377_resume_noirq() fails to
+detect power loss. Once pci_pm_resume() restores 0000:00:00.0,
+0000:01:00.1 skips pci_restore_standard_config() and bcm4377_resume()
+issues UNQUIESCE to unmapped BAR0 (0x80b82010000), triggering an access
+fault SError.
+
+Verify that the root port itself has saved PCI config state before
+allowing s2idle radio power-off, and after powering port00 off clear
+skip_bus_pm, force must_resume, and transition D0 to PCI_UNKNOWN on the
+root port and every device on its subordinate bus. This makes
+pci_pm_resume_noirq() restore 0000:00:00.0 before restoring 0000:01:00.0
+and 0000:01:00.1, matching deep-sleep wake without extra D3cold wait
+delays after apple_pcie_relink_port().
+
+Extend the pcie-apple-s2idle KUnit suite to cover root-port saved-state
+gating and reset-state clearing across the root port and endpoints.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pci/controller/pcie-apple-test.c | 65 +++++++++++++++++++
+ drivers/pci/controller/pcie-apple.c      | 81 ++++++++++++++++++++----
+ 2 files changed, 134 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-apple-test.c b/drivers/pci/controller/pcie-apple-test.c
+index a7191dba9..858262e4e 100644
+--- a/drivers/pci/controller/pcie-apple-test.c
++++ b/drivers/pci/controller/pcie-apple-test.c
+@@ -98,9 +98,74 @@ static void apple_pcie_s2idle_all_ports_down_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, apple_pcie_all_ports_down(pcie));
+ }
+ 
++static void apple_pcie_s2idle_port_reset_test(struct kunit *test)
++{
++	struct pci_bus *sub_bus;
++	struct pci_dev *rp, *wifi, *bt;
++
++	sub_bus = kunit_kzalloc(test, sizeof(*sub_bus), GFP_KERNEL);
++	rp = kunit_kzalloc(test, sizeof(*rp), GFP_KERNEL);
++	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
++	bt = kunit_kzalloc(test, sizeof(*bt), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, sub_bus);
++	KUNIT_ASSERT_NOT_NULL(test, rp);
++	KUNIT_ASSERT_NOT_NULL(test, wifi);
++	KUNIT_ASSERT_NOT_NULL(test, bt);
++
++	INIT_LIST_HEAD(&sub_bus->devices);
++	rp->subordinate = sub_bus;
++	list_add_tail(&wifi->bus_list, &sub_bus->devices);
++	list_add_tail(&bt->bus_list, &sub_bus->devices);
++
++	/*
++	 * Emulate J604 s2idle suspend_noirq state before radio power-off:
++	 * brcmfmac (01:00.0) stays in D0 with state_saved=true, which causes
++	 * pci_pm_suspend_noirq() to set skip_bus_pm=true on both 01:00.0 and
++	 * root port 00:00.0; hci_bcm4377 (01:00.1) enters D3hot/UNKNOWN with
++	 * skip_bus_pm=false.
++	 */
++	rp->state_saved = false;
++	rp->skip_bus_pm = true;
++	rp->current_state = PCI_D0;
++	wifi->state_saved = true;
++	wifi->skip_bus_pm = true;
++	wifi->current_state = PCI_D0;
++	bt->state_saved = true;
++	bt->skip_bus_pm = false;
++	bt->current_state = PCI_D3hot;
++
++	/* Unsaved root-port config state must block s2idle radio power-off. */
++	KUNIT_EXPECT_FALSE(test, apple_pcie_root_port_s2idle_ok(rp));
++	KUNIT_EXPECT_FALSE(test, apple_pcie_root_port_s2idle_ok(NULL));
++
++	rp->state_saved = true;
++	KUNIT_EXPECT_TRUE(test, apple_pcie_root_port_s2idle_ok(rp));
++
++	/*
++	 * After radio power-off resets port00 (PORT_PERST_OFF=0, pwren=0),
++	 * skip_bus_pm must be cleared and D0 transitioned to PCI_UNKNOWN on
++	 * the root port and every subordinate endpoint so pci_pm_resume_noirq()
++	 * restores 00:00.0 before 01:00.0 and 01:00.1.
++	 */
++	apple_pcie_mark_root_port_reset(rp);
++
++	KUNIT_EXPECT_FALSE(test, rp->skip_bus_pm);
++	KUNIT_EXPECT_EQ(test, rp->current_state, PCI_UNKNOWN);
++	KUNIT_EXPECT_FALSE(test, wifi->skip_bus_pm);
++	KUNIT_EXPECT_EQ(test, wifi->current_state, PCI_UNKNOWN);
++	KUNIT_EXPECT_FALSE(test, bt->skip_bus_pm);
++	KUNIT_EXPECT_EQ(test, bt->current_state, PCI_D3hot);
++#ifdef CONFIG_PM_SLEEP
++	KUNIT_EXPECT_TRUE(test, rp->dev.power.must_resume);
++	KUNIT_EXPECT_TRUE(test, wifi->dev.power.must_resume);
++	KUNIT_EXPECT_TRUE(test, bt->dev.power.must_resume);
++#endif
++}
++
+ static struct kunit_case apple_pcie_s2idle_cases[] = {
+ 	KUNIT_CASE(apple_pcie_s2idle_endpoint_wakeup_test),
+ 	KUNIT_CASE(apple_pcie_s2idle_all_ports_down_test),
++	KUNIT_CASE(apple_pcie_s2idle_port_reset_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 27f23bdb3..b596a1fec 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -6511,32 +6511,88 @@ static bool apple_pcie_endpoint_s2idle_ok(const struct pci_dev *dev,
+ 	return true;
+ }
+ 
++static bool apple_pcie_root_port_s2idle_ok(const struct pci_dev *rp)
++{
++	struct pci_dev *dev;
++
++	if (!rp || !rp->state_saved)
++		return false;
++	if (rp->subordinate) {
++		list_for_each_entry(dev, &rp->subordinate->devices, bus_list) {
++			struct irq_data *irqd = dev->irq ? irq_get_irq_data(dev->irq) : NULL;
++
++			if (!apple_pcie_endpoint_s2idle_ok(dev, irqd))
++				return false;
++		}
++	}
++	return true;
++}
++
+ static bool apple_pcie_port_endpoints_s2idle_ok(struct apple_pcie *pcie,
+ 						struct apple_pcie_port *port)
+ {
+ 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+-	struct pci_dev *rp, *dev;
+-	bool ok = true;
++	struct pci_dev *rp;
++	bool ok;
+ 
+ 	if (!bridge->bus)
+ 		return false;
+ 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+ 	if (!rp)
+ 		return false;
+-	if (rp->subordinate) {
+-		list_for_each_entry(dev, &rp->subordinate->devices, bus_list) {
+-			struct irq_data *irqd = dev->irq ? irq_get_irq_data(dev->irq) : NULL;
+-
+-			if (!apple_pcie_endpoint_s2idle_ok(dev, irqd)) {
+-				ok = false;
+-				break;
+-			}
+-		}
+-	}
++	ok = apple_pcie_root_port_s2idle_ok(rp);
+ 	pci_dev_put(rp);
+ 	return ok;
+ }
+ 
++static void apple_pcie_mark_dev_reset(struct pci_dev *pdev)
++{
++	/*
++	 * Powering off the radio port clears PORT_PERST_OFF and lowers pwren,
++	 * resetting both the root port and every downstream function to cold
++	 * defaults even during suspend-to-idle. Clear skip_bus_pm, force
++	 * resume, and transition D0 to PCI_UNKNOWN so pci_pm_resume_noirq()
++	 * restores the root port's bus numbers and memory windows before
++	 * restoring downstream endpoints.
++	 */
++	pdev->skip_bus_pm = false;
++	if (pdev->current_state == PCI_D0)
++		pdev->current_state = PCI_UNKNOWN;
++#ifdef CONFIG_PM_SLEEP
++	pdev->dev.power.must_resume = true;
++#endif
++}
++
++static int apple_pcie_mark_dev_reset_cb(struct pci_dev *pdev, void *unused)
++{
++	apple_pcie_mark_dev_reset(pdev);
++	return 0;
++}
++
++static void apple_pcie_mark_root_port_reset(struct pci_dev *rp)
++{
++	if (!rp)
++		return;
++	apple_pcie_mark_dev_reset(rp);
++	if (rp->subordinate)
++		pci_walk_bus(rp->subordinate, apple_pcie_mark_dev_reset_cb, NULL);
++}
++
++static void apple_pcie_port_mark_reset(struct apple_pcie *pcie,
++				       struct apple_pcie_port *port)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	struct pci_dev *rp;
++
++	if (!bridge->bus)
++		return;
++	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
++	if (!rp)
++		return;
++	apple_pcie_mark_root_port_reset(rp);
++	pci_dev_put(rp);
++}
++
+ static bool apple_pcie_port_is_down(struct apple_pcie_port *port)
+ {
+ 	if (port->radio_powered_off || port->sd_off)
+@@ -6583,6 +6639,7 @@ static void apple_pcie_radio_poweroff_port(struct apple_pcie *pcie,
+ 	usleep_range(1000, 1500);
+ 	ret = gpiod_set_value_cansleep(port->pwren_gpio, 0);
+ 	port->radio_powered_off = true;
++	apple_pcie_port_mark_reset(pcie, port);
+ 	if (ret)
+ 		dev_warn(pcie->dev,
+ 			 "port %pOF: failed to lower pwren for %s: %d\n",

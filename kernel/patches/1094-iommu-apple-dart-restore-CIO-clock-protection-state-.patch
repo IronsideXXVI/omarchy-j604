@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 09:30:40 -0600
+Subject: [PATCH] iommu: apple-dart: restore CIO clock protection state on wake
+ and expose slice release
+
+On T8132, external display DARTs (dispext0_dart slice 4, dispext1_dart
+slice 29) share the ps_dispext{0,1}_cpu power domain with the external
+DCP firmware DARTs (slices 5 and 30). With no display attached, the DCP
+firmware leaves the display DART clock-protection slice (PS_PROT BIT(4))
+clear (0x02).
+
+During deep sleep, apple_dart_cio_off() records that pre-sleep slice word
+in s->gapf_saved, temporarily sets BIT(4) to capture and disable the DART,
+and clears BIT(4). On wake, apple_dart_cio_on() restores s->gapf_saved |
+BIT(4) (0x12) so dart_cio_restore() and apple_dart_cio_reopen() can run,
+but previously never dropped BIT(4) back off when s->gapf_saved had it
+clear. Every deep sleep wake therefore leaked PS_PROT BIT(4) armed on
+slices 4 and 29; any subsequent consumer power-off of ps_dispext{0,1}_cpu
+that only cleared the firmware DART slice (such as s2idle dcpext gating)
+then hit a hardware fabric access fault SError on PMGR (L2C status 0x80,
+PA 0x380700000).
+
+Drop BIT(4) back off at the end of apple_dart_cio_on() when s->gapf_saved
+did not have APPLE_PS_PROT_SLICE_ON set, and expose
+apple_dart_cio_prot_check() / apple_dart_cio_prot_clear() so an external
+DCP powering off its shared PMGR domain can also fail-closed or release
+any lingering display-DART clock protection before writing PMGR.
+
+Update the CIO DART host ownership test (adding the missing cio_gated
+field, positive coverage for preserving/dropping BIT(4) and
+prot_check/prot_clear, and negative mutations for leaking BIT(4),
+ignoring lock/enable checks, and skipping slice release).
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/iommu/apple-dart-cio.c      | 58 +++++++++++++++++++++++++++++
+ include/linux/soc/apple/dart-cio.h  | 12 ++++++
+ tools/asahi/dart-cio-owner-tests.c  | 47 +++++++++++++++++++++--
+ tools/asahi/dart-cio-owner-tests.py |  9 ++++-
+ 4 files changed, 121 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/iommu/apple-dart-cio.c b/drivers/iommu/apple-dart-cio.c
+index 4ddf77f87..8afdb0774 100644
+--- a/drivers/iommu/apple-dart-cio.c
++++ b/drivers/iommu/apple-dart-cio.c
+@@ -315,11 +315,69 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
+ 		dev_err(s->dart->dev, "CIO DART reopen failed: %d\n", ret);
+ 		return ret;
+ 	}
++	/*
++	 * A display DART whose firmware left clock protection off before sleep
++	 * only needed it raised for restore and flush; drop it back so later
++	 * consumer power-downs of the shared PMGR domain do not fault.
++	 */
++	if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {
++		ret = apple_dart_cio_gapf(s, false);
++		if (ret) {
++			dev_err(s->dart->dev, "CIO DART slice %u release failed: %d\n",
++				s->slice, ret);
++			return ret;
++		}
++	}
+ 	s->restored = true;
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(apple_dart_cio_on);
+ 
++/*
++ * Whether a host-owned display DART's clock-protection slice is already clear,
++ * or can be cleared before its consumer powers down the shared PMGR domain.
++ */
++int apple_dart_cio_prot_check(struct apple_dart_cio *s)
++{
++	u32 enable, lock, value;
++	int ret;
++
++	if (!s)
++		return 0;
++	ret = regmap_read(s->gapf, APPLE_PS_PROT_SLICE(s->slice), &value);
++	if (ret || !(value & APPLE_PS_PROT_SLICE_ON))
++		return ret;
++	ret = regmap_read(s->gapf, APPLE_PS_PROT_ENABLE, &enable) ?:
++	      regmap_read(s->gapf, APPLE_PS_PROT_LOCK, &lock);
++	if (ret)
++		return ret;
++	if (!(enable & BIT(0)) || (lock & BIT(0)) || !(value & BIT(1)))
++		return -EPERM;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(apple_dart_cio_prot_check);
++
++/*
++ * Release lingering clock protection on a host-owned display DART whose
++ * streams are already down, before its consumer writes the shared PMGR word.
++ */
++int apple_dart_cio_prot_clear(struct apple_dart_cio *s)
++{
++	u32 value;
++	int ret;
++
++	if (!s)
++		return 0;
++	ret = regmap_read(s->gapf, APPLE_PS_PROT_SLICE(s->slice), &value);
++	if (ret || !(value & APPLE_PS_PROT_SLICE_ON))
++		return ret;
++	dev_info(s->dart->dev,
++		 "CIO DART slice %u still protected (%#x): clearing before power-down\n",
++		 s->slice, value);
++	return apple_dart_cio_gapf(s, false);
++}
++EXPORT_SYMBOL_GPL(apple_dart_cio_prot_clear);
++
+ /*
+  * Always ends the transaction. If the DART was not restored it stays closed for
+  * the rest of the boot, its streams off: page-table updates go to memory only
+diff --git a/include/linux/soc/apple/dart-cio.h b/include/linux/soc/apple/dart-cio.h
+index 3534bacf7..f096c80db 100644
+--- a/include/linux/soc/apple/dart-cio.h
++++ b/include/linux/soc/apple/dart-cio.h
+@@ -24,6 +24,8 @@ int apple_dart_cio_gated(struct apple_dart_cio *state);
+ void apple_dart_cio_ungated(struct apple_dart_cio *state);
+ int apple_dart_cio_off(struct apple_dart_cio *state);
+ int apple_dart_cio_on(struct apple_dart_cio *state);
++int apple_dart_cio_prot_check(struct apple_dart_cio *state);
++int apple_dart_cio_prot_clear(struct apple_dart_cio *state);
+ int apple_dart_cio_finish(struct apple_dart_cio *state);
+ #else
+ static inline int apple_dart_cio_bind(struct device *owner, struct device *provider,
+@@ -56,6 +58,16 @@ static inline int apple_dart_cio_on(struct apple_dart_cio *s)
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline int apple_dart_cio_prot_check(struct apple_dart_cio *s)
++{
++	return 0;
++}
++
++static inline int apple_dart_cio_prot_clear(struct apple_dart_cio *s)
++{
++	return 0;
++}
++
+ static inline int apple_dart_cio_finish(struct apple_dart_cio *s)
+ {
+ 	return -EOPNOTSUPP;
+diff --git a/tools/asahi/dart-cio-owner-tests.c b/tools/asahi/dart-cio-owner-tests.c
+index 5f68b6557..f70111ad1 100644
+--- a/tools/asahi/dart-cio-owner-tests.c
++++ b/tools/asahi/dart-cio-owner-tests.c
+@@ -18,6 +18,8 @@
+ 		(void)(lock);               \
+ 		(void)(flags);              \
+ 	} while (0)
++#define APPLE_PS_PROT_ENABLE 0x20
++#define APPLE_PS_PROT_LOCK 0x24
+ #define APPLE_PS_PROT_SLICE(n) (0x100 + 0x40 * (n))
+ #define APPLE_PS_PROT_SLICE_ON BIT(4)
+ #define APPLE_DART_WRITER_COUNTED 1
+@@ -31,7 +33,7 @@ struct device {
+ };
+ struct device_link {};
+ struct regmap {
+-	u32 value;
++	u32 value, enable, lock;
+ 	int fail, fail_read;
+ 	unsigned int offset;
+ };
+@@ -47,7 +49,7 @@ struct apple_dart {
+ 	struct device *dev;
+ 	void *regs;
+ 	unsigned int num_streams, sleep_writers;
+-	bool managed_sids, sleep_closed, commands_gated, cio_active;
++	bool managed_sids, sleep_closed, commands_gated, cio_active, cio_gated;
+ 	int managed_lock, lock;
+ 	const struct apple_dart_hw *hw;
+ 	struct apple_dart_cio *cio;
+@@ -92,6 +94,14 @@ static void pm_runtime_put(struct device *dev)
+ }
+ static int regmap_read(struct regmap *map, unsigned int off, u32 *value)
+ {
++	if (off == APPLE_PS_PROT_ENABLE) {
++		*value = map->enable;
++		return map->fail_read ? -EIO : 0;
++	}
++	if (off == APPLE_PS_PROT_LOCK) {
++		*value = map->lock;
++		return map->fail_read ? -EIO : 0;
++	}
+ 	assert(off == map->offset);
+ 	if (on_read)
+ 		on_read();
+@@ -144,7 +154,9 @@ static void reset_owner(unsigned int slice, bool partitions)
+ 	provider.refs = owner.refs = 0;
+ 	/* A live DART: its slice enabled, protection on. */
+ 	gapf = (struct regmap){ .offset = APPLE_PS_PROT_SLICE(slice),
+-				.value = BIT(1) | BIT(4) | BIT(7) };
++				.value = BIT(1) | BIT(4) | BIT(7),
++				.enable = 1,
++				.lock = 0 };
+ 	/* PCIe-C's software allocator covers 64 of the 256 hardware SIDs. */
+ 	dart = (struct apple_dart){ .regs = regs,
+ 				    .num_streams = partitions ? 28 : 64,
+@@ -330,10 +342,37 @@ int main(void)
+ 	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
+ 	assert(gapf.value == (BIT(1) | BIT(7)));
+ 	lose_power();
+-	/* After the sleep the slice word reads zero: it is written back. */
++	/* After the sleep the slice word reads zero: it is restored, protection back off. */
++	gapf.value = 0;
++	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(7)));
++	assert(!apple_dart_cio_finish(&state));
++	cases++;
++	/* Active slice lost across sleep: BIT(4) stays restored after wake. */
++	reset_owner(5, false);
++	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
++	lose_power();
+ 	gapf.value = 0;
+ 	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(4) | BIT(7)));
+ 	assert(!apple_dart_cio_finish(&state));
+ 	cases++;
++	/* Lingering protection check & release before consumer PMGR power-down. */
++	reset_owner(4, false);
++	assert(!apple_dart_cio_prot_check(NULL) && !apple_dart_cio_prot_clear(NULL));
++	gapf.value = BIT(1) | BIT(7);
++	assert(!apple_dart_cio_prot_check(&state) && !apple_dart_cio_prot_clear(&state));
++	assert(gapf.value == (BIT(1) | BIT(7)));
++	gapf.value = BIT(1) | BIT(4) | BIT(7);
++	gapf.lock = 1;
++	assert(apple_dart_cio_prot_check(&state) == -EPERM);
++	gapf.lock = 0;
++	gapf.enable = 0;
++	assert(apple_dart_cio_prot_check(&state) == -EPERM);
++	gapf.enable = 1;
++	gapf.value = BIT(4) | BIT(7);
++	assert(apple_dart_cio_prot_check(&state) == -EPERM);
++	gapf.value = BIT(1) | BIT(4) | BIT(7);
++	assert(!apple_dart_cio_prot_check(&state) && !apple_dart_cio_prot_clear(&state));
++	assert(gapf.value == (BIT(1) | BIT(7)));
++	cases++;
+ 	printf("PASS %u CIO DART ownership cases\n", cases);
+ }
+diff --git a/tools/asahi/dart-cio-owner-tests.py b/tools/asahi/dart-cio-owner-tests.py
+index f9e717f60..89e30e515 100644
+--- a/tools/asahi/dart-cio-owner-tests.py
++++ b/tools/asahi/dart-cio-owner-tests.py
+@@ -32,7 +32,8 @@ def main():
+     struct = re.search(r'^struct apple_dart_cio \{.*?\n\};', sources[paths[4]],
+                        re.M | re.S).group()
+     names = ['apple_dart_cio_prepare', 'apple_dart_cio_gapf', 'apple_dart_cio_reopen',
+-             'apple_dart_cio_off', 'apple_dart_cio_on', 'apple_dart_cio_finish']
++             'apple_dart_cio_off', 'apple_dart_cio_on', 'apple_dart_cio_prot_check',
++             'apple_dart_cio_prot_clear', 'apple_dart_cio_finish']
+     methods = '\n'.join(function(owner, n) for n in names)
+     gate = '\n'.join(function(sources[paths[3]], n) for n in [
+         'apple_dart_sleep_writer_get', 'apple_dart_sleep_writer_put', 'apple_dart_sleep_close'])
+@@ -57,6 +58,12 @@ def main():
+         'reopen-unrestored': ('\tif (s->changed && !s->restored) {', '\tif (false) {'),
+         'overwrite-gapf-neighbors': ('APPLE_PS_PROT_SLICE(s->slice), BIT(4),',
+                                     'APPLE_PS_PROT_SLICE(s->slice), ~0U,'),
++        'leak-gapf-protect': ('if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {',
++                              'if (false) {'),
++        'ignore-prot-lock': ('if (!(enable & BIT(0)) || (lock & BIT(0)) || !(value & BIT(1)))',
++                             'if (false)'),
++        'skip-prot-clear': ('return apple_dart_cio_gapf(s, false);',
++                            'return 0;'),
+     }
+     variants = {'real': fixture}
+     for name, (old, new) in mutations.items():
