@@ -1,0 +1,290 @@
+From e0ebf81d4d15fb99d569b5b4b7e8f42dce9e958c Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 00:21:23 -0600
+Subject: [PATCH] omarchy-mac: keep Apple ANS2 Btrfs free space trimmed across
+ boots
+
+Btrfs discard=async loads pre-existing free space as already trimmed on
+mount (btrfs_add_free_space_async_trimmed), skips metadata block groups
+and unallocated device extents, chops discards into 64 MiB chunks with a
+1 ms inter-discard floor, and delays trimming by 10-120 s. On Apple ANS2
+NVMe this shrinks the dynamic pSLC write pool across reboots and heavy
+writes unless boot-time fstrim and full-extent async discards are active.
+
+- Ship 80-omarchy-mac-fstrim.preset enabling fstrim.timer and a
+  fstrim.timer.d/10-omarchy-mac.conf drop-in running one boot-time
+  fstrim (OnBootSec=45s, RandomizedDelaySec=0) plus a daily pass
+  (matching APFS mount-time trim with zero idle wakeups).
+- Ship /usr/lib/omarchy-mac/btrfs-discard-tune and oneshot unit
+  omarchy-mac-btrfs-discard.service (enabled in multi-user.target.wants)
+  scoped strictly to Btrfs mounts backed by nvme-apple (tracing through
+  dm-crypt slaves), setting iops_limit=0, kbps_limit=0,
+  max_discard_size=0, and fast async discard delays (1000/100 ms) when
+  exposed by the running kernel.
+- Add unit tests in omarchy-mac/test/btrfs-discard-test.sh.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ omarchy-mac/lib/btrfs-discard-tune            | 84 ++++++++++++++++
+ omarchy-mac/test/btrfs-discard-test.sh        | 99 +++++++++++++++++++
+ .../80-omarchy-mac-fstrim.preset              |  2 +
+ .../system/fstrim.timer.d/10-omarchy-mac.conf | 10 ++
+ .../omarchy-mac-btrfs-discard.service         |  1 +
+ .../system/omarchy-mac-btrfs-discard.service  | 13 +++
+ 6 files changed, 209 insertions(+)
+ create mode 100755 omarchy-mac/lib/btrfs-discard-tune
+ create mode 100755 omarchy-mac/test/btrfs-discard-test.sh
+ create mode 100644 omarchy-mac/vendor/systemd/system-preset/80-omarchy-mac-fstrim.preset
+ create mode 100644 omarchy-mac/vendor/systemd/system/fstrim.timer.d/10-omarchy-mac.conf
+ create mode 120000 omarchy-mac/vendor/systemd/system/multi-user.target.wants/omarchy-mac-btrfs-discard.service
+ create mode 100644 omarchy-mac/vendor/systemd/system/omarchy-mac-btrfs-discard.service
+
+diff --git a/omarchy-mac/lib/btrfs-discard-tune b/omarchy-mac/lib/btrfs-discard-tune
+new file mode 100755
+index 0000000..de14eea
+--- /dev/null
++++ b/omarchy-mac/lib/btrfs-discard-tune
+@@ -0,0 +1,84 @@
++#!/bin/bash
++# Tune Btrfs async discard limits on filesystems backed by Apple ANS2 NVMe.
++# Removes artificial 64 MiB chunking and inter-discard throttling, and sets
++# fast async discard delays when supported by the running kernel.
++set -euo pipefail
++shopt -s nullglob
++
++omarchy-hw-apple-silicon 2>/dev/null || exit 0
++
++sys=${OMARCHY_SYS_ROOT:-/sys}
++[[ -d $sys/fs/btrfs ]] || exit 0
++
++driver_is_apple_nvme() {
++  local dir=$1 link target
++  for link in "$dir/device/driver" "$dir/device/device/driver"; do
++    [[ -L $link ]] || continue
++    target=$(readlink "$link" 2>/dev/null) || continue
++    [[ ${target##*/} == nvme-apple ]] && return 0
++  done
++  return 1
++}
++
++dev_is_apple_nvme() {
++  local dev=$1 depth=${2:-0} bdev parent slave
++  (( depth < 4 )) || return 1
++  [[ -n $dev && $dev != */* && $dev != .* ]] || return 1
++
++  bdev="$sys/class/block/$dev"
++  [[ -e $bdev ]] || return 1
++
++  if driver_is_apple_nvme "$bdev"; then
++    return 0
++  fi
++
++  if [[ $dev =~ ^(nvme[0-9]+n[0-9]+)p[0-9]+$ ]]; then
++    if [[ -e $sys/class/block/${BASH_REMATCH[1]} ]] &&
++       driver_is_apple_nvme "$sys/class/block/${BASH_REMATCH[1]}"; then
++      return 0
++    fi
++  fi
++
++  if parent=$(readlink -f "$bdev" 2>/dev/null); then
++    parent=${parent%/*}
++    if [[ -d $parent ]] && driver_is_apple_nvme "$parent"; then
++      return 0
++    fi
++  fi
++
++  if [[ -d $bdev/slaves ]]; then
++    for slave in "$bdev/slaves/"*; do
++      if dev_is_apple_nvme "${slave##*/}" $((depth + 1)); then
++        return 0
++      fi
++    done
++  fi
++
++  return 1
++}
++
++btrfs_is_apple_nvme() {
++  local uuid_dir=$1 dev
++  for dev in "$uuid_dir/devices/"*; do
++    if dev_is_apple_nvme "${dev##*/}" 0; then
++      return 0
++    fi
++  done
++  return 1
++}
++
++write_if_writable() {
++  local path=$1 val=$2
++  [[ -f $path && -w $path ]] || return 0
++  printf '%s\n' "$val" >"$path" 2>/dev/null || true
++}
++
++for uuid_dir in "$sys/fs/btrfs/"*; do
++  [[ -d $uuid_dir/discard && -d $uuid_dir/devices ]] || continue
++  btrfs_is_apple_nvme "$uuid_dir" || continue
++  write_if_writable "$uuid_dir/discard/iops_limit" 0
++  write_if_writable "$uuid_dir/discard/kbps_limit" 0
++  write_if_writable "$uuid_dir/discard/max_discard_size" 0
++  write_if_writable "$uuid_dir/discard/discard_delay_ms" 1000
++  write_if_writable "$uuid_dir/discard/discard_unused_delay_ms" 100
++done
+diff --git a/omarchy-mac/test/btrfs-discard-test.sh b/omarchy-mac/test/btrfs-discard-test.sh
+new file mode 100755
+index 0000000..6da0246
+--- /dev/null
++++ b/omarchy-mac/test/btrfs-discard-test.sh
+@@ -0,0 +1,99 @@
++#!/bin/bash
++set -euo pipefail
++source "$(dirname "$0")/base-test.sh"
++
++stage=$(mktemp -d)
++trap 'rm -rf "$stage"' EXIT
++"$ROOT/install" "$stage"
++
++preset=$stage/usr/lib/systemd/system-preset/80-omarchy-mac-fstrim.preset
++dropin=$stage/usr/lib/systemd/system/fstrim.timer.d/10-omarchy-mac.conf
++unit=$stage/usr/lib/systemd/system/omarchy-mac-btrfs-discard.service
++wants=$stage/usr/lib/systemd/system/multi-user.target.wants/omarchy-mac-btrfs-discard.service
++helper=$stage/usr/lib/omarchy-mac/btrfs-discard-tune
++
++[[ -f $preset ]] || fail 'missing 80-omarchy-mac-fstrim.preset'
++[[ -f $dropin ]] || fail 'missing fstrim.timer.d/10-omarchy-mac.conf'
++[[ -f $unit ]] || fail 'missing omarchy-mac-btrfs-discard.service'
++[[ -L $wants ]] || fail 'missing multi-user.target.wants/omarchy-mac-btrfs-discard.service'
++[[ $(readlink "$wants") == '../omarchy-mac-btrfs-discard.service' ]] || fail 'bad wants symlink target'
++[[ -x $helper ]] || fail 'btrfs-discard-tune is not executable'
++
++grep -qx 'enable fstrim\.timer' "$preset" || fail 'preset does not enable fstrim.timer'
++grep -qx 'OnCalendar=' "$dropin" || fail 'drop-in does not reset OnCalendar'
++grep -qx 'OnCalendar=daily' "$dropin" || fail 'drop-in missing OnCalendar=daily'
++grep -qx 'OnBootSec=45s' "$dropin" || fail 'drop-in missing OnBootSec=45s'
++grep -qx 'RandomizedDelaySec=0' "$dropin" || fail 'drop-in missing RandomizedDelaySec=0'
++grep -qx 'Type=oneshot' "$unit" || fail 'btrfs-discard unit is not oneshot'
++grep -qx 'ExecCondition=/usr/bin/omarchy-hw-apple-silicon' "$unit" || fail 'btrfs-discard unit missing ExecCondition'
++grep -qx 'ExecStart=/usr/lib/omarchy-mac/btrfs-discard-tune' "$unit" || fail 'btrfs-discard unit ExecStart mismatch'
++pass 'fstrim preset, boot/daily drop-in, and btrfs-discard oneshot unit stage cleanly'
++
++# Build mock /sys tree:
++# - uuid-luks-delay: dm-0 -> slave nvme0n1p6 -> nvme0n1 -> driver nvme-apple (with delay knobs)
++# - uuid-luks-stock: dm-1 -> slave nvme0n1p7 -> nvme0n1 -> driver nvme-apple (stock kernel, no delay knobs)
++# - uuid-usb:        sda1 -> sda -> driver usb-storage (must stay untouched)
++mock_sys=$stage/mock-sys
++mock_bin=$stage/mock-bin
++mkdir -p "$mock_bin" \
++  "$mock_sys/bus/platform/drivers/nvme-apple" \
++  "$mock_sys/bus/usb/drivers/usb-storage" \
++  "$mock_sys/class/block/dm-0/slaves" \
++  "$mock_sys/class/block/dm-1/slaves" \
++  "$mock_sys/class/block/nvme0n1/device/device" \
++  "$mock_sys/class/block/nvme0n1p6" \
++  "$mock_sys/class/block/nvme0n1p7" \
++  "$mock_sys/class/block/sda/device" \
++  "$mock_sys/class/block/sda1" \
++  "$mock_sys/fs/btrfs/uuid-luks-delay/devices" \
++  "$mock_sys/fs/btrfs/uuid-luks-delay/discard" \
++  "$mock_sys/fs/btrfs/uuid-luks-stock/devices" \
++  "$mock_sys/fs/btrfs/uuid-luks-stock/discard" \
++  "$mock_sys/fs/btrfs/uuid-usb/devices" \
++  "$mock_sys/fs/btrfs/uuid-usb/discard"
++
++printf '#!/bin/bash\necho aarch64-apple\n' >"$mock_bin/omarchy-hw-platform"
++chmod +x "$mock_bin/omarchy-hw-platform"
++stub_apple_predicate "$mock_bin"
++
++ln -s "$mock_sys/bus/platform/drivers/nvme-apple" "$mock_sys/class/block/nvme0n1/device/device/driver"
++ln -s "$mock_sys/bus/usb/drivers/usb-storage" "$mock_sys/class/block/sda/device/driver"
++ln -s "$mock_sys/class/block/nvme0n1p6" "$mock_sys/class/block/dm-0/slaves/nvme0n1p6"
++ln -s "$mock_sys/class/block/nvme0n1p7" "$mock_sys/class/block/dm-1/slaves/nvme0n1p7"
++ln -s "$mock_sys/class/block/dm-0" "$mock_sys/fs/btrfs/uuid-luks-delay/devices/dm-0"
++ln -s "$mock_sys/class/block/dm-1" "$mock_sys/fs/btrfs/uuid-luks-stock/devices/dm-1"
++ln -s "$mock_sys/class/block/sda1" "$mock_sys/fs/btrfs/uuid-usb/devices/sda1"
++
++for u in uuid-luks-delay uuid-luks-stock uuid-usb; do
++  printf '1000\n' >"$mock_sys/fs/btrfs/$u/discard/iops_limit"
++  printf '1024\n' >"$mock_sys/fs/btrfs/$u/discard/kbps_limit"
++  printf '67108864\n' >"$mock_sys/fs/btrfs/$u/discard/max_discard_size"
++done
++printf '120000\n' >"$mock_sys/fs/btrfs/uuid-luks-delay/discard/discard_delay_ms"
++printf '10000\n' >"$mock_sys/fs/btrfs/uuid-luks-delay/discard/discard_unused_delay_ms"
++printf '120000\n' >"$mock_sys/fs/btrfs/uuid-usb/discard/discard_delay_ms"
++
++PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys "$helper"
++
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/iops_limit") == 0 ]] || fail 'delay uuid iops_limit not 0'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/kbps_limit") == 0 ]] || fail 'delay uuid kbps_limit not 0'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/max_discard_size") == 0 ]] || fail 'delay uuid max_discard_size not 0'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/discard_delay_ms") == 1000 ]] || fail 'delay uuid discard_delay_ms not 1000'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/discard_unused_delay_ms") == 100 ]] || fail 'delay uuid discard_unused_delay_ms not 100'
++
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-stock/discard/iops_limit") == 0 ]] || fail 'stock uuid iops_limit not 0'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-stock/discard/kbps_limit") == 0 ]] || fail 'stock uuid kbps_limit not 0'
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-stock/discard/max_discard_size") == 0 ]] || fail 'stock uuid max_discard_size not 0'
++
++[[ $(<"$mock_sys/fs/btrfs/uuid-usb/discard/iops_limit") == 1000 ]] || fail 'usb uuid iops_limit modified'
++[[ $(<"$mock_sys/fs/btrfs/uuid-usb/discard/kbps_limit") == 1024 ]] || fail 'usb uuid kbps_limit modified'
++[[ $(<"$mock_sys/fs/btrfs/uuid-usb/discard/max_discard_size") == 67108864 ]] || fail 'usb uuid max_discard_size modified'
++[[ $(<"$mock_sys/fs/btrfs/uuid-usb/discard/discard_delay_ms") == 120000 ]] || fail 'usb uuid discard_delay_ms modified'
++pass 'btrfs-discard-tune configures Apple ANS2 Btrfs mounts via LUKS dm-crypt and ignores non-Apple drives'
++
++# Non-Apple platform must be a no-op
++printf '#!/bin/bash\necho x86_64\n' >"$mock_bin/omarchy-hw-platform"
++printf '1000\n' >"$mock_sys/fs/btrfs/uuid-luks-delay/discard/iops_limit"
++PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys "$helper"
++[[ $(<"$mock_sys/fs/btrfs/uuid-luks-delay/discard/iops_limit") == 1000 ]] || fail 'ran on non-Apple platform'
++pass 'btrfs-discard-tune is a no-op off Apple Silicon'
+diff --git a/omarchy-mac/vendor/systemd/system-preset/80-omarchy-mac-fstrim.preset b/omarchy-mac/vendor/systemd/system-preset/80-omarchy-mac-fstrim.preset
+new file mode 100644
+index 0000000..2e8f6a6
+--- /dev/null
++++ b/omarchy-mac/vendor/systemd/system-preset/80-omarchy-mac-fstrim.preset
+@@ -0,0 +1,2 @@
++# Keep Apple ANS2 NVMe free space trimmed across reboots and steady state.
++enable fstrim.timer
+diff --git a/omarchy-mac/vendor/systemd/system/fstrim.timer.d/10-omarchy-mac.conf b/omarchy-mac/vendor/systemd/system/fstrim.timer.d/10-omarchy-mac.conf
+new file mode 100644
+index 0000000..a464f76
+--- /dev/null
++++ b/omarchy-mac/vendor/systemd/system/fstrim.timer.d/10-omarchy-mac.conf
+@@ -0,0 +1,10 @@
++[Timer]
++# Btrfs discard=async loads pre-existing free space as trimmed on mount and
++# skips metadata and unallocated regions. Run one boot-time fstrim (matching
++# APFS mount-time trim) plus a daily pass without adding idle wakeups.
++OnCalendar=
++OnCalendar=daily
++OnBootSec=45s
++RandomizedDelaySec=0
++AccuracySec=5min
++Persistent=true
+diff --git a/omarchy-mac/vendor/systemd/system/multi-user.target.wants/omarchy-mac-btrfs-discard.service b/omarchy-mac/vendor/systemd/system/multi-user.target.wants/omarchy-mac-btrfs-discard.service
+new file mode 120000
+index 0000000..0920147
+--- /dev/null
++++ b/omarchy-mac/vendor/systemd/system/multi-user.target.wants/omarchy-mac-btrfs-discard.service
+@@ -0,0 +1 @@
++../omarchy-mac-btrfs-discard.service
+\ No newline at end of file
+diff --git a/omarchy-mac/vendor/systemd/system/omarchy-mac-btrfs-discard.service b/omarchy-mac/vendor/systemd/system/omarchy-mac-btrfs-discard.service
+new file mode 100644
+index 0000000..16d523f
+--- /dev/null
++++ b/omarchy-mac/vendor/systemd/system/omarchy-mac-btrfs-discard.service
+@@ -0,0 +1,13 @@
++[Unit]
++Description=Tune Btrfs async discard limits for Apple ANS2 NVMe
++After=local-fs.target
++ConditionPathExists=/sys/fs/btrfs
++
++[Service]
++Type=oneshot
++ExecCondition=/usr/bin/omarchy-hw-apple-silicon
++ExecStart=/usr/lib/omarchy-mac/btrfs-discard-tune
++RemainAfterExit=yes
++
++[Install]
++WantedBy=multi-user.target
+-- 
+2.55.0
+

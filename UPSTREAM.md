@@ -1,6 +1,6 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-03** from GitHub (`57` merged, `61` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-03** from GitHub (`57` merged, `63` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-03)
 
@@ -10,14 +10,14 @@ Last synced **2026-12-03** from GitHub (`57` merged, `61` open across upstream r
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 9 | 3 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
-| [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs) | 3 | 10 | 1 |
+| [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs) | 3 | 12 | 1 |
 | [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) | 1 | 5 | 1 |
 | [omacom/omarchy](https://github.com/omacom/omarchy) | 0 | 6 | 0 |
 | [omacom/omarchy-mac-installer](https://github.com/omacom/omarchy-mac-installer) | 1 | 0 | 0 |
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **57** | **39** | **22** |
+| **Total** | **57** | **41** | **22** |
 
 ## Merged upstream (57)
 
@@ -81,7 +81,7 @@ Last synced **2026-12-03** from GitHub (`57` merged, `61` open across upstream r
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (61: 39 ready, 22 draft)
+## Open upstream (63: 41 ready, 22 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
@@ -114,6 +114,8 @@ Last synced **2026-12-03** from GitHub (`57` merged, `61` open across upstream r
 | [aurora-silicon/mesa#604](https://github.com/aurora-silicon/mesa/pull/604) | draft | 2026-11-21 | 2026-12-01 | asahi: share negative-zero operands for AGX3B uniform clamps |
 | [aurora-silicon/aura#447](https://github.com/aurora-silicon/aura/pull/447) | draft | 2026-11-22 | 2026-11-26 | sptm-virt: keep the NV2 and world per-CPU state in the heap |
 | [aurora-silicon/aura#266](https://github.com/aurora-silicon/aura/pull/266) | draft | 2026-11-15 | 2026-11-26 | nvme: start a post-M4 ANS from off once, restart soon when the NVMe session needs a reboot |
+| [omacom/omarchy-mac-pkgs#251](https://github.com/omacom/omarchy-mac-pkgs/pull/251) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: tune Apple ANS2 Btrfs async discard and boot-time fstrim |
+| [omacom/omarchy-mac-pkgs#250](https://github.com/omacom/omarchy-mac-pkgs/pull/250) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: tune Apple ANS2 NVMe writeback and mq-deadline queue |
 | [omacom/omarchy-mac-pkgs#246](https://github.com/omacom/omarchy-mac-pkgs/pull/246) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac-boot, omarchy-mac: persist LUKS2 allow-discards and enable fstrim.timer |
 | [omacom/omarchy-mac-pkgs#245](https://github.com/omacom/omarchy-mac-pkgs/pull/245) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: set Apple ISP camera mains frequency from system timezone |
 | [omacom/omarchy-mac-pkgs#244](https://github.com/omacom/omarchy-mac-pkgs/pull/244) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: keep Wi-Fi power save on for Broadcom brcmfmac chips |

@@ -1,0 +1,190 @@
+From da1bec344e4fb3363511ef97cbbf279c21a3ddb2 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 2 Dec 2026 20:06:47 -0600
+Subject: [PATCH] omarchy-mac: tune Apple ANS2 NVMe writeback and mq-deadline
+ queue
+
+Keep durable sequential writes on Apple ANS2 NVMe overlapped with
+page-cache writes so fsync does not stall behind a 256 MiB dirty
+backlog:
+
+- Ship /usr/lib/sysctl.d/99-zz-j604-nvme-writeback.conf setting
+  vm.dirty_background_bytes = 8388608 (8 MiB) and
+  vm.dirty_bytes = 67108864 (64 MiB), sorting lexicographically after
+  /etc/sysctl.d/99-omarchy-sysctl.conf while leaving
+  vm.dirty_writeback_centisecs untouched for idle wakeup parity.
+- Ship /usr/lib/udev/rules.d/99-j604-nvme-scheduler.rules and
+  /usr/lib/omarchy-mac/nvme-scheduler-apply scoped to Apple ANS2 NVMe
+  disks (DRIVERS=="nvme-apple") using RUN+= so it runs strictly after
+  60-omarchy-io-scheduler.rules and configures mq-deadline with
+  nr_requests=1024 (retrying briefly across shared-tagset namespaces).
+- Add unit tests in omarchy-mac/test/nvme-writeback-test.sh verifying
+  drop-in staging, lexicographic sort order, udev rule syntax, and
+  safe sysfs application.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ omarchy-mac/lib/nvme-scheduler-apply          | 51 ++++++++++++++
+ omarchy-mac/test/nvme-writeback-test.sh       | 67 +++++++++++++++++++
+ .../sysctl.d/99-zz-j604-nvme-writeback.conf   |  6 ++
+ .../udev/rules.d/99-j604-nvme-scheduler.rules |  3 +
+ 4 files changed, 127 insertions(+)
+ create mode 100755 omarchy-mac/lib/nvme-scheduler-apply
+ create mode 100755 omarchy-mac/test/nvme-writeback-test.sh
+ create mode 100644 omarchy-mac/vendor/sysctl.d/99-zz-j604-nvme-writeback.conf
+ create mode 100644 omarchy-mac/vendor/udev/rules.d/99-j604-nvme-scheduler.rules
+
+diff --git a/omarchy-mac/lib/nvme-scheduler-apply b/omarchy-mac/lib/nvme-scheduler-apply
+new file mode 100755
+index 0000000..564d3b0
+--- /dev/null
++++ b/omarchy-mac/lib/nvme-scheduler-apply
+@@ -0,0 +1,51 @@
++#!/bin/bash
++# Apply mq-deadline and nr_requests=1024 on an Apple ANS2 NVMe disk queue.
++set -euo pipefail
++
++omarchy-hw-apple-silicon 2>/dev/null || exit 0
++
++dev=${1:-}
++[[ $dev =~ ^nvme[0-9]+n[0-9]+$ ]] || exit 0
++
++sys=${OMARCHY_SYS_ROOT:-/sys}
++qdir="$sys/block/$dev/queue"
++sched="$qdir/scheduler"
++nr="$qdir/nr_requests"
++target_sched=mq-deadline
++target_nr=1024
++max_tries=${OMARCHY_NVME_TRIES:-10}
++retry_delay=${OMARCHY_NVME_DELAY:-0.05}
++
++[[ -r $sched && -w $sched ]] || exit 0
++
++# Switch to mq-deadline first (none caps nr_requests at hardware queue_depth).
++# Retry briefly because Apple ANS2 namespaces share a tagset lock on elevator switch.
++cur=$(<"$sched") || exit 0
++if [[ $cur != *"[${target_sched}]"* && $cur != "$target_sched" ]]; then
++  [[ $cur == *"$target_sched"* ]] || exit 0
++  for (( i = 0; i < max_tries; i++ )); do
++    if printf '%s\n' "$target_sched" >"$sched" 2>/dev/null; then
++      cur=$(<"$sched") || break
++      [[ $cur == *"[${target_sched}]"* || $cur == "$target_sched" ]] && break
++    fi
++    [[ $retry_delay == 0 ]] || sleep "$retry_delay"
++  done
++fi
++
++cur=$(<"$sched") || exit 0
++if [[ $cur != *"[${target_sched}]"* && $cur != "$target_sched" ]]; then
++  echo "nvme-scheduler-apply: failed to set $target_sched on $dev" >&2
++  exit 0
++fi
++
++[[ -r $nr && -w $nr ]] || exit 0
++for (( i = 0; i < max_tries; i++ )); do
++  if printf '%s\n' "$target_nr" >"$nr" 2>/dev/null; then
++    cur_nr=$(<"$nr") || break
++    [[ $cur_nr == "$target_nr" ]] && exit 0
++  fi
++  [[ $retry_delay == 0 ]] || sleep "$retry_delay"
++done
++
++echo "nvme-scheduler-apply: failed to set nr_requests=$target_nr on $dev" >&2
++exit 0
+diff --git a/omarchy-mac/test/nvme-writeback-test.sh b/omarchy-mac/test/nvme-writeback-test.sh
+new file mode 100755
+index 0000000..9a94720
+--- /dev/null
++++ b/omarchy-mac/test/nvme-writeback-test.sh
+@@ -0,0 +1,67 @@
++#!/bin/bash
++set -euo pipefail
++source "$(dirname "$0")/base-test.sh"
++
++stage=$(mktemp -d)
++trap 'rm -rf "$stage"' EXIT
++"$ROOT/install" "$stage"
++
++sysctl_conf=$stage/usr/lib/sysctl.d/99-zz-j604-nvme-writeback.conf
++udev_rule=$stage/usr/lib/udev/rules.d/99-j604-nvme-scheduler.rules
++helper=$stage/usr/lib/omarchy-mac/nvme-scheduler-apply
++
++[[ -f $sysctl_conf ]] || fail 'missing 99-zz-j604-nvme-writeback.conf'
++[[ -f $udev_rule ]] || fail 'missing 99-j604-nvme-scheduler.rules'
++[[ -x $helper ]] || fail 'nvme-scheduler-apply is not executable'
++
++grep -qx 'vm\.dirty_background_bytes = 8388608' "$sysctl_conf" || fail 'missing vm.dirty_background_bytes = 8388608'
++grep -qx 'vm\.dirty_bytes = 67108864' "$sysctl_conf" || fail 'missing vm.dirty_bytes = 67108864'
++if grep -Eq '^[[:space:]]*[^#].*dirty_writeback_centisecs' "$sysctl_conf"; then
++  fail 'must not override vm.dirty_writeback_centisecs'
++fi
++pass 'sysctl drop-in sets 8 MiB / 64 MiB writeback bounds and keeps writeback_centisecs untouched'
++
++last_sysctl=$(printf '%s\n%s\n' '99-omarchy-sysctl.conf' '99-zz-j604-nvme-writeback.conf' | LC_ALL=C sort | tail -n1)
++[[ $last_sysctl == '99-zz-j604-nvme-writeback.conf' ]] || fail "sysctl sort order wrong: $last_sysctl"
++
++last_udev=$(printf '%s\n%s\n' '60-omarchy-io-scheduler.rules' '99-j604-nvme-scheduler.rules' | LC_ALL=C sort | tail -n1)
++[[ $last_udev == '99-j604-nvme-scheduler.rules' ]] || fail "udev sort order wrong: $last_udev"
++pass 'drop-in filenames sort after 99-omarchy-sysctl.conf and 60-omarchy-io-scheduler.rules'
++
++grep -q 'DRIVERS=="nvme-apple"' "$udev_rule" || fail 'udev rule not scoped to nvme-apple'
++grep -q 'ENV{DEVTYPE}=="disk"' "$udev_rule" || fail 'udev rule missing DEVTYPE==disk'
++grep -q 'RUN+="/usr/lib/omarchy-mac/nvme-scheduler-apply %k"' "$udev_rule" || fail 'udev rule missing RUN+= helper'
++if command -v udevadm >/dev/null 2>&1; then
++  udevadm verify --no-style "$udev_rule" >/dev/null || fail 'udevadm verify rejected 99-j604-nvme-scheduler.rules'
++fi
++pass 'udev rule is scoped to Apple NVMe disks and passes syntax verification'
++
++mock_sys=$stage/mock-sys
++mock_bin=$stage/mock-bin
++mkdir -p "$mock_bin" "$mock_sys/block/nvme0n1/queue" "$mock_sys/block/nvme0n2/queue" "$mock_sys/block/sda/queue"
++printf '#!/bin/bash\necho aarch64-apple\n' >"$mock_bin/omarchy-hw-platform"
++chmod +x "$mock_bin/omarchy-hw-platform"
++stub_apple_predicate "$mock_bin"
++printf 'none mq-deadline [kyber] bfq \n' >"$mock_sys/block/nvme0n1/queue/scheduler"
++printf '126\n' >"$mock_sys/block/nvme0n1/queue/nr_requests"
++printf '[none] kyber\n' >"$mock_sys/block/nvme0n2/queue/scheduler"
++printf '63\n' >"$mock_sys/block/nvme0n2/queue/nr_requests"
++printf '[kyber] mq-deadline\n' >"$mock_sys/block/sda/queue/scheduler"
++printf '128\n' >"$mock_sys/block/sda/queue/nr_requests"
++
++PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys OMARCHY_NVME_DELAY=0 "$helper" nvme0n1
++[[ $(<"$mock_sys/block/nvme0n1/queue/scheduler") == 'mq-deadline' ]] || fail 'did not apply mq-deadline on nvme0n1'
++[[ $(<"$mock_sys/block/nvme0n1/queue/nr_requests") == '1024' ]] || fail 'did not apply nr_requests=1024 on nvme0n1'
++
++PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys OMARCHY_NVME_DELAY=0 "$helper" nvme0n2
++[[ $(<"$mock_sys/block/nvme0n2/queue/scheduler") == '[none] kyber' ]] || fail 'touched scheduler when mq-deadline unavailable'
++[[ $(<"$mock_sys/block/nvme0n2/queue/nr_requests") == '63' ]] || fail 'touched nr_requests when mq-deadline unavailable'
++
++for bad in '' 'sda' 'nvme0n1p6' '../etc'; do
++  PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys OMARCHY_NVME_DELAY=0 "$helper" "$bad"
++done
++[[ $(<"$mock_sys/block/sda/queue/scheduler") == '[kyber] mq-deadline' ]] || fail 'touched non-nvme sda'
++[[ $(<"$mock_sys/block/sda/queue/nr_requests") == '128' ]] || fail 'touched non-nvme sda nr_requests'
++
++PATH="$mock_bin:$PATH" OMARCHY_SYS_ROOT=$mock_sys OMARCHY_NVME_DELAY=0 "$helper" nvme9n9
++pass 'nvme-scheduler-apply sets mq-deadline + 1024 safely and ignores non-NVMe or missing devices'
+diff --git a/omarchy-mac/vendor/sysctl.d/99-zz-j604-nvme-writeback.conf b/omarchy-mac/vendor/sysctl.d/99-zz-j604-nvme-writeback.conf
+new file mode 100644
+index 0000000..d90a631
+--- /dev/null
++++ b/omarchy-mac/vendor/sysctl.d/99-zz-j604-nvme-writeback.conf
+@@ -0,0 +1,6 @@
++# Keep durable sequential writeback overlapped with page-cache writes on
++# Apple ANS2 NVMe so fsync does not stall behind a large dirty backlog.
++# Sorts lexicographically after /etc/sysctl.d/99-omarchy-sysctl.conf.
++# Leaves vm.dirty_writeback_centisecs untouched for idle wakeup parity.
++vm.dirty_background_bytes = 8388608
++vm.dirty_bytes = 67108864
+diff --git a/omarchy-mac/vendor/udev/rules.d/99-j604-nvme-scheduler.rules b/omarchy-mac/vendor/udev/rules.d/99-j604-nvme-scheduler.rules
+new file mode 100644
+index 0000000..b2f7b12
+--- /dev/null
++++ b/omarchy-mac/vendor/udev/rules.d/99-j604-nvme-scheduler.rules
+@@ -0,0 +1,3 @@
++# Use mq-deadline with a 1024-request queue on Apple ANS2 NVMe controllers.
++# Uses RUN+= so it runs strictly after 60-omarchy-io-scheduler.rules.
++ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[0-9]*n[0-9]*", DRIVERS=="nvme-apple", RUN+="/usr/lib/omarchy-mac/nvme-scheduler-apply %k"
+-- 
+2.55.0
+

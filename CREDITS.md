@@ -1,6 +1,6 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1691` + Mesa `1.8323` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.44` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-03, kernel `1.1691` + Mesa `1.8323` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
 Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1691` (`c18a82f687ba`), the carried kernel series is 1,064 patches (`0001`–`1064`, adding 55 patches over `1.1661` and 22 over `1.1687` — adding T8132 deep-sleep HDMI/SD/radio/SMC pmVC/WKTP/AON PMGR/actuator gating, TEO tick-wakeup fix, PSI timer-wheel bucket alignment, G16 idle resnap cancel, D411 shared internal DCP map, DCP idle swap timing and `hdmi_idle_pcon_off=1`, ProRes zero-copy circular-ring pipelining, `sched/fair` asymmetric unstacking and tunable `misfit_rotate_mult`, and `mm/page-writeback` cold upward bandwidth ramp alongside: XDR 1600 peak budgeting and calibration, ProMotion high-priority commit and BLM settle, G16 UMA pool 5 s idle shrink and immediate `g16_idle_decay`, H16 ANE cold power-cycle fix and pool arena reclaim, T8132 HDMI/ATC2/storage PMGR auto-PM, `sched/fair` big-group unstack + `find_new_ilb()` E-core preference + asymmetric idle unstacking, `sched/topology` single-P-LLC `sd_in_multi_llcs()` cache-aware gate, `apple-clpc` all-core window/15.5 W sustained limit/on-time idle sampling/deferrable idle timers, `apple-mcc` DRAMCFG fast mode, `cpuidle/teo` default governor, `sched/psi` power-efficient coalescing and 2 s ordered workqueue, 10 s random mixing pace, APCIe auto-PM / Wi-Fi BAR0 deep-sleep resume SError fix, and `apple-pmp-thermal` single-hop 200 ms cool slow poll, 30 s cool idle dark hold, PP1b transient debounce, and SMC key cache).
 
@@ -8,7 +8,7 @@ Kernel patch `0157` folds the rest of the `1.617` J604 series into one integrati
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1107 |
+| Dylan Ironside | 1109 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |
