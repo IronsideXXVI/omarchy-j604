@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1700` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1701` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1700` (`f319d07888b8`), the carried kernel series is 1,112 patches (`0001`–`1112`, adding `1105`–`1112` atop `1104` — T8132 AMCC entry-replay probe/resume preservation & macOS `dcal_props` defaults, cacheable DCP idle-cache surface + opt-in `DCS_CTL` power-gate, read-only PMP IOReport debugfs reader, T8132 PMP MCC sequence seeding/ack verification + Grp5 display quota, and default-ON T8132 `disp0` BWR, `int_rt_bw`, Hardware Replay `disp0` boost drop, and display Grp5 MCC quota).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1701` (`61fcce92e9d8`), the carried kernel series is 1,115 patches (`0001`–`1115`, adding `1113`–`1115` atop `1112` — T8132 `soc`/`dcs`/`disp` TVM controls & debugfs status, default-ON T8132 `disp-tvm` and `dcs-tvm` thermal voltage management, and dynamic T8132 CLPC CPM CPG keep-alive gated on active DCS floor).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1140 |
+| Dylan Ironside | 1143 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |

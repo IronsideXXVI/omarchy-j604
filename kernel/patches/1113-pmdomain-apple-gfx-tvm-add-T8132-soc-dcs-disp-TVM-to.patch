@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 02:07:09 -0600
+Subject: [PATCH] pmdomain: apple: gfx-tvm: add T8132 soc/dcs/disp TVM
+ toggles and status
+
+Extend the T8132 apple-gfx-tvm driver with strictly opt-in,
+boot-default-OFF module parameters and a read-only debugfs status view
+covering all four PMGR_SOC_TVM domains at 0x380760000:
+
+- soc-tvm  (+0x000 ctrl, +0x3e0 status, rail 1)
+- dcs-tvm  (+0x400 ctrl, +0x7e0 status, rail 6)
+- gfx-tvm  (+0x800 ctrl, +0xbe0 status, rail 2; owned by genpd)
+- disp-tvm (+0xc00 ctrl, +0xfe0 status, rail 9)
+
+AppleT8132PMGR::enableTVM only reads/writes BIT(0) of each domain control
+word and, when disabling with wait, polls BIT(1) of the corresponding
++0x3e0 status word until clear. All TVM LUTs are pre-loaded by iBoot prior
+to OS handoff.
+
+When probed on apple,t8132-gfx-tvm (0x380760800), keep boot behavior
+completely unchanged: 0x380760000 (4 KiB) is mapped lazily via raw
+ioremap() only on first /sys/kernel/debug/apple-tvm/status read or param
+write, and all three 0644 module parameters (t8132_disp_tvm, t8132_dcs_tvm,
+t8132_soc_tvm) default to false. Toggling a parameter back to false,
+entering firmware deep sleep, or shutting down cleanly restores each domain
+to its pre-toggle boot state with status-bit polling on disable.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pmdomain/apple/gfx-tvm.c | 386 ++++++++++++++++++++++++++++++-
+ 1 file changed, 384 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pmdomain/apple/gfx-tvm.c b/drivers/pmdomain/apple/gfx-tvm.c
+index 2bcbc0dec..6772a1c4e 100644
+--- a/drivers/pmdomain/apple/gfx-tvm.c
++++ b/drivers/pmdomain/apple/gfx-tvm.c
+@@ -1,20 +1,326 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /* T8122/T8132 GFX TVM gate, a parent of the PMGR GFX power domain. */
+ #include <linux/bitops.h>
++#include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/kstrtox.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/pm_domain.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ 
+ #define GFX_TVM_ENABLE BIT(0)
+ 
++/*
++ * T8132 PMGR_SOC_TVM register block (0x380760000, 4 KiB).
++ *
++ * AppleT8132PMGR::enableTVM toggles BIT(0) at +0x000 (soc-tvm, rail 1),
++ * +0x400 (dcs-tvm, rail 6), +0x800 (gfx-tvm, rail 2), and +0xc00 (disp-tvm,
++ * rail 9), and on disable polls BIT(1) at ctrl + 0x3e0 until clear.
++ * iBoot pre-loads all TVM LUTs before handoff; macOS never reprograms them.
++ */
++#define APPLE_T8132_SOC_TVM_PA		0x380760000ULL
++#define APPLE_T8132_SOC_TVM_SIZE	0x1000
++#define APPLE_T8132_TVM_SOC_OFF		0x000
++#define APPLE_T8132_TVM_DCS_OFF		0x400
++#define APPLE_T8132_TVM_GFX_OFF		0x800
++#define APPLE_T8132_TVM_DISP_OFF	0xc00
++#define APPLE_T8132_TVM_STATUS_OFF	0x3e0
++#define APPLE_T8132_TVM_STATUS_ACTIVE	BIT(1)
++#define APPLE_T8132_TVM_POLL_US		10
++#define APPLE_T8132_TVM_TIMEOUT_US	200000
++
++enum apple_t8132_tvm_dom {
++	APPLE_T8132_TVM_DOM_SOC,
++	APPLE_T8132_TVM_DOM_DCS,
++	APPLE_T8132_TVM_DOM_DISP,
++	APPLE_T8132_TVM_DOM_MAX,
++};
++
++struct apple_t8132_tvm_desc {
++	const char *name;
++	u32 ctrl_off;
++};
++
++static const struct apple_t8132_tvm_desc
++apple_t8132_tvm_descs[APPLE_T8132_TVM_DOM_MAX] = {
++	[APPLE_T8132_TVM_DOM_SOC] = {
++		.name = "soc-tvm",
++		.ctrl_off = APPLE_T8132_TVM_SOC_OFF,
++	},
++	[APPLE_T8132_TVM_DOM_DCS] = {
++		.name = "dcs-tvm",
++		.ctrl_off = APPLE_T8132_TVM_DCS_OFF,
++	},
++	[APPLE_T8132_TVM_DOM_DISP] = {
++		.name = "disp-tvm",
++		.ctrl_off = APPLE_T8132_TVM_DISP_OFF,
++	},
++};
++
++struct apple_t8132_tvm_state {
++	bool saved;
++	bool boot_enabled;
++	bool active;
++};
++
+ struct apple_gfx_tvm {
+ 	struct generic_pm_domain genpd;
++	struct device *dev;
+ 	void __iomem *reg;
++	bool is_t8132;
++	void __iomem *soc_tvm;
++	struct dentry *debugfs;
++	struct apple_t8132_tvm_state t8132_state[APPLE_T8132_TVM_DOM_MAX];
+ };
+ 
++static DEFINE_MUTEX(apple_t8132_tvm_lock);
++static struct apple_gfx_tvm *apple_t8132_tvm_inst;
++
++static bool t8132_soc_tvm;
++static bool t8132_dcs_tvm;
++static bool t8132_disp_tvm;
++
++static bool apple_t8132_tvm_param_val(enum apple_t8132_tvm_dom dom)
++{
++	switch (dom) {
++	case APPLE_T8132_TVM_DOM_SOC:
++		return READ_ONCE(t8132_soc_tvm);
++	case APPLE_T8132_TVM_DOM_DCS:
++		return READ_ONCE(t8132_dcs_tvm);
++	case APPLE_T8132_TVM_DOM_DISP:
++		return READ_ONCE(t8132_disp_tvm);
++	default:
++		return false;
++	}
++}
++
++static int apple_t8132_tvm_ensure_map_locked(struct apple_gfx_tvm *tvm)
++{
++	if (tvm->soc_tvm)
++		return 0;
++
++	/*
++	 * Raw ioremap avoids colliding with gfx-tvm (+0x800) and other DT
++	 * consumers that already request sub-ranges of 0x380760000.
++	 */
++	tvm->soc_tvm = ioremap(APPLE_T8132_SOC_TVM_PA,
++			       APPLE_T8132_SOC_TVM_SIZE);
++	if (!tvm->soc_tvm)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static int apple_t8132_tvm_write_dom_locked(struct apple_gfx_tvm *tvm,
++					    enum apple_t8132_tvm_dom dom,
++					    bool enable)
++{
++	const struct apple_t8132_tvm_desc *desc = &apple_t8132_tvm_descs[dom];
++	void __iomem *ctrl_reg = tvm->soc_tvm + desc->ctrl_off;
++	void __iomem *status_reg = ctrl_reg + APPLE_T8132_TVM_STATUS_OFF;
++	u32 cur, next, val, status;
++	int ret;
++
++	cur = readl(ctrl_reg);
++	next = (cur & ~GFX_TVM_ENABLE) | (enable ? GFX_TVM_ENABLE : 0);
++	writel(next, ctrl_reg);
++
++	ret = readl_poll_timeout(ctrl_reg, val,
++				 !!(val & GFX_TVM_ENABLE) == enable,
++				 1, 1000);
++	if (ret) {
++		dev_warn(tvm->dev,
++			 "t8132: %s ctrl poll timeout (%#010x -> %#010x)\n",
++			 desc->name, cur, val);
++		return ret;
++	}
++
++	if (!enable) {
++		ret = readl_poll_timeout(status_reg, status,
++					 !(status & APPLE_T8132_TVM_STATUS_ACTIVE),
++					 APPLE_T8132_TVM_POLL_US,
++					 APPLE_T8132_TVM_TIMEOUT_US);
++		if (ret) {
++			dev_warn(tvm->dev,
++				 "t8132: %s disable status timeout (%#010x)\n",
++				 desc->name, status);
++			return ret;
++		}
++	} else {
++		status = readl(status_reg);
++	}
++
++	dev_info(tvm->dev, "t8132: %s ctrl %#010x -> %#010x status %#010x\n",
++		 desc->name, cur, val, status);
++	return 0;
++}
++
++static int apple_t8132_tvm_apply_dom_locked(struct apple_gfx_tvm *tvm,
++					    enum apple_t8132_tvm_dom dom,
++					    bool enable)
++{
++	struct apple_t8132_tvm_state *st = &tvm->t8132_state[dom];
++	const struct apple_t8132_tvm_desc *desc = &apple_t8132_tvm_descs[dom];
++	int ret;
++
++	if (!enable) {
++		if (!st->active || !st->saved)
++			return 0;
++		ret = apple_t8132_tvm_write_dom_locked(tvm, dom,
++						       st->boot_enabled);
++		if (!ret)
++			st->active = false;
++		return ret;
++	}
++
++	ret = apple_t8132_tvm_ensure_map_locked(tvm);
++	if (ret)
++		return ret;
++
++	if (!st->saved) {
++		st->boot_enabled = !!(readl(tvm->soc_tvm + desc->ctrl_off) &
++				      GFX_TVM_ENABLE);
++		st->saved = true;
++	}
++
++	if (st->active)
++		return 0;
++
++	ret = apple_t8132_tvm_write_dom_locked(tvm, dom, true);
++	if (!ret)
++		st->active = true;
++	return ret;
++}
++
++static void apple_t8132_tvm_restore_all_locked(struct apple_gfx_tvm *tvm)
++{
++	unsigned int i;
++
++	for (i = 0; i < APPLE_T8132_TVM_DOM_MAX; i++)
++		apple_t8132_tvm_apply_dom_locked(tvm, i, false);
++}
++
++static void apple_t8132_tvm_sync_all_locked(struct apple_gfx_tvm *tvm)
++{
++	unsigned int i;
++
++	for (i = 0; i < APPLE_T8132_TVM_DOM_MAX; i++) {
++		if (apple_t8132_tvm_param_val(i))
++			apple_t8132_tvm_apply_dom_locked(tvm, i, true);
++	}
++}
++
++static int apple_t8132_tvm_param_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	enum apple_t8132_tvm_dom dom;
++	bool next;
++	int ret;
++
++	if (kp->arg == &t8132_soc_tvm)
++		dom = APPLE_T8132_TVM_DOM_SOC;
++	else if (kp->arg == &t8132_dcs_tvm)
++		dom = APPLE_T8132_TVM_DOM_DCS;
++	else if (kp->arg == &t8132_disp_tvm)
++		dom = APPLE_T8132_TVM_DOM_DISP;
++	else
++		return -EINVAL;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++
++	mutex_lock(&apple_t8132_tvm_lock);
++	if (apple_t8132_tvm_inst) {
++		ret = apple_t8132_tvm_apply_dom_locked(apple_t8132_tvm_inst,
++						       dom, next);
++		if (ret) {
++			mutex_unlock(&apple_t8132_tvm_lock);
++			return ret;
++		}
++	}
++	WRITE_ONCE(*(bool *)kp->arg, next);
++	mutex_unlock(&apple_t8132_tvm_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops apple_t8132_tvm_param_ops = {
++	.set = apple_t8132_tvm_param_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(t8132_disp_tvm, &apple_t8132_tvm_param_ops,
++		&t8132_disp_tvm, 0644);
++MODULE_PARM_DESC(t8132_disp_tvm,
++		 "T8132: enable disp-tvm (+0xc00 BIT(0)) thermal voltage management (default: N)");
++
++module_param_cb(t8132_dcs_tvm, &apple_t8132_tvm_param_ops,
++		&t8132_dcs_tvm, 0644);
++MODULE_PARM_DESC(t8132_dcs_tvm,
++		 "T8132: enable dcs-tvm (+0x400 BIT(0)) thermal voltage management (default: N)");
++
++module_param_cb(t8132_soc_tvm, &apple_t8132_tvm_param_ops,
++		&t8132_soc_tvm, 0644);
++MODULE_PARM_DESC(t8132_soc_tvm,
++		 "T8132: enable soc-tvm (+0x000 BIT(0)) thermal voltage management (default: N)");
++
++static int apple_t8132_tvm_status_show(struct seq_file *s, void *unused)
++{
++	static const struct {
++		const char *name;
++		u32 ctrl_off;
++		int dom;
++	} entries[] = {
++		{ "soc-tvm",  APPLE_T8132_TVM_SOC_OFF,  APPLE_T8132_TVM_DOM_SOC },
++		{ "dcs-tvm",  APPLE_T8132_TVM_DCS_OFF,  APPLE_T8132_TVM_DOM_DCS },
++		{ "gfx-tvm",  APPLE_T8132_TVM_GFX_OFF,  -1 },
++		{ "disp-tvm", APPLE_T8132_TVM_DISP_OFF, APPLE_T8132_TVM_DOM_DISP },
++	};
++	struct apple_gfx_tvm *tvm = s->private;
++	unsigned int i;
++	int ret;
++
++	mutex_lock(&apple_t8132_tvm_lock);
++	ret = apple_t8132_tvm_ensure_map_locked(tvm);
++	if (ret) {
++		mutex_unlock(&apple_t8132_tvm_lock);
++		return ret;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(entries); i++) {
++		u32 ctrl_off = entries[i].ctrl_off;
++		u32 status_off = ctrl_off + APPLE_T8132_TVM_STATUS_OFF;
++		u32 ctrl = readl(tvm->soc_tvm + ctrl_off);
++		u32 status = readl(tvm->soc_tvm + status_off);
++
++		if (entries[i].dom >= 0) {
++			seq_printf(s,
++				   "%-8s (+0x%03x/+0x%03x): ctrl=0x%08x en=%d status=0x%08x active=%d param=%d\n",
++				   entries[i].name, ctrl_off, status_off,
++				   ctrl, !!(ctrl & GFX_TVM_ENABLE),
++				   status, !!(status & APPLE_T8132_TVM_STATUS_ACTIVE),
++				   apple_t8132_tvm_param_val(entries[i].dom));
++		} else {
++			seq_printf(s,
++				   "%-8s (+0x%03x/+0x%03x): ctrl=0x%08x en=%d status=0x%08x active=%d genpd\n",
++				   entries[i].name, ctrl_off, status_off,
++				   ctrl, !!(ctrl & GFX_TVM_ENABLE),
++				   status, !!(status & APPLE_T8132_TVM_STATUS_ACTIVE));
++		}
++	}
++	mutex_unlock(&apple_t8132_tvm_lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(apple_t8132_tvm_status);
++
+ static int apple_gfx_tvm_set(struct generic_pm_domain *genpd, bool enabled)
+ {
+ 	struct apple_gfx_tvm *tvm = container_of(genpd, struct apple_gfx_tvm, genpd);
+@@ -48,6 +354,8 @@ static int apple_gfx_tvm_probe(struct platform_device *pdev)
+ 	tvm = devm_kzalloc(dev, sizeof(*tvm), GFP_KERNEL);
+ 	if (!tvm)
+ 		return -ENOMEM;
++	tvm->dev = dev;
++	platform_set_drvdata(pdev, tvm);
+ 	tvm->reg = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(tvm->reg))
+ 		return PTR_ERR(tvm->reg);
+@@ -63,11 +371,83 @@ static int apple_gfx_tvm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	ret = of_genpd_add_provider_simple(dev->of_node, &tvm->genpd);
+-	if (ret)
++	if (ret) {
+ 		pm_genpd_remove(&tvm->genpd);
+-	return ret;
++		return ret;
++	}
++
++	if (of_device_is_compatible(dev->of_node, "apple,t8132-gfx-tvm")) {
++		struct resource *res = platform_get_resource(pdev,
++							     IORESOURCE_MEM, 0);
++
++		if (res && res->start == APPLE_T8132_SOC_TVM_PA +
++					 APPLE_T8132_TVM_GFX_OFF) {
++			tvm->is_t8132 = true;
++			mutex_lock(&apple_t8132_tvm_lock);
++			apple_t8132_tvm_inst = tvm;
++			apple_t8132_tvm_sync_all_locked(tvm);
++			mutex_unlock(&apple_t8132_tvm_lock);
++
++			tvm->debugfs = debugfs_create_dir("apple-tvm", NULL);
++			debugfs_create_file("status", 0444, tvm->debugfs, tvm,
++					    &apple_t8132_tvm_status_fops);
++		}
++	}
++
++	return 0;
+ }
+ 
++static void apple_gfx_tvm_shutdown(struct platform_device *pdev)
++{
++	struct apple_gfx_tvm *tvm = platform_get_drvdata(pdev);
++
++	if (!tvm || !tvm->is_t8132)
++		return;
++
++	debugfs_remove_recursive(tvm->debugfs);
++	tvm->debugfs = NULL;
++
++	mutex_lock(&apple_t8132_tvm_lock);
++	apple_t8132_tvm_restore_all_locked(tvm);
++	if (tvm->soc_tvm) {
++		iounmap(tvm->soc_tvm);
++		tvm->soc_tvm = NULL;
++	}
++	if (apple_t8132_tvm_inst == tvm)
++		apple_t8132_tvm_inst = NULL;
++	mutex_unlock(&apple_t8132_tvm_lock);
++}
++
++static int apple_gfx_tvm_suspend(struct device *dev)
++{
++	struct apple_gfx_tvm *tvm = dev_get_drvdata(dev);
++
++	if (!tvm || !tvm->is_t8132 || !pm_suspend_via_firmware())
++		return 0;
++
++	mutex_lock(&apple_t8132_tvm_lock);
++	apple_t8132_tvm_restore_all_locked(tvm);
++	mutex_unlock(&apple_t8132_tvm_lock);
++	return 0;
++}
++
++static int apple_gfx_tvm_resume(struct device *dev)
++{
++	struct apple_gfx_tvm *tvm = dev_get_drvdata(dev);
++
++	if (!tvm || !tvm->is_t8132 || !pm_resume_via_firmware())
++		return 0;
++
++	mutex_lock(&apple_t8132_tvm_lock);
++	apple_t8132_tvm_sync_all_locked(tvm);
++	mutex_unlock(&apple_t8132_tvm_lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(apple_gfx_tvm_pm_ops,
++				apple_gfx_tvm_suspend,
++				apple_gfx_tvm_resume);
++
+ static const struct of_device_id apple_gfx_tvm_match[] = {
+ 	{ .compatible = "apple,t8122-gfx-tvm" },
+ 	{ .compatible = "apple,t8132-gfx-tvm" },
+@@ -77,9 +457,11 @@ static const struct of_device_id apple_gfx_tvm_match[] = {
+ /* The domain is a permanent SoC resource; consumers can outlive probe. */
+ static struct platform_driver apple_gfx_tvm_driver = {
+ 	.probe = apple_gfx_tvm_probe,
++	.shutdown = apple_gfx_tvm_shutdown,
+ 	.driver = {
+ 		.name = "apple-gfx-tvm",
+ 		.of_match_table = apple_gfx_tvm_match,
++		.pm = pm_sleep_ptr(&apple_gfx_tvm_pm_ops),
+ 		.suppress_bind_attrs = true,
+ 	},
+ };

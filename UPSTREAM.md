@@ -1,12 +1,12 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `70` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `74` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-04)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 44 | 19 | 7 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 44 | 23 | 7 |
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 11 | 5 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
@@ -17,7 +17,7 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **69** | **48** | **22** |
+| **Total** | **69** | **52** | **22** |
 
 ## Merged upstream (69)
 
@@ -93,10 +93,14 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (70: 48 ready, 22 draft)
+## Open upstream (74: 52 ready, 22 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
+| [aurora-silicon/linux#4308](https://github.com/aurora-silicon/linux/pull/4308) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple: gfx-tvm: enable T8132 DCS and display TVM domains |
+| [aurora-silicon/linux#4307](https://github.com/aurora-silicon/linux/pull/4307) | ready | 2026-12-04 | 2026-12-04 | soc: apple: clpc: toggle T8132 CPM CPG keep-alive with DCS floor |
+| [aurora-silicon/linux#4297](https://github.com/aurora-silicon/linux/pull/4297) | ready | 2026-12-04 | 2026-12-04 | drm/apple: m4: expose panel_adaptation sysfs for white-point adaptation |
+| [aurora-silicon/linux#4296](https://github.com/aurora-silicon/linux/pull/4296) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple-pmc: enable T8132 disp0 BWR at probe and preserve across sleep |
 | [aurora-silicon/linux#4269](https://github.com/aurora-silicon/linux/pull/4269) | ready | 2026-12-04 | 2026-12-04 | Bluetooth: hci_bcm4377: restore private PCI windows and reboot firmware after power-loss sleep |
 | [aurora-silicon/linux#4266](https://github.com/aurora-silicon/linux/pull/4266) | ready | 2026-12-04 | 2026-12-04 | wifi: brcmfmac: pcie: cold-reprobe on s2idle_d0 resume when radio lost power |
 | [aurora-silicon/linux#4265](https://github.com/aurora-silicon/linux/pull/4265) | ready | 2026-12-04 | 2026-12-04 | soc: apple: sleep: add T8132 s2idle platform ops |
