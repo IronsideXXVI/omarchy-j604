@@ -1,0 +1,931 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 07:18:05 -0600
+Subject: [PATCH] pmdomain: apple-pmc: track active display domains in T8132
+ DVMR registers
+
+On Apple T8132 (M4), the PMC maintains a Display Voltage Margin
+Reduction (DVMR) control/status register pair at 0x3828a4000 (+0x00
+mask, +0x20 busy status) and an active-agent popcount register at
+0x3828a9c14, matching the three display interface agents: BIT(0) for
+internal display (disp0), BIT(1) for external display 0 (dispext0), and
+BIT(2) for external display 1 (dispext1). Without programming DVMR, the
+PMC holds VDD_DISP at DISP_VNOM (700 mV) even when no external display
+is active instead of selecting DISP_VNOM_NOEXT (665 mV), costing ~20 mW
+on internal-panel idle replay.
+
+Wire T8132 PMC DVMR tracking into apple-pmc without requiring DTB
+changes:
+
+- Map 0x3828a4000 (0x24 bytes) and 0x3828a9c14 (0x4 bytes) via
+  devm_ioremap on apple,t8132-pmc before registering apple_pmc_release(),
+  save the boot register values, and disable DVMR cleanly if mapping or
+  register reads fail.
+- Associate each T8132 display interface child with its DVMR bit
+  (explicit apple,dvmr-bit or defaulting to boost_bit 0..2), initialize
+  active state from hardware boot state (saved_boost/saved_bwr for
+  consumer-switched interfaces; genpd boot state for non-consumer-
+  switched interfaces), and run the exact write-poll-popcount sequence
+  (write mask to 0x3828a4000, poll 0x3828a4020 BIT(0) == 0 up to 100 ms
+  with a ratelimited warning on timeout, re-read 0x3828a4000, write
+  hweight32() to 0x3828a9c14).
+- Dynamically update DVMR on external display attach/detach (both
+  consumer-switched and genpd paths) and internal display DPMS off/on so
+  external displays always receive full DISP_VNOM when active and return
+  to DISP_VNOM_NOEXT when off; leave headless boots (no active displays)
+  untouched.
+- Re-apply active DVMR state in apple_pmc_resume_early() after deep
+  sleep, restore saved boot values in apple_pmc_release(), expose live
+  DVMR state in debugfs status, and add a runtime t8132_dvmr_enable
+  parameter (default enabled) for A/B validation.
+- Add seven KUnit tests in pmc-test.c covering boot probe/opt-out/
+  release, external display attach/detach, DPMS off/on, deep-sleep
+  resume_early, busy-poll timeout handling, non-T8132, and headless
+  no-op behavior.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pmdomain/apple/pmc-test.c | 354 ++++++++++++++++++++++++++++++
+ drivers/pmdomain/apple/pmc.c      | 307 +++++++++++++++++++++++++-
+ 2 files changed, 658 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pmdomain/apple/pmc-test.c b/drivers/pmdomain/apple/pmc-test.c
+index b5b9d15f1..96e583f4b 100644
+--- a/drivers/pmdomain/apple/pmc-test.c
++++ b/drivers/pmdomain/apple/pmc-test.c
+@@ -1032,6 +1032,353 @@ static void apple_pmc_test_disp0_bwr_default_on_init(struct kunit *test)
+ 	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
+ }
+ 
++static struct apple_pmc *apple_pmc_test_alloc_t8132_dvmr(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	INIT_DELAYED_WORK(&pmc->dcs_work, apple_pmc_dcs_work);
++	pmc->dvmr_ctl = (void __iomem *)kunit_kzalloc(test,
++						      APPLE_PMC_DVMR_CTL_SIZE,
++						      GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, (void __force *)pmc->dvmr_ctl);
++	pmc->dvmr_pop = (void __iomem *)kunit_kzalloc(test,
++						      APPLE_PMC_DVMR_POP_SIZE,
++						      GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, (void __force *)pmc->dvmr_pop);
++
++	return pmc;
++}
++
++static struct apple_pmc_domain *
++apple_pmc_test_add_dvmr_dom(struct kunit *test, struct apple_pmc *pmc,
++			    unsigned int bwr_bit, unsigned int boost_bit,
++			    unsigned int dvmr_bit, bool consumer_switched,
++			    bool consumer_off, bool dvmr_on)
++{
++	struct apple_pmc_domain *dom;
++
++	dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dom);
++	dom->pmc = pmc;
++	dom->interface = true;
++	dom->bwr_bit = bwr_bit;
++	dom->boost_bit = boost_bit;
++	dom->consumer_switched = consumer_switched;
++	dom->consumer_off = consumer_off;
++	dom->has_dvmr = true;
++	dom->dvmr_bit = dvmr_bit;
++	dom->dvmr_on = dvmr_on;
++	list_add_tail(&dom->list, &pmc->domains);
++
++	return dom;
++}
++
++/*
++ * T8132 DVMR boot probe: disp0 ON and dispext0/1 OFF programs ctl=0x1, pop=1;
++ * runtime opt-out and driver teardown restore saved boot values cleanly.
++ */
++static void apple_pmc_test_dvmr_boot_probe(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	struct kernel_param kp = { .arg = &t8132_dvmr_enable };
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++
++	KUNIT_EXPECT_TRUE(test, saved_param);
++
++	pmc->saved_boost = BIT(0);
++	pmc->saved_dvmr_ctl = 0;
++	pmc->saved_dvmr_pop = 0;
++	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
++	apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, false, false);
++	apple_pmc_test_add_dvmr_dom(test, pmc, 4, 2, 2, false, false, false);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
++	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Runtime opt-out restores boot values; re-enabling restores 0x1/1. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_set("N", &kp), 0);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(t8132_dvmr_enable));
++	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_set("Y", &kp), 0);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(t8132_dvmr_enable));
++	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Release restores saved boot DVMR registers (list emptied for kunit mem). */
++	INIT_LIST_HEAD(&pmc->domains);
++	apple_pmc_release(pmc);
++	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/*
++ * External display attach/detach updates DVMR BIT(1) (consumer-switched) and
++ * BIT(2) (genpd) and keeps popcount synchronized.
++ */
++static void apple_pmc_test_dvmr_ext_attach_detach(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *ext0, *ext1;
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
++	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
++	ext1 = apple_pmc_test_add_dvmr_dom(test, pmc, 4, 2, 2, false, false, false);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Attach dispext0 (consumer-switched): ctl=0x3, pop=2. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
++
++	/* Attach dispext1 (genpd): ctl=0x7, pop=3. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_on(&ext1->genpd), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x7U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 3U);
++
++	/* Detach dispext0: ctl=0x5, pop=2. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, false), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
++
++	/* Detach dispext1: back to disp0 only (ctl=0x1, pop=1). */
++	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_off(&ext1->genpd), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++}
++
++/*
++ * DPMS off/on clears BIT(0) (ctl=0x0, pop=0 when no external display is on,
++ * or keeps external bits set) and restores BIT(0) on wake.
++ */
++static void apple_pmc_test_dvmr_dpms_off_on(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *disp0, *ext0;
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	disp0 = apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
++	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Internal panel only: DPMS off -> 0x0/0, wake -> 0x1/1. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* With dispext0 active, DPMS off of disp0 leaves BIT(1) active. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x2U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++}
++
++/* Deep-sleep resume_early forces DVMR ctl and popcount back after HW reset. */
++static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *ext0;
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++	unsigned long flags;
++
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
++	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Simulate deep-sleep register loss. */
++	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	writel(0, pmc->dvmr_pop);
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Repeat with external display attached (ctl=0x3, pop=2). */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
++	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	writel(0, pmc->dvmr_pop);
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
++
++	/* Disabled param leaves hardware untouched across resume. */
++	WRITE_ONCE(t8132_dvmr_enable, false);
++	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	writel(0, pmc->dvmr_pop);
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++}
++
++/*
++ * Busy-stuck DVMR status BIT(0) returns -ETIMEDOUT cleanly without writing
++ * popcount, without desyncing the module param, and without failing DPMS.
++ */
++static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *disp0;
++	struct kernel_param kp = { .arg = &t8132_dvmr_enable };
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++	unsigned long flags;
++
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	disp0 = apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
++	writel(0x55, pmc->dvmr_pop);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(pmc), -ETIMEDOUT);
++	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0x55U);
++
++	/* Clearing busy allows init to complete cleanly. */
++	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
++	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
++	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
++
++	/* Stuck status during runtime toggle returns -ETIMEDOUT cleanly. */
++	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_set("N", &kp), -ETIMEDOUT);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(t8132_dvmr_enable));
++	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
++
++	/* DPMS off succeeds even if DVMR times out, and recovers once clear. */
++	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
++	KUNIT_EXPECT_TRUE(test, disp0->consumer_off);
++	KUNIT_EXPECT_FALSE(test, disp0->dvmr_on);
++	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
++
++	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/* Non-T8132 PMC without DVMR registers is a no-op / -EOPNOTSUPP. */
++static void apple_pmc_test_dvmr_non_t8132(struct kunit *test)
++{
++	struct apple_pmc *t8140 = apple_pmc_test_alloc(test);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	struct kernel_param kp = { .arg = &t8132_dvmr_enable };
++
++	INIT_LIST_HEAD(&t8140->domains);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, t8140);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(t8140), 0);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_set("Y", &kp), -EOPNOTSUPP);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/* Headless T8132 (saved_boost == 0, no active displays) leaves DVMR alone. */
++static void apple_pmc_test_dvmr_headless(struct kunit *test)
++{
++	struct apple_pmc *headless = apple_pmc_test_alloc_t8132_dvmr(test);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	bool saved_param = READ_ONCE(t8132_dvmr_enable);
++	unsigned long flags;
++
++	headless->saved_bwr = 0;
++	headless->saved_boost = 0;
++	headless->saved_dvmr_ctl = 0x5a;
++	headless->saved_dvmr_pop = 0x5a;
++	writel(0x5a, headless->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	writel(0x5a, headless->dvmr_pop);
++	apple_pmc_test_add_dvmr_dom(test, headless, 0, 0, 0, true, false, false);
++	apple_pmc_test_add_dvmr_dom(test, headless, 3, 1, 1, true, false, false);
++	apple_pmc_test_add_dvmr_dom(test, headless, 4, 2, 2, false, false, false);
++	WRITE_ONCE(t8132_dvmr_enable, true);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, headless);
++
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(headless), 0);
++	KUNIT_EXPECT_FALSE(test, headless->dvmr_active);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
++
++	raw_spin_lock_irqsave(&headless->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(headless), 0);
++	raw_spin_unlock_irqrestore(&headless->lock, flags);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
++
++	INIT_LIST_HEAD(&headless->domains);
++	apple_pmc_release(headless);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
++	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
++
++	WRITE_ONCE(t8132_dvmr_enable, saved_param);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
+ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_dcs_floor),
+ 	KUNIT_CASE(apple_pmc_test_partial_enable),
+@@ -1060,6 +1407,13 @@ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_disp0_bwr_default_on_init),
+ 	KUNIT_CASE(apple_pmc_test_disp0_boost_disable_toggle),
+ 	KUNIT_CASE(apple_pmc_test_disp0_toggle_io_error),
++	KUNIT_CASE(apple_pmc_test_dvmr_boot_probe),
++	KUNIT_CASE(apple_pmc_test_dvmr_ext_attach_detach),
++	KUNIT_CASE(apple_pmc_test_dvmr_dpms_off_on),
++	KUNIT_CASE(apple_pmc_test_dvmr_resume_early),
++	KUNIT_CASE(apple_pmc_test_dvmr_busy_timeout),
++	KUNIT_CASE(apple_pmc_test_dvmr_non_t8132),
++	KUNIT_CASE(apple_pmc_test_dvmr_headless),
+ 	{}
+ };
+ 
+diff --git a/drivers/pmdomain/apple/pmc.c b/drivers/pmdomain/apple/pmc.c
+index 654900439..813c62a80 100644
+--- a/drivers/pmdomain/apple/pmc.c
++++ b/drivers/pmdomain/apple/pmc.c
+@@ -40,6 +40,7 @@
+  * Copyright The Asahi Linux Contributors
+  */
+ 
++#include <linux/bitops.h>
+ #include <linux/bits.h>
+ #include <linux/debugfs.h>
+ #include <linux/io.h>
+@@ -67,7 +68,19 @@
+ #define APPLE_PMC_MAX_STATES	16
+ 
+ /* How often a DCS limit re-reads the votes it stands in for. */
+-#define APPLE_PMC_DCS_POLL_MS	20
++#define APPLE_PMC_DCS_POLL_MS		20
++
++/* T8132 PMC DVMR control/status (+0x00/+0x20) and popcount registers. */
++#define APPLE_PMC_DVMR_CTL		0x0
++#define APPLE_PMC_DVMR_STATUS		0x20
++#define APPLE_PMC_DVMR_CTL_SIZE		0x24
++#define APPLE_PMC_DVMR_POP_SIZE		0x4
++#define APPLE_PMC_DVMR_BUSY		BIT(0)
++#define APPLE_PMC_DVMR_POLL_US		10
++#define APPLE_PMC_DVMR_TIMEOUT_US	100000
++#define APPLE_PMC_T8132_DVMR_CTL_PA	0x3828a4000ULL
++#define APPLE_PMC_T8132_DVMR_POP_PA	0x3828a9c14ULL
++#define APPLE_PMC_T8132_DVMR_BITS	3
+ 
+ /**
+  * struct apple_pmc_hw - per-SoC layout of the PMC voter interface
+@@ -85,10 +98,16 @@
+  * @agent_rails: rails on which an agent is enabled; 0 for every rail
+  * @ap_agent: voter agent of the application processor, which a DCS limit
+  *	votes through
++ * @has_pending: whether each floor word has a pending status word at +4
+  * @bwr_enable: offset of the bandwidth request (BWR) interface enable word
+  *	in the "rails" region; 0 if the PMC has none
+  * @boost_enable: offset of the boost interface enable word in the "rails"
+  *	region; 0 if the PMC has none
++ * @dvmr_ctl_pa: physical address of the DVMR control/status block
++ *	(+0x00 mask, +0x20 busy status); 0 if the PMC has none
++ * @dvmr_pop_pa: physical address of the DVMR active-agent popcount word;
++ *	0 if the PMC has none
++ * @dvmr_bits: number of DVMR display agent bits; 0 if the PMC has none
+  */
+ struct apple_pmc_hw {
+ 	u32 agent_stride;
+@@ -103,6 +122,9 @@ struct apple_pmc_hw {
+ 	bool has_pending;
+ 	u32 bwr_enable;
+ 	u32 boost_enable;
++	phys_addr_t dvmr_ctl_pa;
++	phys_addr_t dvmr_pop_pa;
++	u32 dvmr_bits;
+ };
+ 
+ struct apple_pmc {
+@@ -112,6 +134,9 @@ struct apple_pmc {
+ 	void __iomem *rails;
+ 	/* Optional cluster enable control and status words (T8140). */
+ 	void __iomem *clusters;
++	/* Optional DVMR control/status (+0x00/+0x20) and popcount words (T8132). */
++	void __iomem *dvmr_ctl;
++	void __iomem *dvmr_pop;
+ 	/*
+ 	 * Serializes read-modify-write cycles on enable and floor words, and
+ 	 * protects @enable and @dcs_state.
+@@ -128,6 +153,12 @@ struct apple_pmc {
+ 	u32 saved_boost;
+ 	u32 bwr_bits;
+ 	u32 boost_bits;
++	/* DVMR registers at probe, allocated agent bits, and active shadow. */
++	u32 saved_dvmr_ctl;
++	u32 saved_dvmr_pop;
++	u32 dvmr_bits;
++	u32 dvmr_mask;
++	bool dvmr_active;
+ 	struct list_head domains;
+ 	struct dentry *debugfs;
+ 	/* Cooling state of the DCS limit: 0 is none, dcs_max holds DCS at 0. */
+@@ -175,6 +206,10 @@ struct apple_pmc {
+  *	bits it had then (@consumer_bwr, @consumer_boost); protected by pmc->lock
+  * @idle_boost_off: with @consumer_switched, boost bit cleared during display
+  *	idle replay; protected by pmc->lock
++ * @has_dvmr: with @interface, participates in T8132 PMC DVMR tracking
++ * @dvmr_bit: with @has_dvmr, the agent bit in the DVMR control word
++ * @dvmr_on: with @has_dvmr, whether this display pipe is active in DVMR;
++ *	protected by pmc->lock
+  */
+ struct apple_pmc_domain {
+ 	struct generic_pm_domain genpd;
+@@ -196,6 +231,9 @@ struct apple_pmc_domain {
+ 	bool consumer_bwr;
+ 	bool consumer_boost;
+ 	bool idle_boost_off;
++	bool has_dvmr;
++	unsigned int dvmr_bit;
++	bool dvmr_on;
+ 	bool provider;
+ };
+ 
+@@ -929,6 +967,112 @@ static int apple_pmc_interface_update(struct apple_pmc *pmc, u32 offset,
+ 	return 0;
+ }
+ 
++static bool t8132_dvmr_enable = true;
++
++/* Caller holds pmc->lock. */
++static u32 apple_pmc_dvmr_compute_mask_locked(struct apple_pmc *pmc)
++{
++	struct apple_pmc_domain *dom;
++	u32 mask = 0;
++
++	list_for_each_entry(dom, &pmc->domains, list)
++		if (dom->has_dvmr && dom->dvmr_on)
++			mask |= BIT(dom->dvmr_bit);
++
++	return mask;
++}
++
++/*
++ * Caller holds pmc->lock. Exact T8132 writeDVMRReg sequence: write the new
++ * active display bitmask, poll status BIT(0) until clear, re-read the mask,
++ * and write its population count.
++ */
++static int apple_pmc_dvmr_write_locked(struct apple_pmc *pmc, u32 mask)
++{
++	u32 val, cur;
++	int ret;
++
++	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++		return 0;
++
++	writel(mask, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	ret = readl_poll_timeout_atomic(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS,
++					val, !(val & APPLE_PMC_DVMR_BUSY),
++					APPLE_PMC_DVMR_POLL_US,
++					APPLE_PMC_DVMR_TIMEOUT_US);
++	if (ret) {
++		dev_warn_ratelimited(pmc->dev,
++				     "DVMR mask %#x busy timeout (status %#x)\n",
++				     mask, val);
++		return ret;
++	}
++	cur = readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	writel(hweight32(cur), pmc->dvmr_pop);
++
++	return 0;
++}
++
++/* Caller holds pmc->lock. Restore the boot DVMR mask and popcount registers. */
++static int apple_pmc_dvmr_restore_locked(struct apple_pmc *pmc)
++{
++	u32 val;
++	int ret;
++
++	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++		return 0;
++
++	writel(pmc->saved_dvmr_ctl, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++	ret = readl_poll_timeout_atomic(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS,
++					val, !(val & APPLE_PMC_DVMR_BUSY),
++					APPLE_PMC_DVMR_POLL_US,
++					APPLE_PMC_DVMR_TIMEOUT_US);
++	if (ret) {
++		dev_warn_ratelimited(pmc->dev,
++				     "DVMR restore %#x busy timeout (status %#x)\n",
++				     pmc->saved_dvmr_ctl, val);
++		return ret;
++	}
++	writel(pmc->saved_dvmr_pop, pmc->dvmr_pop);
++
++	return 0;
++}
++
++/* Caller holds pmc->lock. */
++static int apple_pmc_dvmr_apply_locked(struct apple_pmc *pmc, bool enable,
++				       bool force)
++{
++	u32 mask;
++	int ret;
++
++	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++		return 0;
++
++	if (!enable) {
++		if (!pmc->dvmr_active)
++			return 0;
++		ret = apple_pmc_dvmr_restore_locked(pmc);
++		if (!ret) {
++			pmc->dvmr_active = false;
++			pmc->dvmr_mask = 0;
++		}
++		return ret;
++	}
++
++	mask = apple_pmc_dvmr_compute_mask_locked(pmc);
++	if (!force && !pmc->dvmr_active && !mask)
++		return 0;
++	if (!force && pmc->dvmr_active && mask == pmc->dvmr_mask)
++		return 0;
++
++	ret = apple_pmc_dvmr_write_locked(pmc, mask);
++	if (!ret) {
++		pmc->dvmr_mask = mask;
++		pmc->dvmr_active = true;
++	}
++
++	return ret;
++}
++
+ /*
+  * Set or clear the boost and BWR enables of a display pipe. If the BWR
+  * enable does not take the change, put the boost enable back to what it
+@@ -954,6 +1098,11 @@ static int apple_pmc_interface_set(struct apple_pmc_domain *dom, bool on)
+ 			apple_pmc_interface_update(pmc, hw->boost_enable,
+ 						   dom->boost_bit, boost);
+ 	}
++	if (!ret && dom->has_dvmr) {
++		dom->dvmr_on = on;
++		apple_pmc_dvmr_apply_locked(pmc, READ_ONCE(t8132_dvmr_enable),
++					    false);
++	}
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+ 
+ 	return ret;
+@@ -981,8 +1130,15 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
+ 		if (!ret)
+ 			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit,
+ 							 dom->consumer_bwr);
+-		if (!ret)
++		if (!ret) {
+ 			dom->consumer_off = false;
++			if (dom->has_dvmr) {
++				dom->dvmr_on = true;
++				apple_pmc_dvmr_apply_locked(pmc,
++							    READ_ONCE(t8132_dvmr_enable),
++							    false);
++			}
++		}
+ 	} else {
+ 		bool boost_was = !!(apple_pmc_interface_read(pmc, hw->boost_enable) &
+ 				    BIT(dom->boost_bit));
+@@ -1000,6 +1156,12 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
+ 		if (!ret) {
+ 			dom->idle_boost_off = false;
+ 			dom->consumer_off = true;
++			if (dom->has_dvmr) {
++				dom->dvmr_on = false;
++				apple_pmc_dvmr_apply_locked(pmc,
++							    READ_ONCE(t8132_dvmr_enable),
++							    false);
++			}
+ 		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+@@ -1142,6 +1304,59 @@ static int apple_pmc_disp0_init_bwr(struct apple_pmc *pmc)
+ 	return ret;
+ }
+ 
++static int apple_pmc_dvmr_set(const char *val, const struct kernel_param *kp)
++{
++	struct apple_pmc *pmc = READ_ONCE(apple_pmc_ap_floor_pmc);
++	unsigned long flags;
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++	if (pmc) {
++		if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++			return -EOPNOTSUPP;
++		raw_spin_lock_irqsave(&pmc->lock, flags);
++		ret = apple_pmc_dvmr_apply_locked(pmc, next, false);
++		raw_spin_unlock_irqrestore(&pmc->lock, flags);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(*(bool *)kp->arg, next);
++	return 0;
++}
++
++static const struct kernel_param_ops apple_pmc_dvmr_ops = {
++	.set = apple_pmc_dvmr_set,
++	.get = param_get_bool,
++};
++module_param_cb(t8132_dvmr_enable, &apple_pmc_dvmr_ops,
++		&t8132_dvmr_enable, 0644);
++MODULE_PARM_DESC(t8132_dvmr_enable,
++		 "T8132 PMC: track active display domains in DVMR registers (default: on)");
++
++/*
++ * Program the T8132 PMC DVMR registers at probe from the initial active
++ * display domains when t8132_dvmr_enable is set (default on). Headless boots
++ * with no active display domains are left untouched.
++ */
++static int apple_pmc_dvmr_init(struct apple_pmc *pmc)
++{
++	unsigned long flags;
++	int ret;
++
++	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++		return 0;
++
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	ret = apple_pmc_dvmr_apply_locked(pmc, READ_ONCE(t8132_dvmr_enable),
++					  false);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++
++	return ret;
++}
++
+ static struct platform_driver apple_pmc_driver;
+ 
+ /* The consumer-switched interface named by @consumer's apple,pmc-interface. */
+@@ -1446,6 +1661,8 @@ static int apple_pmc_interface_init(struct apple_pmc *pmc,
+ 	bool on = (pmc->saved_bwr & BIT(dom->bwr_bit)) &&
+ 		  (pmc->saved_boost & BIT(dom->boost_bit));
+ 
++	if (dom->has_dvmr)
++		dom->dvmr_on = on;
+ 	dom->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+ 	dom->genpd.power_on = apple_pmc_domain_power_on;
+ 	dom->genpd.power_off = apple_pmc_domain_power_off;
+@@ -1461,7 +1678,8 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
+ 	struct apple_pmc_domain *dom;
+ 	struct of_phandle_args parent;
+ 	const char *label;
+-	u32 bwr, boost;
++	u32 bwr, boost, dvmr = 0;
++	bool has_dvmr = false;
+ 	int i, ret;
+ 
+ 	if (!hw->bwr_enable || !hw->boost_enable)
+@@ -1472,6 +1690,17 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
+ 		return dev_err_probe(dev, -EINVAL, "%pOF: invalid interface bits\n", np);
+ 	if ((pmc->bwr_bits & BIT(bwr)) || (pmc->boost_bits & BIT(boost)))
+ 		return dev_err_probe(dev, -EINVAL, "%pOF: interface bits in use\n", np);
++	if (hw->dvmr_bits) {
++		if (!of_property_read_u32(np, "apple,dvmr-bit", &dvmr)) {
++			if (dvmr >= hw->dvmr_bits || (pmc->dvmr_bits & BIT(dvmr)))
++				return dev_err_probe(dev, -EINVAL,
++						     "%pOF: invalid DVMR bit\n", np);
++			has_dvmr = true;
++		} else if (boost < hw->dvmr_bits && !(pmc->dvmr_bits & BIT(boost))) {
++			dvmr = boost;
++			has_dvmr = true;
++		}
++	}
+ 
+ 	dom = kzalloc_obj(*dom);
+ 	if (!dom)
+@@ -1482,6 +1711,8 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
+ 	dom->interface = true;
+ 	dom->bwr_bit = bwr;
+ 	dom->boost_bit = boost;
++	dom->has_dvmr = has_dvmr;
++	dom->dvmr_bit = dvmr;
+ 	if (of_property_read_string(np, "label", &label))
+ 		label = np->name;
+ 	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-%s", label);
+@@ -1494,9 +1725,14 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
+ 	/* Its consumer clears and restores its bits: no genpd domain. */
+ 	dom->consumer_switched = of_property_read_bool(np, "apple,consumer-switched");
+ 	if (dom->consumer_switched) {
++		if (dom->has_dvmr)
++			dom->dvmr_on = !!(pmc->saved_boost & BIT(boost)) ||
++				       !!(pmc->saved_bwr & BIT(bwr));
+ 		list_add_tail(&dom->list, &pmc->domains);
+ 		pmc->bwr_bits |= BIT(bwr);
+ 		pmc->boost_bits |= BIT(boost);
++		if (dom->has_dvmr)
++			pmc->dvmr_bits |= BIT(dom->dvmr_bit);
+ 		return 0;
+ 	}
+ 
+@@ -1510,6 +1746,8 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
+ 	list_add_tail(&dom->list, &pmc->domains);
+ 	pmc->bwr_bits |= BIT(bwr);
+ 	pmc->boost_bits |= BIT(boost);
++	if (dom->has_dvmr)
++		pmc->dvmr_bits |= BIT(dom->dvmr_bit);
+ 
+ 	ret = of_genpd_add_provider_simple(np, &dom->genpd);
+ 	if (ret)
+@@ -1637,6 +1875,20 @@ static int apple_pmc_status_show(struct seq_file *s, void *unused)
+ 				   READ_ONCE(t8132_disp0_boost_disable),
+ 				   consumer_off);
+ 	}
++	if (pmc->dvmr_ctl && pmc->dvmr_pop) {
++		u32 ctl, stat, pop, mask;
++		unsigned long flags;
++
++		raw_spin_lock_irqsave(&pmc->lock, flags);
++		ctl = readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++		stat = readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
++		pop = readl(pmc->dvmr_pop);
++		mask = apple_pmc_dvmr_compute_mask_locked(pmc);
++		raw_spin_unlock_irqrestore(&pmc->lock, flags);
++
++		seq_printf(s, "dvmr: ctl=0x%08x stat=0x%08x pop=%u mask=0x%x\n",
++			   ctl, stat, pop, mask);
++	}
+ 	list_for_each_entry(dom, &pmc->domains, list)
+ 		if (dom->floor)
+ 			seq_printf(s, "%s: rail%u level %u %s\n", dom->genpd.name,
+@@ -1691,6 +1943,11 @@ static void apple_pmc_release(void *data)
+ 		writel((readl(boost) & ~pmc->boost_bits) |
+ 		       (pmc->saved_boost & pmc->boost_bits), boost);
+ 	}
++	if (pmc->dvmr_active) {
++		apple_pmc_dvmr_restore_locked(pmc);
++		pmc->dvmr_active = false;
++		pmc->dvmr_mask = 0;
++	}
+ 	pmc->dcs_state = 0;
+ 	apple_pmc_dcs_vote(pmc);
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+@@ -1749,6 +2006,21 @@ static int apple_pmc_probe(struct platform_device *pdev)
+ 		if (IS_ERR(pmc->clusters))
+ 			return PTR_ERR(pmc->clusters);
+ 	}
++	if (pmc->hw->dvmr_ctl_pa && pmc->hw->dvmr_pop_pa) {
++		pmc->dvmr_ctl = devm_ioremap(dev, pmc->hw->dvmr_ctl_pa,
++					     APPLE_PMC_DVMR_CTL_SIZE);
++		pmc->dvmr_pop = devm_ioremap(dev, pmc->hw->dvmr_pop_pa,
++					     APPLE_PMC_DVMR_POP_SIZE);
++		if (!pmc->dvmr_ctl || !pmc->dvmr_pop) {
++			dev_warn(dev, "failed to map DVMR registers\n");
++			if (pmc->dvmr_ctl)
++				devm_iounmap(dev, pmc->dvmr_ctl);
++			if (pmc->dvmr_pop)
++				devm_iounmap(dev, pmc->dvmr_pop);
++			pmc->dvmr_ctl = NULL;
++			pmc->dvmr_pop = NULL;
++		}
++	}
+ 
+ 	/* An unpowered PMC reads all-ones; do not write to it. */
+ 	for (rail = 0; rail < pmc->hw->rails; rail++) {
+@@ -1762,6 +2034,15 @@ static int apple_pmc_probe(struct platform_device *pdev)
+ 		pmc->saved_bwr = apple_pmc_interface_read(pmc, pmc->hw->bwr_enable);
+ 		pmc->saved_boost = apple_pmc_interface_read(pmc, pmc->hw->boost_enable);
+ 	}
++	if (pmc->dvmr_ctl && pmc->dvmr_pop) {
++		pmc->saved_dvmr_ctl = readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
++		pmc->saved_dvmr_pop = readl(pmc->dvmr_pop);
++		if (pmc->saved_dvmr_ctl == ~0U || pmc->saved_dvmr_pop == ~0U) {
++			dev_warn(dev, "DVMR registers not responding\n");
++			pmc->dvmr_ctl = NULL;
++			pmc->dvmr_pop = NULL;
++		}
++	}
+ 	pmc->ap_dcs_vote = apple_pmc_ap_dcs_read(pmc);
+ 
+ 	count = of_property_count_u32_elems(np, "apple,static-voters");
+@@ -1822,6 +2103,10 @@ static int apple_pmc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		dev_warn(dev, "failed to enable disp0 BWR interface: %d\n", ret);
+ 
++	ret = apple_pmc_dvmr_init(pmc);
++	if (ret)
++		dev_warn(dev, "failed to initialize DVMR: %d\n", ret);
++
+ 	ret = apple_pmc_dcs_init(pmc);
+ 	if (ret)
+ 		return ret;
+@@ -1849,6 +2134,9 @@ static const struct apple_pmc_hw apple_pmc_hw_t8132 = {
+ 	.has_pending = true,
+ 	.bwr_enable = 0x2020,
+ 	.boost_enable = 0x2028,
++	.dvmr_ctl_pa = APPLE_PMC_T8132_DVMR_CTL_PA,
++	.dvmr_pop_pa = APPLE_PMC_T8132_DVMR_POP_PA,
++	.dvmr_bits = APPLE_PMC_T8132_DVMR_BITS,
+ };
+ 
+ static const struct apple_pmc_hw apple_pmc_hw_t8140 = {
+@@ -1955,6 +2243,17 @@ static int apple_pmc_disp0_idle_boost_resume_locked(struct apple_pmc *pmc)
+ 	return 0;
+ }
+ 
++/* Caller holds pmc->lock. Re-apply DVMR after deep sleep. */
++static int apple_pmc_dvmr_resume_locked(struct apple_pmc *pmc)
++{
++	if (!pmc->dvmr_ctl || !pmc->dvmr_pop)
++		return 0;
++	if (!READ_ONCE(t8132_dvmr_enable) || !pmc->dvmr_active)
++		return 0;
++
++	return apple_pmc_dvmr_apply_locked(pmc, true, true);
++}
++
+ /*
+  * A system sleep that reached the hardware may have taken the enables and floors
+  * with it. Put back what the driver's books say: these are no-ops if they stayed.
+@@ -1999,6 +2298,8 @@ static int apple_pmc_resume_early(struct device *dev)
+ 			}
+ 		}
+ 	}
++	err = apple_pmc_dvmr_resume_locked(pmc);
++	ret = ret ?: err;
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+ 	if (ret)
+ 		dev_err(dev, "state not restored after sleep: %d\n", ret);

@@ -2,15 +2,15 @@
 
 This repository is the working set for running [Omarchy](https://github.com/omacom/omarchy) on the Apple MacBook Pro 14-inch with the base M4 chip (`Mac16,1`, board `J604`, SoC `T8132`, the same SoC as the M4 MacBook Air `J713`/`J715`). It is part of the Omarchy for Apple Silicon effort, measured row by row against native bare-metal macOS on the same Mac.
 
-> **Live Parity Board (2026-12-04):** **98.0%** parity score (**43/65 DONE**, **51/65 read**, only **1 numeric `PCT` row** left below 100%: Row 23 ports idle `94.4%`, plus Row 19 s2idle `30.8% PROV`). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+> **Live Parity Board (2026-12-04):** **98.1%** parity score (**44/65 DONE**, **51/65 read**, **all 31/31 numeric `PCT` rows ≥100% DONE**; only Row 19 s2idle `30.8% PROV` remains below 100%). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
 
 ![Parity Graph](PARITY-NOW.png)
 
 ## Live Release Status (2026-12-04)
 
-Installed package set `bd5eaab967a8b900` (956 packages on the official Omarchy **edge** channel):
+Installed package set `811f45fde39f3aa3` (956 packages on the official Omarchy **edge** channel):
 
-- **Kernel (GOOD):** `linux-aurora-next` `7.3.0.aurora1-1.1701` (commit `61fcce92e9d8`, 1,115 patches over `aurora-silicon/linux da8e1acf3656`; rollback `linux-aurora` slot at `1.1700` `f319d07888b8`)
+- **Kernel (GOOD):** `linux-aurora` `7.3.0.aurora1-1.1702` (commit `19dab32768a1`, 1,116 patches over `aurora-silicon/linux da8e1acf3656`; rollback `linux-aurora-next` slot at `1.1701` `61fcce92e9d8`)
 - **Graphics / Vulkan:** `mesa-aurora` & `vulkan-aurora` `1:26.3.0_devel.20261203.235005.4f2853ac825-1.8327` (21 patches over `aurora-silicon/mesa 4f2853ac8250`)
 - **Audio stack:** `pipewire` (8 split packages) `1:1.6.11-2.604`, `aurora-audio` `4.1.aurora3-6.605`, `alsa-ucm-conf-aurora` `10.aurora3-2.604`, `speakersafetyd` `2.0.1-2.604`, `triforce-lv2` `0.3.2-2.604`
 - **Platform & ML:** `omarchy-mac` `0.2.7-2.45`, `omarchy-mlx` & `omarchy-mlx-vulkan` `0.7.55-3.604`, `omarchy-power-profiles-daemon` `0.30-11.604`, `hyprland` `0.57.2-21.607`
@@ -31,9 +31,9 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 62 — `llama.cpp` GPU `pp512` (Vulkan vs Metal) | 1610.09 tok/s | 1627.26 tok/s (`tg128` 98.82) | **101.1%** | PROV |
 | **Display, XDR & ProMotion** | Row 16 — XDR / HDR headroom (300 s / 10 s) | 11.283x | 11.428x (`10/10` PQ) | **101.3%** | DONE |
 | | Row 10 — Backlight + local dimming (black PBLR) | 286.9 mW | 282.3 mW | **101.6%** | DONE |
-| | Row 11 — Display idle refresh (`dcp_ioreport`) | 24.049 Hz | 24.032 Hz (`blm_swaps=0`) | **100.1%** | DONE |
+| | Row 11 — Display idle refresh (`dcp_ioreport`) | 24.049 Hz | 23.999 Hz (`blm_swaps=0`, `1.1702`) | **100.2%** | DONE |
 | | Row 17 — ProMotion 120 Hz video cadence | 8.333 ms | 8.3330 ms (`240/240`) | **100.0%** | PROV |
-| | Row 12 — Display SoC rail power (`PMVR`) | 1849.6 mW | 1720.6 mW (`1.1700`, `-91.7 mW`) | **107.5%** | DONE |
+| | Row 12 — Display SoC rail power (`PMVR`) | 1849.6 mW | 1709.8 mW (`1.1702`, `-139.8 mW`) | **108.2%** | DONE |
 | | Rows 13–15 — Calibration, True Tone, Auto-brightness | D65 ICC (`max Δxy 0.0006`) | Match | **MATCH** | DONE |
 | **Media Engines** | Row 39 — ProRes 4K decode (`LONG 4k`) | 1626.4 fps | 1641.1 fps | **100.9%** | DONE |
 | | Row 35 — Decode HEVC10 4K | 4038.05 ms | 4020.00 ms | **100.4%** | DONE |
@@ -54,9 +54,9 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 3 — CPU all-core efficiency (`pwrspin`) | 3715.0 MHz/W | 3741.3 MHz/W (`fan_max 0 rpm`, `1.1694`) | **100.7%** | DONE |
 | | Row 4 — CPU benchmark (`int10`) | 5193.9 | 5215.6 (`1.1694`) | **100.4%** | DONE |
 | | Row 47 / 58 — Wi-Fi throughput & idle power | 552.1 Mbit/s / 123.9 mW | 583.7 Mbit/s / 105.7 mW | **105.7% / 117.2%** | DONE |
+| | Row 23 — Ports idle power (`PPSR`, `1.1702`) | 188.8 mW | 188.8 mW (`-58.1 mW` vs `1.1695`, PMC DVMR) | **100.0%** | DONE |
 | | Row 20 / 57 — Deep sleep RTC wake & input resume | 10/10 | 10/10 (`64.7 mW` deep / `350.0 mW` s2idle) | **MATCH** | DONE |
-| **Open Gaps (<100%)** | Row 23 — Ports idle power (`PPSR`) | 188.8 mW | 200.0 mW (`1.1700`, `-12.7 mW`) | **94.4%** | PCT |
-| | Row 19 — Sleep: s2idle (300 s vs macOS sleep) | 107.8 mW | 350.0 mW (`1.1698`, `-56.2%`) | **30.8%** | PROV |
+| **Open Gaps (<100%)** | Row 19 — Sleep: s2idle (300 s vs macOS sleep) | 107.8 mW | 350.0 mW (`1.1698`, `-56.2%`) | **30.8%** | PROV |
 
 *Nine hardware rows require physical interaction (MagSafe/PD charging, USB-C data speed, USB4/Thunderbolt, external display, Touch ID, headphone jack, Bluetooth pairing, trackpad haptics, physical wake sources) and are scheduled for hands-on testing. Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
 
@@ -76,11 +76,11 @@ To rebuild any component from source:
 2. Copy the component's `recipe/` files over it (for `kernel/`, also place `kernel/patches/*.patch` alongside `kernel/recipe/PKGBUILD`).
 3. Run `makepkg`.
 
-## Carried Package Versions (Live GOOD `bd5eaab967a8b900`)
+## Carried Package Versions (Live GOOD `811f45fde39f3aa3`)
 
 | Package | Official base | Local `pkgrel` | Summary of J604 carry |
 | --- | --- | --- | --- |
-| `linux-aurora-next`, `linux-aurora-next-headers` (live GOOD; rollback `linux-aurora` at `1.1700`) | 7.3.0.aurora1, `aurora-silicon/linux` `integration/aurora` (`da8e1acf3656`) | `1.1701` | 1,115 patches (`0001`–`1115`) + `CONFIG_HZ=250`, `RCU_LAZY`, `WQ_POWER_EFFICIENT_DEFAULT`, `CPU_IDLE_GOV_TEO_DEFAULT`: all `1.1700` carries (`0001`–`1112`) plus 3 new commits (`1113`–`1115`): T8132 `soc`/`dcs`/`disp` TVM controls & debugfs status, default-ON T8132 `disp-tvm` and `dcs-tvm` thermal voltage management (`#4308`), and dynamic T8132 CLPC CPM CPG keep-alive gated on active DCS floor (`#4307`, closing Row 9 RAM latency at `85.22 ns` / `106.9% DONE`) |
+| `linux-aurora`, `linux-aurora-headers` (live GOOD; rollback `linux-aurora-next` at `1.1701`) | 7.3.0.aurora1, `aurora-silicon/linux` `integration/aurora` (`da8e1acf3656`) | `1.1702` | 1,116 patches (`0001`–`1116`) + `CONFIG_HZ=250`, `RCU_LAZY`, `WQ_POWER_EFFICIENT_DEFAULT`, `CPU_IDLE_GOV_TEO_DEFAULT`: all `1.1701` carries (`0001`–`1115`) plus `1116` — dynamic T8132 PMC DVMR display-domain tracking (`#4325`, closing Row 23 ports idle power at `188.8 mW` / `100.0% DONE` and lifting Row 12 display power to `1709.8 mW` / `108.2% DONE`) |
 | `mesa-aurora`, `vulkan-aurora` | `1:26.3.0_devel.20261203`, `aurora-silicon/mesa` `aurora-wip` (`4f2853ac8250`) | `1.8327` | 21 patches (`0001`–`0008`, `0010`–`0022`): P010/P012/P016 depth, scratch retain, flush release, Wayland idle buffer trim, `glFlush` validate, G16G fragment compiler (`#604`–`#607`), G16G compute loops/shared-store/occupancy scheduling (`#1470`, `#1498`, `#1559` merged, `#1560`, `#1595`), G16G write-combined command memory (`#1594`), 1D native compute launch (`#1593`), Gallium direct G16G context & Gen9 extended-compression scope (`#1596`, `#1597`), and `DRM_FORMAT_MOD_APPLE_INTERCHANGE` (`#1592`) |
 | `pipewire` (8 split pkgs) | `1:1.6.11`, Arch Linux `extra` | `2.604` | 1 patch (`0001`): preserve `SPA_PROP_softVolumes`/`softMute` on idempotent `channelVolumes` sets in `filter-graph.c` and emit `props_changed` |
 | `omarchy-mac` | `0.2.7`, `omacom/omarchy-mac-pkgs` (`35dc7edf69`) | `2.45` | 34 patches (`0001`–`0033`): J604 10-bit P3 + VRR + HDR defaults, Touch ID, Chromium/mpv HW video, True Tone + auto-brightness/keyboard zero-fork loops (`0027`/`0031` with 15 K deadband), J604 5 s audio suspend, hidden DSP mic unity gain, idle wakeup reduction (`vm.stat_interval=10`, `watchdog_thresh=30`, idle daemon uclamp floor exemption, 5 s ALS poll, zero-fork audio watchdog `#239`), Apple ANS2 NVMe writeback/mq-deadline tuning (`0032`, `#250` merged), and Btrfs async discard + boot/daily `fstrim.timer` (`0033`, `#251`) |
@@ -109,7 +109,7 @@ To rebuild any component from source:
 
 | Directory | What | Upstream | License |
 | --- | --- | --- | --- |
-| `kernel/` | 1,115-patch `git format-patch` series (`0001`–`1115`, apply in `series` order), `BASE`, `recipe/PKGBUILD`, and `recipe/config` | `aurora-silicon/linux` (`integration/aurora`) | GPL-2.0 (`kernel/COPYING`) |
+| `kernel/` | 1,116-patch `git format-patch` series (`0001`–`1116`, apply in `series` order), `BASE`, `recipe/PKGBUILD`, and `recipe/config` | `aurora-silicon/linux` (`integration/aurora`) | GPL-2.0 (`kernel/COPYING`) |
 | `packages/mesa-aurora/` | Mesa/Vulkan `1.8327` patches (`0001`–`0008`, `0010`–`0022`) and `mesa-aurora`/`vulkan-aurora` recipe | `aurora-silicon/mesa` (`aurora-wip`) | MIT (`packages/mesa-aurora/LICENSE`) |
 | `packages/omarchy-mac/` | `omarchy-mac 0.2.7-2.45` patches (`0001`–`0033`) and recipe | `omacom/omarchy-mac-pkgs` | MIT (`packages/omarchy-mac/LICENSE`) |
 | `packages/omarchy-mlx/` | `omarchy-mlx` / `omarchy-mlx-vulkan 0.7.55-3.604` patches and recipe | `joshuaswarren/omarchy-mlx` | MIT (`packages/omarchy-mlx/LICENSE`) |
@@ -141,11 +141,11 @@ Every component directory follows the same convention:
 
 ## Upstreaming
 
-As of **2026-12-04**, **69 pull requests have merged upstream** (`66` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce`) and **74 pull requests are open** (52 ready for review, 22 drafts) across `aurora-silicon/linux`, `aurora-silicon/mesa`, `aurora-silicon/aura`, `aurora-silicon/aurora-bless`, `omacom/omarchy-mac-pkgs`, `omacom/omarchy-pkgs`, `omacom/omarchy`, `omacom/omarchy-mac-installer`, `omacom/libva-v4l2_request`, `joshuaswarren/omarchy-mlx`, and `chadmed/triforce` (plus official `omacom/omarchy-pkgs#4281` landing J604 `aurora-audio` speaker/protection support on 2026-12-02).
+As of **2026-12-04**, **70 pull requests have merged upstream** (`67` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce`) and **74 pull requests are open** (52 ready for review, 22 drafts) across `aurora-silicon/linux`, `aurora-silicon/mesa`, `aurora-silicon/aura`, `aurora-silicon/aurora-bless`, `omacom/omarchy-mac-pkgs`, `omacom/omarchy-pkgs`, `omacom/omarchy`, `omacom/omarchy-mac-installer`, `omacom/libva-v4l2_request`, `joshuaswarren/omarchy-mlx`, and `chadmed/triforce` (plus official `omacom/omarchy-pkgs#4281` landing J604 `aurora-audio` speaker/protection support on 2026-12-02).
 
 Recent Dec 1–4 highlights:
-- **Merged:** `aurora-silicon/linux#4219` (`hci_bcm4377` resume BAR MMIO guards), `#4194` (G16 `syncobj_wait_hint`), `#4172` (`macsmc-power` `CHIE=0x08` force-discharge), `#4170` (`btrfs` async discard delay sysfs), `#4062` (`sched/psi` timer-wheel alignment), `#4061` (`cpuidle: teo` tick-wakeup fix), `#3993` (`sched/topology` disable cache-aware LLC aggregation without peer-capacity LLCs), `#3969` (`sched/psi` 2 s ordered wq), `#3951` (`brcmfmac` D3 suspend IRQ & resume BAR0 guards), `#3950` (APCIe auto-PM teardown), `#3949` (`apple-pmp` single-hop slow poll), `#3948` (`find_new_ilb()` E-core preference), `#3882` (T8132 CLPC on-time idle sampling), `#3879` (H16 ANE pool recycle KUnit), `#3878` (`cpuidle: teo` default), `#3877` (10 s random mixing), `#3876` (`sched/psi` power-efficient wq), `#3817` (H16 ANE cold reset), `#3816` (T8132 storage auto-PM), `#2880` (`macaudio` sleep volume preserve), `#2878` (`brcmfmac` 20 ms nap); `aurora-silicon/mesa#1472`, `#1473`, `#1483`, `#1492`–`#1497`, `#1559`, `#1595`; `joshuaswarren/omarchy-mlx#1448`; `omacom/omarchy-mac-pkgs#131`, `#132`, `#227`, `#250` (Apple ANS2 NVMe writeback/mq-deadline tuning); `omacom/omarchy-pkgs#4281`.
-- **Open (ready):** `aurora-silicon/linux#4308` (`apple-gfx-tvm` T8132 DCS/display TVM), `#4307` (`apple-clpc` T8132 CPM CPG keep-alive with DCS floor), `#4297` (`iomfb_m4` `panel_adaptation` sysfs), `#4296` (`apple-pmc` T8132 `disp0` BWR at probe & sleep), `#4269` (`hci_bcm4377` private PCI window restore & firmware reboot after power-loss sleep), `#4266` (`brcmfmac` `s2idle_d0` cold-reprobe), `#4265` (T8132 s2idle platform ops), `#4264` (`tipd` s2idle SSPS S3/S0), `#4263` (`aop` s2idle AFK sleep & audio quiesce), `#4262` (`cs42l84` s2idle reset hold), `#4220` (`apple-dart` CIO clock-protection wake restore), `#4212` (`mm/page-writeback` cold upward ramp & idle-collapse guard), `#4211` (`apple-prores` skip normal-IRQ error MMIO reads), `#4193` (`aop-spkr` idle ring-backed capture pw1 deferral), `#4192` (`iomfb_m4` Apple Interchange scanout), `#4175` (`dcp_ioreport` debugfs), `#4063` (`misfit_rotate_mult`), `#3994`, `#3990`, `#3988`, `#3880`, `#3766`, `#1998`; `aurora-silicon/mesa#1597`, `#1596`, `#1592`, `#1560`, `#1498`; `omacom/omarchy-mac-pkgs#251`, `#246`, `#245`, `#244`, `#239`, `#235`, `#230`, `#229`; `omacom/omarchy-pkgs#4266`, `#3340`, `#3259`, `#3180`.
+- **Merged:** `aurora-silicon/linux#4219` (`hci_bcm4377` resume BAR MMIO guards), `#4194` (G16 `syncobj_wait_hint`), `#4172` (`macsmc-power` `CHIE=0x08` force-discharge), `#4170` (`btrfs` async discard delay sysfs), `#4062` (`sched/psi` timer-wheel alignment), `#4061` (`cpuidle: teo` tick-wakeup fix), `#3993` (`sched/topology` disable cache-aware LLC aggregation without peer-capacity LLCs), `#3990` (G16 start-full render UMA pool with 5 s idle shrink), `#3969` (`sched/psi` 2 s ordered wq), `#3951` (`brcmfmac` D3 suspend IRQ & resume BAR0 guards), `#3950` (APCIe auto-PM teardown), `#3949` (`apple-pmp` single-hop slow poll), `#3948` (`find_new_ilb()` E-core preference), `#3882` (T8132 CLPC on-time idle sampling), `#3879` (H16 ANE pool recycle KUnit), `#3878` (`cpuidle: teo` default), `#3877` (10 s random mixing), `#3876` (`sched/psi` power-efficient wq), `#3817` (H16 ANE cold reset), `#3816` (T8132 storage auto-PM), `#2880` (`macaudio` sleep volume preserve), `#2878` (`brcmfmac` 20 ms nap); `aurora-silicon/mesa#1472`, `#1473`, `#1483`, `#1492`–`#1497`, `#1559`, `#1595`; `joshuaswarren/omarchy-mlx#1448`; `omacom/omarchy-mac-pkgs#131`, `#132`, `#227`, `#250` (Apple ANS2 NVMe writeback/mq-deadline tuning); `omacom/omarchy-pkgs#4281`.
+- **Open (ready):** `aurora-silicon/linux#4325` (`apple-pmc` T8132 PMC DVMR display-domain tracking), `#4308` (`apple-gfx-tvm` T8132 DCS/display TVM), `#4307` (`apple-clpc` T8132 CPM CPG keep-alive with DCS floor), `#4297` (`iomfb_m4` `panel_adaptation` sysfs), `#4296` (`apple-pmc` T8132 `disp0` BWR at probe & sleep), `#4269` (`hci_bcm4377` private PCI window restore & firmware reboot after power-loss sleep), `#4266` (`brcmfmac` `s2idle_d0` cold-reprobe), `#4265` (T8132 s2idle platform ops), `#4264` (`tipd` s2idle SSPS S3/S0), `#4263` (`aop` s2idle AFK sleep & audio quiesce), `#4262` (`cs42l84` s2idle reset hold), `#4220` (`apple-dart` CIO clock-protection wake restore), `#4212` (`mm/page-writeback` cold upward ramp & idle-collapse guard), `#4211` (`apple-prores` skip normal-IRQ error MMIO reads), `#4193` (`aop-spkr` idle ring-backed capture pw1 deferral), `#4192` (`iomfb_m4` Apple Interchange scanout), `#4175` (`dcp_ioreport` debugfs), `#4063` (`misfit_rotate_mult`), `#3994`, `#3988`, `#3880`, `#3766`, `#1998`; `aurora-silicon/mesa#1597`, `#1596`, `#1592`, `#1560`, `#1498`; `omacom/omarchy-mac-pkgs#251`, `#246`, `#245`, `#244`, `#239`, `#235`, `#230`, `#229`; `omacom/omarchy-pkgs#4266`, `#3340`, `#3259`, `#3180`.
 
 The complete live ledger is in [`UPSTREAM.md`](UPSTREAM.md).
 

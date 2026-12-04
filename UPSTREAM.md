@@ -1,12 +1,12 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `74` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-04** from GitHub (`70` merged — `67` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `74` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-04)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 44 | 23 | 7 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 45 | 23 | 7 |
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 11 | 5 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
@@ -17,9 +17,9 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **69** | **52** | **22** |
+| **Total** | **70** | **52** | **22** |
 
-## Merged upstream (69)
+## Merged upstream (70)
 
 | Pull Request | Opened | Updated | Title |
 | --- | --- | --- | --- |
@@ -30,6 +30,7 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 | [aurora-silicon/linux#4062](https://github.com/aurora-silicon/linux/pull/4062) | 2026-12-03 | 2026-12-04 | sched/psi: align avgs_work to timer-wheel bucket boundaries |
 | [aurora-silicon/linux#4061](https://github.com/aurora-silicon/linux/pull/4061) | 2026-12-03 | 2026-12-04 | cpuidle: teo: do not count tick wakeups as tick intercepts |
 | [aurora-silicon/linux#3993](https://github.com/aurora-silicon/linux/pull/3993) | 2026-12-02 | 2026-12-03 | sched/topology: disable cache-aware LLC aggregation without peer-capacity LLCs |
+| [aurora-silicon/linux#3990](https://github.com/aurora-silicon/linux/pull/3990) | 2026-12-02 | 2026-12-04 | drm/asahi: g16: start-full render UMA pool with 5 s idle shrink |
 | [aurora-silicon/linux#3969](https://github.com/aurora-silicon/linux/pull/3969) | 2026-12-02 | 2026-12-02 | sched/psi: serialize avgs_work on an ordered 2s-aligned workqueue |
 | [aurora-silicon/linux#3951](https://github.com/aurora-silicon/linux/pull/3951) | 2026-12-02 | 2026-12-04 | wifi: brcmfmac: pcie: guard D3 suspend IRQ and verify device presence before resume BAR0 read |
 | [aurora-silicon/linux#3950](https://github.com/aurora-silicon/linux/pull/3950) | 2026-12-02 | 2026-12-03 | soc: apple: sleep: fix APCIe auto-PM teardown and BUSY-latch lowering |
@@ -97,6 +98,7 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
+| [aurora-silicon/linux#4325](https://github.com/aurora-silicon/linux/pull/4325) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple-pmc: track active display domains in T8132 DVMR registers |
 | [aurora-silicon/linux#4308](https://github.com/aurora-silicon/linux/pull/4308) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple: gfx-tvm: enable T8132 DCS and display TVM domains |
 | [aurora-silicon/linux#4307](https://github.com/aurora-silicon/linux/pull/4307) | ready | 2026-12-04 | 2026-12-04 | soc: apple: clpc: toggle T8132 CPM CPG keep-alive with DCS floor |
 | [aurora-silicon/linux#4297](https://github.com/aurora-silicon/linux/pull/4297) | ready | 2026-12-04 | 2026-12-04 | drm/apple: m4: expose panel_adaptation sysfs for white-point adaptation |
@@ -115,7 +117,6 @@ Last synced **2026-12-04** from GitHub (`69` merged — `66` across `aurora-sili
 | [aurora-silicon/linux#4175](https://github.com/aurora-silicon/linux/pull/4175) | ready | 2026-12-03 | 2026-12-04 | soc: apple: rtkit, drm/apple: iomfb_m4: expose read-only dcp_ioreport debugfs |
 | [aurora-silicon/linux#4063](https://github.com/aurora-silicon/linux/pull/4063) | ready | 2026-12-03 | 2026-12-03 | sched/fair: raise misfit rotation interval to 16x base slice |
 | [aurora-silicon/linux#3994](https://github.com/aurora-silicon/linux/pull/3994) | ready | 2026-12-02 | 2026-12-04 | thermal: apple-pmp: 200 ms cool slow poll on #3949 + #3766 |
-| [aurora-silicon/linux#3990](https://github.com/aurora-silicon/linux/pull/3990) | ready | 2026-12-02 | 2026-12-03 | drm/asahi: g16: start-full render UMA pool with 5 s idle shrink |
 | [aurora-silicon/linux#3988](https://github.com/aurora-silicon/linux/pull/3988) | ready | 2026-12-02 | 2026-12-03 | soc: apple: clpc: add DT-driven all-core window, slow-cluster cap, and J604 sustained power limit |
 | [aurora-silicon/linux#3880](https://github.com/aurora-silicon/linux/pull/3880) | ready | 2026-12-02 | 2026-12-04 | drm/apple: m4: settle BLM before entering idle cache on static transitions |
 | [aurora-silicon/linux#3766](https://github.com/aurora-silicon/linux/pull/3766) | ready | 2026-12-01 | 2026-12-04 | thermal: apple-pmp: end an idle dark hold early only for GPU work |
