@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 09:37:49 -0600
+Subject: [PATCH] phy: apple: atc, usb: dwc3-apple, soc: apple: sleep:
+ add opt-in s2idle USB/ATC and extra PMGR gating
+
+Reduce residual USB/ATC PHY and post-deep PMGR power draw during
+PM_SUSPEND_TO_IDLE behind opt-in 0644 module parameters (all default
+OFF at boot for safe 1-boot A/B validation):
+
+- drivers/phy/apple/atc.c: add phy_apple_atc.s2idle_hibernate (0644,
+  default N) so sleep-in-place ATC PHYs (T8140) can run
+  atcphy_controller_hibernate() and atcphy_sleep_power_down() during
+  PM_SUSPEND_TO_IDLE when device wakeup is not armed, with clean
+  recovery via atcphy_sleep_come_back() in atcphy_resume_noirq().
+- drivers/usb/dwc3/dwc3-apple.c: add dwc3_apple.s2idle_stop (0644,
+  default N) so non-fixed-hub controllers (including T8132, which has
+  no pwrctl sleep-in-place engine) can run the existing deep-sleep
+  dwc3_apple_exit() + wakeup-clear path in s2idle whenever no attached
+  USB child has wakeup armed, allowing ps_atc{0,1,3}_usb and
+  ps_atc0_common to power off and restoring cleanly on PM_POST_SUSPEND.
+- drivers/soc/apple/sleep.c: add stage bit 0x20 (SLEEP_S2IDLE_EXTRA_PS,
+  default OFF under t8132_s2idle_stages=0x1f) covering the 11 verified
+  non-wake T8132 PMGR words observed left active in s2idle after a
+  prior deep sleep (0x168 pms_c1ppt, 0x170 soc_rc, 0x288 i2c0,
+  0x298 i2c2, 0x2a8 i2c4, 0x2e8 aes, 0x2f0 spi0, 0x370 spi1,
+  0x388 spi3, 0x390 spi4, 0x3b8 spi5), with reverse-order restore in
+  apple_sleep_s2idle_restore_early().
+- Extend apple-sleep-soc-data and phy-apple-atc-t8132-dp KUnit suites
+  to verify s2idle_ps_extra bounds/disjointness/safety and the
+  atcphy_s2idle_hibernate_wanted() gating helper.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/phy/apple/atc-test.c   | 33 +++++++++++++++++++++++++
+ drivers/phy/apple/atc.c        | 17 +++++++++++--
+ drivers/soc/apple/sleep-test.c | 15 ++++++++++++
+ drivers/soc/apple/sleep.c      | 43 ++++++++++++++++++++++++++++++--
+ drivers/usb/dwc3/dwc3-apple.c  | 45 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 148 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/phy/apple/atc-test.c b/drivers/phy/apple/atc-test.c
+index b74e39254..78b22e6e4 100644
+--- a/drivers/phy/apple/atc-test.c
++++ b/drivers/phy/apple/atc-test.c
+@@ -1811,12 +1811,45 @@ static void atcphy_test_t8132_dp_set_mode(struct kunit *test)
+ 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+ }
+ 
++static void atcphy_test_s2idle_hibernate_gate(struct kunit *test)
++{
++#ifdef CONFIG_SUSPEND
++	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
++	bool saved_hib = s2idle_hibernate;
++	suspend_state_t saved_target = pm_suspend_target_state;
++
++	/* Default off at boot. */
++	KUNIT_EXPECT_FALSE(test, s2idle_hibernate);
++	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
++	KUNIT_EXPECT_FALSE(test, atcphy_s2idle_hibernate_wanted(atcphy));
++
++	/* Opt-in ON during s2idle with wakeup disabled allows hibernate. */
++	s2idle_hibernate = true;
++	device_set_wakeup_capable(atcphy->dev, true);
++	device_set_wakeup_enable(atcphy->dev, false);
++	KUNIT_EXPECT_TRUE(test, atcphy_s2idle_hibernate_wanted(atcphy));
++
++	/* Armed wakeup blocks s2idle hibernate. */
++	device_set_wakeup_enable(atcphy->dev, true);
++	KUNIT_EXPECT_FALSE(test, atcphy_s2idle_hibernate_wanted(atcphy));
++	device_set_wakeup_enable(atcphy->dev, false);
++
++	/* Non-s2idle target returns false. */
++	pm_suspend_target_state = PM_SUSPEND_MEM;
++	KUNIT_EXPECT_FALSE(test, atcphy_s2idle_hibernate_wanted(atcphy));
++
++	pm_suspend_target_state = saved_target;
++	s2idle_hibernate = saved_hib;
++#endif
++}
++
+ static struct kunit_case atcphy_t8132_dp_test_cases[] = {
+ 	KUNIT_CASE(atcphy_test_t8132_lane_words),
+ 	KUNIT_CASE(atcphy_test_t8132_dp_target_mode),
+ 	KUNIT_CASE(atcphy_test_t8132_dp_mux_check),
+ 	KUNIT_CASE(atcphy_test_t8132_dp_configure_refused),
+ 	KUNIT_CASE(atcphy_test_t8132_dp_set_mode),
++	KUNIT_CASE(atcphy_test_s2idle_hibernate_gate),
+ 	{}
+ };
+ 
+diff --git a/drivers/phy/apple/atc.c b/drivers/phy/apple/atc.c
+index 008abcf21..56b892851 100644
+--- a/drivers/phy/apple/atc.c
++++ b/drivers/phy/apple/atc.c
+@@ -1517,6 +1517,11 @@ module_param(t8132_dp_alt_d, bool, 0644);
+ MODULE_PARM_DESC(t8132_dp_alt_d,
+ 		 "T8132: run DP Alt Mode pin assignment D (two DP lanes beside USB3) (default: N; experimental)");
+ 
++static bool s2idle_hibernate;
++module_param(s2idle_hibernate, bool, 0644);
++MODULE_PARM_DESC(s2idle_hibernate,
++		 "Hibernate USB controller and power down ATC PHY domains during s2idle when USB wakeup is not armed (default: N)");
++
+ /* Does this T8132 Type-C PHY take pin assignment D, by the test switch? */
+ static bool atcphy_t8132_dp_alt_d(const struct apple_atcphy *atcphy)
+ {
+@@ -7497,6 +7502,13 @@ static int atcphy_sleep_recover(struct apple_atcphy *atcphy)
+ 	return ret;
+ }
+ 
++static bool atcphy_s2idle_hibernate_wanted(const struct apple_atcphy *atcphy)
++{
++	return READ_ONCE(s2idle_hibernate) &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	       !device_may_wakeup(atcphy->dev);
++}
++
+ static int atcphy_suspend_noirq(struct device *dev)
+ {
+ 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+@@ -7505,8 +7517,9 @@ static int atcphy_suspend_noirq(struct device *dev)
+ 	guard(mutex)(&atcphy->lock);
+ 	if (atcphy->cio_sleep.prepared)
+ 		return atcphy->cio_sleep.off ? 0 : -EBUSY;
+-	/* Suspend-to-idle keeps every domain on: nothing to do. */
+-	if (!atcphy->sleep_in_place || !pm_suspend_via_firmware())
++	/* Suspend-to-idle keeps every domain on unless s2idle_hibernate opts in. */
++	if (!atcphy->sleep_in_place ||
++	    (!pm_suspend_via_firmware() && !atcphy_s2idle_hibernate_wanted(atcphy)))
+ 		return 0;
+ 	/* A mode change since the prepare: the controller would lose its PIPE. */
+ 	if (!atcphy_can_sleep_in_place(atcphy)) {
+diff --git a/drivers/soc/apple/sleep-test.c b/drivers/soc/apple/sleep-test.c
+index efe7f8055..091af6548 100644
+--- a/drivers/soc/apple/sleep-test.c
++++ b/drivers/soc/apple/sleep-test.c
+@@ -93,6 +93,8 @@ static void apple_sleep_test_words(struct kunit *test)
+ 					 &soc->ps_aon_wake_order);
+ 		apple_sleep_test_list_in(test, c, "s2idle_ps_off", all,
+ 					 &soc->s2idle_ps_off);
++		apple_sleep_test_list_in(test, c, "s2idle_ps_extra", all,
++					 &soc->s2idle_ps_extra);
+ 		apple_sleep_test_list_in(test, c, "s2idle_aon_off", aon,
+ 					 &soc->s2idle_aon_off);
+ 		apple_sleep_test_list_in(test, c, "s2idle_aon_auto", aon,
+@@ -208,6 +210,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
+ 		int i, j;
+ 
+ 		KUNIT_EXPECT_LE(test, soc->s2idle_ps_off.count, SLEEP_S2IDLE_PS_MAX);
++		KUNIT_EXPECT_LE(test, soc->s2idle_ps_extra.count, SLEEP_S2IDLE_PS_EXTRA_MAX);
+ 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_off.count, SLEEP_S2IDLE_AON_MAX);
+ 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_auto.count, SLEEP_S2IDLE_AON_MAX);
+ 
+@@ -221,6 +224,18 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
+ 						    "%s: core word %#x in s2idle_ps_off",
+ 						    id->compatible, off);
+ 		}
++		for (i = 0; i < soc->s2idle_ps_extra.count; i++) {
++			u32 off = soc->s2idle_ps_extra.offset[i];
++
++			for (j = 0; j < i; j++)
++				KUNIT_EXPECT_NE(test, soc->s2idle_ps_extra.offset[j], off);
++			for (j = 0; j < ARRAY_SIZE(core_ps); j++)
++				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
++						    "%s: core word %#x in s2idle_ps_extra",
++						    id->compatible, off);
++			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_ps_off.offset,
++							    soc->s2idle_ps_off.count, off), 0);
++		}
+ 		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
+ 			u32 off = soc->s2idle_aon_off.offset[i];
+ 
+diff --git a/drivers/soc/apple/sleep.c b/drivers/soc/apple/sleep.c
+index 06bc1f9fc..70612794a 100644
+--- a/drivers/soc/apple/sleep.c
++++ b/drivers/soc/apple/sleep.c
+@@ -365,15 +365,17 @@ MODULE_PARM_DESC(t8132_dump_aon_ps,
+ #define SLEEP_S2IDLE_UNUSED_PS		BIT(2)
+ #define SLEEP_S2IDLE_APCIE_GP_AUTO	BIT(3)
+ #define SLEEP_S2IDLE_CPM_GATE		BIT(4)
+-#define SLEEP_S2IDLE_STAGE_MASK		GENMASK(4, 0)
++#define SLEEP_S2IDLE_EXTRA_PS		BIT(5)
++#define SLEEP_S2IDLE_STAGE_MASK		GENMASK(5, 0)
+ #define SLEEP_S2IDLE_PS_MAX		8
++#define SLEEP_S2IDLE_PS_EXTRA_MAX	16
+ #define SLEEP_S2IDLE_AON_MAX		8
+ #define SLEEP_S2IDLE_DIAG_ON_MAX	16
+ 
+ static unsigned int t8132_s2idle_stages = 0x1f;
+ module_param(t8132_s2idle_stages, uint, 0644);
+ MODULE_PARM_DESC(t8132_s2idle_stages,
+-		 "T8132 s2idle stages: 0x01 diag log, 0x02 AON AUTO_ENABLE, 0x04 unused PMGR domains off, 0x08 apcie_sys_gp AUTO_ENABLE, 0x10 CPM pwrgate (default 0x1f)");
++		 "T8132 s2idle stages: 0x01 diag log, 0x02 AON AUTO_ENABLE, 0x04 unused PMGR domains off, 0x08 apcie_sys_gp AUTO_ENABLE, 0x10 CPM pwrgate, 0x20 extra post-deep PMGR domains off (default 0x1f)");
+ 
+ /*
+  * How the J604's macOS takes its displays down (q-pwr-s2r-1 and the Nov 13 record): every
+@@ -596,6 +598,7 @@ struct apple_sleep_soc {
+ 	struct apple_sleep_words ps_engine_polled;
+ 	/* Optional s2idle power-saving word lists (strictly non-wake domains) */
+ 	struct apple_sleep_words s2idle_ps_off;
++	struct apple_sleep_words s2idle_ps_extra;
+ 	struct apple_sleep_words s2idle_aon_off;
+ 	struct apple_sleep_words s2idle_aon_auto;
+ 	/* Lowered at the last step if still on, with no user left */
+@@ -736,9 +739,11 @@ struct apple_sleep {
+ 	/* Opt-in s2idle stage save/restore books and wake-time diagnostics */
+ 	unsigned int s2idle_stages_done;
+ 	unsigned int s2idle_ps_lowered;
++	unsigned int s2idle_ps_extra_lowered;
+ 	unsigned int s2idle_aon_lowered;
+ 	unsigned int s2idle_aon_auto_set;
+ 	u32 s2idle_ps_saved[SLEEP_S2IDLE_PS_MAX];
++	u32 s2idle_ps_extra_saved[SLEEP_S2IDLE_PS_EXTRA_MAX];
+ 	u32 s2idle_aon_off_saved[SLEEP_S2IDLE_AON_MAX];
+ 	u32 s2idle_aon_auto_saved[SLEEP_S2IDLE_AON_MAX];
+ 	u32 s2idle_apcie_gp_saved;
+@@ -4806,6 +4811,7 @@ static int apple_sleep_s2idle_prepare_late(void)
+ 
+ 	s->s2idle_stages_done = 0;
+ 	s->s2idle_ps_lowered = 0;
++	s->s2idle_ps_extra_lowered = 0;
+ 	s->s2idle_aon_lowered = 0;
+ 	s->s2idle_aon_auto_set = 0;
+ 	s->s2idle_apcie_gp_set = false;
+@@ -4862,6 +4868,24 @@ static int apple_sleep_s2idle_prepare_late(void)
+ 		s->s2idle_stages_done |= SLEEP_S2IDLE_UNUSED_PS;
+ 	}
+ 
++	if (st & SLEEP_S2IDLE_EXTRA_PS) {
++		for (i = 0; i < soc->s2idle_ps_extra.count && i < SLEEP_S2IDLE_PS_EXTRA_MAX; i++) {
++			u32 off = soc->s2idle_ps_extra.offset[i];
++			u32 val;
++
++			if (sleep_ps_absent(s, false, off))
++				continue;
++			val = readl(s->ps + off);
++			if (!FIELD_GET(PS_ACTUAL, val))
++				continue;
++			s->s2idle_ps_extra_saved[i] = val;
++			sleep_ps_lower(s, off);
++			sleep_ps_wait_off(s, off);
++			s->s2idle_ps_extra_lowered |= BIT(i);
++		}
++		s->s2idle_stages_done |= SLEEP_S2IDLE_EXTRA_PS;
++	}
++
+ 	if ((st & SLEEP_S2IDLE_APCIE_GP_AUTO) && soc->ps.apcie_sys_gp &&
+ 	    !sleep_ps_absent(s, false, soc->ps.apcie_sys_gp)) {
+ 		void __iomem *reg = s->ps + soc->ps.apcie_sys_gp;
+@@ -4933,6 +4957,14 @@ static void apple_sleep_s2idle_restore_early(void)
+ 	}
+ 	s->s2idle_aon_lowered = 0;
+ 
++	for (i = soc->s2idle_ps_extra.count - 1; i >= 0; i--) {
++		if (i >= SLEEP_S2IDLE_PS_EXTRA_MAX || !(s->s2idle_ps_extra_lowered & BIT(i)))
++			continue;
++		sleep_ps_restore(s->ps + soc->s2idle_ps_extra.offset[i],
++				 s->s2idle_ps_extra_saved[i]);
++	}
++	s->s2idle_ps_extra_lowered = 0;
++
+ 	for (i = soc->s2idle_ps_off.count - 1; i >= 0; i--) {
+ 		if (i >= SLEEP_S2IDLE_PS_MAX || !(s->s2idle_ps_lowered & BIT(i)))
+ 			continue;
+@@ -5827,6 +5859,8 @@ static const u32 t8132_ps_aon_macos_on[] = {
+ /*
+  * Strictly non-wake T8132 power words opted into by t8132_s2idle_stages:
+  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
++ *  - s2idle_ps_extra (0x20): pms_c1ppt, soc_rc, i2c0/2/4, aes, spi0/1/3/4/5
++ *    (non-wake words observed left on in s2idle after a prior deep sleep)
+  *  - s2idle_aon_off: nub_spi0, nub_ocla (already lowered in ps_aon_macos_off)
+  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
+  */
+@@ -5834,6 +5868,10 @@ static const u32 t8132_s2idle_ps_off[] = {
+ 	0x278, 0x2e0, 0x3c0, 0x3c8, 0x4c0,
+ };
+ 
++static const u32 t8132_s2idle_ps_extra[] = {
++	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2e8, 0x2f0, 0x370, 0x388, 0x390, 0x3b8,
++};
++
+ static const u32 t8132_s2idle_aon_off[] = {
+ 	0x80, 0x88,
+ };
+@@ -5934,6 +5972,7 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
+ 	.ps_wake_order = SLEEP_WORDS(t8132_ps_wake_order),
+ 	.ps_aon_wake_order = SLEEP_WORDS(t8132_ps_aon_wake_order),
+ 	.s2idle_ps_off = SLEEP_WORDS(t8132_s2idle_ps_off),
++	.s2idle_ps_extra = SLEEP_WORDS(t8132_s2idle_ps_extra),
+ 	.s2idle_aon_off = SLEEP_WORDS(t8132_s2idle_aon_off),
+ 	.s2idle_aon_auto = SLEEP_WORDS(t8132_s2idle_aon_auto),
+ 	.stray = t8132_stray_words,
+diff --git a/drivers/usb/dwc3/dwc3-apple.c b/drivers/usb/dwc3/dwc3-apple.c
+index 4e0feac7c..6c84bbdd0 100644
+--- a/drivers/usb/dwc3/dwc3-apple.c
++++ b/drivers/usb/dwc3/dwc3-apple.c
+@@ -870,6 +870,11 @@ module_param(t8132_usb_gen2, bool, 0644);
+ MODULE_PARM_DESC(t8132_usb_gen2,
+ 		 "T8132: let a Type-C port's USB 3.1 controller run SuperSpeed Plus (USB 3.2 Gen 2, 10 Gb/s), as macOS's \"USB 3.1 Bus\" does; applies at the next cable (default on)");
+ 
++static bool s2idle_stop;
++module_param(s2idle_stop, bool, 0644);
++MODULE_PARM_DESC(s2idle_stop,
++		 "Stop non-wakeup USB controllers during s2idle so ATC power domains can power off (default: N)");
++
+ /*
+  * The T8132 ports' controllers are DWC_usb31 cores, and macOS names their buses "USB 3.1 Bus".
+  * The devicetree caps them at maximum-speed = "super-speed", for which dwc3_core_init() sets
+@@ -1109,6 +1114,37 @@ static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *appledwc)
+ 	return ports;
+ }
+ 
++/* Whether any USB device attached below this controller's root hub can wake the system. */
++static bool dwc3_apple_host_has_wake(struct dwc3_apple *appledwc)
++{
++	struct platform_device *xhci = appledwc->dwc.xhci;
++	struct usb_device *root, *child;
++	struct usb_hcd *hcd;
++	bool wake = false;
++	int port1;
++
++	lockdep_assert_held(&appledwc->lock);
++	if (!xhci)
++		return false;
++
++	device_lock(&xhci->dev);
++	hcd = xhci->dev.driver ? platform_get_drvdata(xhci) : NULL;
++	root = hcd ? hcd->self.root_hub : NULL;
++	if (root) {
++		usb_lock_device(root);
++		usb_hub_for_each_child(root, port1, child) {
++			if (dwc3_apple_can_wake(child)) {
++				wake = true;
++				break;
++			}
++		}
++		usb_unlock_device(root);
++	}
++	device_unlock(&xhci->dev);
++
++	return wake;
++}
++
+ /*
+  * Once after a sleep: if the hub isn't there, stop the host and start it again, with the
+  * hub's link down for a moment first, as unbinding and binding the driver does. This also
+@@ -1366,7 +1402,14 @@ static int dwc3_apple_pm_notify_locked(struct dwc3_apple *appledwc, unsigned lon
+ 			dev_err(dev, "refusing the sleep: the USB host is still unpowered\n");
+ 			return notifier_from_errno(-EIO);
+ 		}
+-		if (pm_suspend_default_s2idle() || appledwc->shutting_down) {
++		if (appledwc->shutting_down) {
++			*finish = in_place;
++			*kept = true;
++			break;
++		}
++		if (pm_suspend_default_s2idle() &&
++		    (!READ_ONCE(s2idle_stop) || appledwc->fixed_hub ||
++		     dwc3_apple_host_has_wake(appledwc))) {
+ 			*finish = in_place;
+ 			*kept = true;
+ 			break;
+-- 
+2.55.0
+

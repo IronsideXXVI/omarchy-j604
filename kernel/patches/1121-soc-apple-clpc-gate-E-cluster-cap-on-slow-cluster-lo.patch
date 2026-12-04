@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 11:19:17 -0600
+Subject: [PATCH] soc: apple: clpc: gate E-cluster cap on slow-cluster
+ load
+
+apple_clpc_e_cap() currently caps the slowest cluster to hw->e_cap_khz
+(2808 MHz on T8132 J604) whenever any faster cluster CPU is busy, even
+if only 2 or 3 of the 6 E-cores are active. On T8132, 2808 MHz and
+2892 MHz share the same 910 mV rail, and hardware only clamps the
+E-cluster to 2808 MHz under full 6-core load. Capping partially loaded
+mixed workloads (such as 6-thread inference running 4P+2E or 3P+3E) drops
+E-core frequency by 2.9% (-2.07 tok/s measured on J604) for no power
+gain.
+
+Require the slowest cluster to be near all-core saturation (at least
+online - 1 busy CPUs in the active evaluation window, or inside its
+all-core release hold) before applying e_cap_khz. This preserves the
+2808 MHz ceiling across brief single-core dips during sustained all-core
+workloads (such as 7-Zip mtall at 5-6 busy E-cores) while leaving
+partially loaded E-clusters at their full 2892 MHz top state.
+
+Add a KUnit test covering partial E-cluster load (2-4 of 6 cores),
+near-all-core load (5 of 6 cores), E-only load without busy P-cores,
+release hysteresis hold, instantaneous window-off mode, and single-CPU
+online guards.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/clpc.c | 129 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 124 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index 617361f9b..32d64dea2 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -336,7 +336,7 @@ MODULE_PARM_DESC(all_core_hold_ms,
+ static bool all_core_e_cap = true;
+ module_param(all_core_e_cap, bool, 0644);
+ MODULE_PARM_DESC(all_core_e_cap,
+-		 "Apply the machine table E-cluster cap while a faster cluster is busy (default: Y)");
++		 "Apply the machine table E-cluster cap while a faster cluster is busy and E-cluster is near all-core saturation (default: Y)");
+ 
+ static int sustained_power_mw = -1;
+ module_param(sustained_power_mw, int, 0644);
+@@ -1582,11 +1582,19 @@ static unsigned int apple_clpc_all_core_khz(struct apple_clpc *clpc,
+  * busy stays at hw->all_core_khz where the SoC has one, as macOS's clamp holds
+  * it, and has no ceiling otherwise.
+  */
+-/* e_cap_khz: the slowest cluster's ceiling while another cluster is busy */
++/*
++ * e_cap_khz: the slowest cluster's ceiling while another cluster is busy and
++ * the slowest cluster itself is near all-core saturation (at least online - 1
++ * CPUs busy, or still inside its all-core release hold). This bridges brief
++ * single-core dips during sustained all-core loads without capping a partially
++ * utilized E-cluster (such as 2-3 of 6 cores on T8132).
++ */
+ static void apple_clpc_e_cap(struct apple_clpc *clpc,
+ 			     struct cpufreq_policy **policy)
+ {
+ 	unsigned int cap = apple_clpc_effective_e_cap_khz(clpc->hw), i, slow = 0, khz;
++	struct apple_clpc_cluster *slow_cl;
++	unsigned int slow_busy;
+ 	bool busy = false;
+ 
+ 	if (!cap || clpc->nr_clusters < 2)
+@@ -1597,14 +1605,20 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
+ 		if (policy[i]->cpuinfo.max_freq < policy[slow]->cpuinfo.max_freq)
+ 			slow = i;
+ 	}
++	slow_cl = &clpc->clusters[slow];
++	if (slow_cl->online < 2)
++		return;
++	slow_busy = READ_ONCE(all_core_window) ? slow_cl->win_nbusy : slow_cl->nbusy;
++	if (!slow_cl->all_core_held && slow_busy < slow_cl->online - 1)
++		return;
+ 	for (i = 0; i < clpc->nr_clusters; i++)
+ 		if (i != slow && (clpc->clusters[i].nbusy || clpc->clusters[i].all_core_held))
+ 			busy = true;
+ 	khz = apple_clpc_step_khz(policy[slow], cap + 1, false);
+ 	if (!busy || khz > cap)
+ 		return;
+-	if (!clpc->clusters[slow].max_khz || khz < clpc->clusters[slow].max_khz)
+-		clpc->clusters[slow].max_khz = khz;
++	if (!slow_cl->max_khz || khz < slow_cl->max_khz)
++		slow_cl->max_khz = khz;
+ }
+ 
+ static void apple_clpc_low_power_limit(struct apple_clpc *clpc,
+@@ -3514,11 +3528,15 @@ static void apple_clpc_low_power_transition_test(struct kunit *test)
+ 	WRITE_ONCE(e_cap_khz, 0);
+ 	WRITE_ONCE(all_core_e_cap, true);
+ 
+-	/* Balanced with busy P-cluster: all-core, sustained power, and e_cap active. */
++	/* Balanced with busy P-cluster and near-all-core E-cluster: e_cap active. */
++	clpc->clusters[0].online = 4;
+ 	clpc->clusters[0].nbusy = 4;
+ 	clpc->clusters[0].all_core_held = true;
+ 	clpc->clusters[0].max_khz = 3936000;
+ 	clpc->clusters[0].power_khz = 3756000;
++	clpc->clusters[1].online = 6;
++	clpc->clusters[1].nbusy = 5;
++	clpc->clusters[1].win_nbusy = 5;
+ 	clpc->power_mw = 15800;
+ 	apple_clpc_e_cap(clpc, policies);
+ 	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2808000U);
+@@ -3587,6 +3605,106 @@ static void apple_clpc_low_power_transition_test(struct kunit *test)
+ 	WRITE_ONCE(all_core_e_cap, saved_all_core_e_cap);
+ }
+ 
++static void apple_clpc_e_cap_concurrency_test(struct kunit *test)
++{
++	struct cpufreq_frequency_table p_tbl[] = {
++		{ .frequency = 3936000 },
++		{ .frequency = 4464000 },
++		{ .frequency = CPUFREQ_TABLE_END },
++	};
++	struct cpufreq_frequency_table e_tbl[] = {
++		{ .frequency = 2496000 },
++		{ .frequency = 2808000 },
++		{ .frequency = 2892000 },
++		{ .frequency = CPUFREQ_TABLE_END },
++	};
++	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
++	struct cpufreq_policy *p_pol = kunit_kzalloc(test, sizeof(*p_pol), GFP_KERNEL);
++	struct cpufreq_policy *e_pol = kunit_kzalloc(test, sizeof(*e_pol), GFP_KERNEL);
++	struct cpufreq_policy *policies[APPLE_CLPC_MAX_CLUSTERS];
++	unsigned int saved_e_cap_khz = e_cap_khz;
++	bool saved_all_core_e_cap = all_core_e_cap;
++	bool saved_all_core_window = all_core_window;
++
++	KUNIT_ASSERT_NOT_NULL(test, clpc);
++	KUNIT_ASSERT_NOT_NULL(test, p_pol);
++	KUNIT_ASSERT_NOT_NULL(test, e_pol);
++
++	p_pol->freq_table = p_tbl;
++	p_pol->cpuinfo.max_freq = 4464000;
++	e_pol->freq_table = e_tbl;
++	e_pol->cpuinfo.max_freq = 2892000;
++	policies[0] = p_pol;
++	policies[1] = e_pol;
++
++	clpc->hw = &apple_clpc_hw_t8132_j604;
++	clpc->nr_clusters = 2;
++	clpc->clusters[0].online = 4;
++	clpc->clusters[1].online = 6;
++
++	WRITE_ONCE(e_cap_khz, 0);
++	WRITE_ONCE(all_core_e_cap, true);
++	WRITE_ONCE(all_core_window, true);
++
++	/* Partial E-cluster load (2-4 of 6 cores) with busy P stays uncapped. */
++	clpc->clusters[0].nbusy = 4;
++	clpc->clusters[0].all_core_held = true;
++	clpc->clusters[1].win_nbusy = 2;
++	clpc->clusters[1].nbusy = 2;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	clpc->clusters[1].win_nbusy = 3;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	clpc->clusters[1].win_nbusy = 4;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	/* Near all-core E-cluster load (5 of 6) with busy P engages 2808 MHz cap. */
++	clpc->clusters[1].win_nbusy = 5;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2808000U);
++
++	/* E-only load (no busy P-cluster) stays uncapped even at 5 of 6 E-cores. */
++	clpc->clusters[0].nbusy = 0;
++	clpc->clusters[0].all_core_held = false;
++	clpc->clusters[1].max_khz = 0;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	/* Release hysteresis hold on E-cluster bridges brief dips while P is busy. */
++	clpc->clusters[0].nbusy = 4;
++	clpc->clusters[1].win_nbusy = 2;
++	clpc->clusters[1].all_core_held = true;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2808000U);
++
++	/* With all_core_window=N, instantaneous nbusy gates the cap identically. */
++	WRITE_ONCE(all_core_window, false);
++	clpc->clusters[1].all_core_held = false;
++	clpc->clusters[1].max_khz = 0;
++	clpc->clusters[1].nbusy = 4;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	clpc->clusters[1].nbusy = 5;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2808000U);
++
++	/* online < 2 never underflows or caps. */
++	clpc->clusters[1].online = 1;
++	clpc->clusters[1].nbusy = 1;
++	clpc->clusters[1].max_khz = 0;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++
++	WRITE_ONCE(e_cap_khz, saved_e_cap_khz);
++	WRITE_ONCE(all_core_e_cap, saved_all_core_e_cap);
++	WRITE_ONCE(all_core_window, saved_all_core_window);
++}
++
+ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_all_core_window_test),
+ 	KUNIT_CASE(apple_clpc_sustained_power_test),
+@@ -3599,6 +3717,7 @@ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_absent_test),
+ 	KUNIT_CASE(apple_clpc_low_power_transition_test),
++	KUNIT_CASE(apple_clpc_e_cap_concurrency_test),
+ 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
+ 	KUNIT_CASE(apple_clpc_ane_states_test),
+ 	KUNIT_CASE(apple_clpc_ane_cluster_test),
+-- 
+2.55.0
+

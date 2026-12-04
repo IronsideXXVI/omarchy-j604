@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 09:34:47 -0600
+Subject: [PATCH] soc: apple: mcc: add opt-in T8132 s2idle SLC power-off
+
+On Apple T8132 (M4), apple_mcc_disable_t8132() flushes and powers off all
+four system-level cache (SLC) planes through the two multicast apertures
+(+0x1c1c00 = 0), and apple_mcc_enable_t8132() brings them back in under
+10 ms without requiring a firmware deep sleep. Currently
+apple_mcc_suspend_noirq() returns early if !pm_suspend_via_firmware(),
+leaving all four SLC planes powered and allocating throughout
+PM_SUSPEND_TO_IDLE.
+
+Add an opt-in t8132_s2idle_disable module parameter (0644, default N) so
+T8132 can flush and power off its SLC planes across s2idle and re-enable
+them on wake:
+
+- Run apple_mcc_disable_t8132() in apple_mcc_suspend_noirq() during
+  PM_SUSPEND_TO_IDLE when t8132_s2idle_disable is set and the cache is
+  enabled, while leaving t8132_dcs_pwr_gate active across s2idle.
+- Track s2idle disable separately from firmware deep sleep so
+  apple_mcc_resume_noirq() replays t8132_entry_replay before re-enabling
+  the SLC, preserves saved boot DCS_CTL/DRAMCFG words, and cleanly
+  re-syncs t8132_dcs_pwr_gate without corrupting boot baselines.
+- Add apple_mcc_test_t8132_s2idle_disable to the apple-mcc KUnit suite
+  covering default-off no-op, opt-in s2idle disable/replay/enable,
+  t8132_dcs_pwr_gate preservation and subsequent restore, and write-back
+  timeout refusal.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/mcc-test.c | 93 ++++++++++++++++++++++++++++++++++++
+ drivers/soc/apple/mcc.c      | 59 +++++++++++++++++------
+ 2 files changed, 137 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/soc/apple/mcc-test.c b/drivers/soc/apple/mcc-test.c
+index 0798f5368..3f5dbc23a 100644
+--- a/drivers/soc/apple/mcc-test.c
++++ b/drivers/soc/apple/mcc-test.c
+@@ -27,6 +27,8 @@ struct apple_mcc_test {
+ 	unsigned int replay_slot5_hits;
+ 	unsigned int t8132_enable_calls;
+ 	unsigned int t8132_enable_saw_replayed;
++	unsigned int t8132_disable_calls;
++	int t8132_disable_ret;
+ };
+ 
+ static void apple_mcc_test_replay_write(struct apple_mcc *mcc,
+@@ -61,6 +63,15 @@ static int apple_mcc_test_enable_t8132(struct apple_mcc *mcc)
+ 	return 0;
+ }
+ 
++static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct apple_mcc_test *ctx = test->priv;
++
++	ctx->t8132_disable_calls++;
++	return ctx->t8132_disable_ret;
++}
++
+ static u32 apple_mcc_test_dramcfg_read(struct apple_mcc *mcc, unsigned int ch)
+ {
+ 	struct kunit *test = kunit_get_current_test();
+@@ -445,6 +456,87 @@ static void apple_mcc_test_t8132_dcs_pwr_gate(struct kunit *test)
+ 	t8132_entry_replay = saved_replay;
+ }
+ 
++static void apple_mcc_test_t8132_s2idle_disable(struct kunit *test)
++{
++#ifdef CONFIG_SUSPEND
++	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
++	struct apple_mcc *mcc = &ctx->mcc;
++	bool saved_s2idle = t8132_s2idle_disable;
++	bool saved_pwr_gate = t8132_dcs_pwr_gate;
++	bool saved_replay = t8132_entry_replay;
++	suspend_state_t saved_target = pm_suspend_target_state;
++
++	dev_set_drvdata(mcc->dev, mcc);
++	kunit_activate_static_stub(test, apple_mcc_replay_write,
++				   apple_mcc_test_replay_write);
++	kunit_activate_static_stub(test, apple_mcc_enable_t8132,
++				   apple_mcc_test_enable_t8132);
++	kunit_activate_static_stub(test, apple_mcc_disable_t8132,
++				   apple_mcc_test_disable_t8132);
++
++	/* Default off: s2idle suspend_noirq leaves SLC running. */
++	KUNIT_EXPECT_FALSE(test, t8132_s2idle_disable);
++	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
++	mcc->enabled = true;
++	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 0U);
++	KUNIT_EXPECT_TRUE(test, mcc->enabled);
++	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
++
++	/* Opt-in s2idle with dcs_pwr_gate enabled keeps DCS gating & restores cleanly. */
++	t8132_dcs_pwr_gate = true;
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
++
++	t8132_s2idle_disable = true;
++	t8132_entry_replay = true;
++	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
++	KUNIT_EXPECT_FALSE(test, mcc->enabled);
++	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
++	KUNIT_EXPECT_TRUE(test, mcc->s2idle_disabled);
++	/* DCS power gating remained active across s2idle. */
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
++
++	/* Simulate channel 2 losing BIT(12) while channel 0 kept it. */
++	ctx->dcs_ctl_val[2] = 0x07070100U;
++	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes, 119U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_saw_replayed, 119U);
++	KUNIT_EXPECT_TRUE(test, mcc->enabled);
++	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
++	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0x55UL);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[2], 2U);
++
++	/* Turning dcs_pwr_gate off later still restores original boot value. */
++	t8132_dcs_pwr_gate = false;
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0UL);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07070100U);
++
++	/* Flush timeout refuses sleep and keeps mcc->enabled unchanged. */
++	ctx->t8132_disable_ret = -ETIMEDOUT;
++	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), -ETIMEDOUT);
++	KUNIT_EXPECT_TRUE(test, mcc->enabled);
++	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
++	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
++
++	pm_suspend_target_state = saved_target;
++	t8132_s2idle_disable = saved_s2idle;
++	t8132_dcs_pwr_gate = saved_pwr_gate;
++	t8132_entry_replay = saved_replay;
++#endif
++}
++
+ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_partial_enable),
+ 	KUNIT_CASE(apple_mcc_test_quiesce),
+@@ -455,6 +547,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_t8132_entry_replay),
+ 	KUNIT_CASE(apple_mcc_test_t8132_resume_entry_replay),
+ 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pwr_gate),
++	KUNIT_CASE(apple_mcc_test_t8132_s2idle_disable),
+ 	{}
+ };
+ 
+diff --git a/drivers/soc/apple/mcc.c b/drivers/soc/apple/mcc.c
+index f1a8ae9c9..9b3e7a37e 100644
+--- a/drivers/soc/apple/mcc.c
++++ b/drivers/soc/apple/mcc.c
+@@ -59,8 +59,9 @@ struct apple_mcc {
+ 	unsigned int nr_planes;
+ 	bool enabled;
+ 	bool retained;
+-	/* Turned off for a deep sleep, to be turned back on after it. */
++	/* Turned off for a sleep, to be turned back on after it. */
+ 	bool sleep_disabled;
++	bool s2idle_disabled;
+ 	void __iomem *dcs_regs[MCC_T8132_DCS_MAX_CH];
+ 	u32 dramcfg_boot[MCC_T8132_DCS_MAX_CH];
+ 	unsigned long dramcfg_saved;
+@@ -94,6 +95,9 @@ static int apple_mcc_disable_t8132(struct apple_mcc *mcc)
+ 	ktime_t start;
+ 	unsigned int p;
+ 
++#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_disable_t8132, mcc);
++#endif
+ 	start = ktime_get();
+ 	first = readl(mcc->planes[0] + 0x1c04);
+ 	writel(0, mcc->planes[0] + 0x1c1c00);
+@@ -585,12 +589,17 @@ static void apple_mcc_t8132_dcs_pwr_gate_sync_locked(struct apple_mcc *mcc)
+ 			set_bit(ch, &mcc->dcs_ctl_saved);
+ 		}
+ 		next = cur | MCC_T8132_DCS_CTL_PWR_GATE;
+-		if (!test_bit(ch, &mcc->dcs_ctl_active) && next != cur) {
+-			apple_mcc_dcs_ctl_writel(mcc, ch, next);
+-			set_bit(ch, &mcc->dcs_ctl_active);
+-			dev_info(mcc->dev,
+-				 "t8132: DCS ch %u DCS_CTL %#010x -> %#010x\n",
+-				 ch, cur, next);
++		if (!test_bit(ch, &mcc->dcs_ctl_active)) {
++			if (next != cur) {
++				apple_mcc_dcs_ctl_writel(mcc, ch, next);
++				set_bit(ch, &mcc->dcs_ctl_active);
++				dev_info(mcc->dev,
++					 "t8132: DCS ch %u DCS_CTL %#010x -> %#010x\n",
++					 ch, cur, next);
++			} else if (!(mcc->dcs_ctl_boot[ch] &
++				     MCC_T8132_DCS_CTL_PWR_GATE)) {
++				set_bit(ch, &mcc->dcs_ctl_active);
++			}
+ 		}
+ 	}
+ }
+@@ -737,27 +746,44 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
+ 	apple_mcc_quiesce(mcc);
+ }
+ 
++static bool t8132_s2idle_disable;
++module_param(t8132_s2idle_disable, bool, 0644);
++MODULE_PARM_DESC(t8132_s2idle_disable,
++		 "T8132: flush and power off SLC planes during s2idle (default: N)");
++
++static bool apple_mcc_t8132_s2idle_wanted(const struct apple_mcc *mcc)
++{
++	return mcc->retained && mcc->enabled &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	       READ_ONCE(t8132_s2idle_disable);
++}
++
+ /*
+  * A deep sleep takes the cache's power with the rest of the SoC: stop allocating and write it
+- * back first, as at shutdown, and allocate again after. Suspend-to-idle keeps it.
++ * back first, as at shutdown, and allocate again after. Suspend-to-idle keeps it unless
++ * t8132_s2idle_disable opts into flushing and powering off T8132's SLC planes.
+  */
+ static int apple_mcc_suspend_noirq(struct device *dev)
+ {
+ 	struct apple_mcc *mcc = dev_get_drvdata(dev);
++	bool via_fw = pm_suspend_via_firmware();
+ 	int ret;
+ 
+-	if (!pm_suspend_via_firmware())
++	if (!via_fw && !apple_mcc_t8132_s2idle_wanted(mcc))
+ 		return 0;
+ 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
+ 	if (mcc->retained) {
+-		mutex_lock(&apple_mcc_t8132_lock);
+-		apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
+-		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+-		mutex_unlock(&apple_mcc_t8132_lock);
++		if (via_fw) {
++			mutex_lock(&apple_mcc_t8132_lock);
++			apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
++			apple_mcc_t8132_dramcfg_restore_locked(mcc);
++			mutex_unlock(&apple_mcc_t8132_lock);
++		}
+ 		ret = apple_mcc_disable_t8132(mcc);
+ 		if (ret)
+ 			return ret;
+ 		mcc->sleep_disabled = mcc->enabled;
++		mcc->s2idle_disabled = !via_fw;
+ 		mcc->enabled = false;
+ 		return 0;
+ 	}
+@@ -772,9 +798,11 @@ static int apple_mcc_suspend_noirq(struct device *dev)
+ static int apple_mcc_resume_noirq(struct device *dev)
+ {
+ 	struct apple_mcc *mcc = dev_get_drvdata(dev);
++	bool was_s2idle = mcc->s2idle_disabled;
+ 	int ret;
+ 
+-	if (mcc->retained) {
++	mcc->s2idle_disabled = false;
++	if (mcc->retained && !was_s2idle) {
+ 		mutex_lock(&apple_mcc_t8132_lock);
+ 		mcc->dramcfg_active = 0;
+ 		mcc->dramcfg_saved = 0;
+@@ -793,7 +821,8 @@ static int apple_mcc_resume_noirq(struct device *dev)
+ 	if (mcc->retained && mcc->nr_planes == 2) {
+ 		mutex_lock(&apple_mcc_t8132_lock);
+ 		mcc->dcs_ctl_active = 0;
+-		mcc->dcs_ctl_saved = 0;
++		if (!was_s2idle)
++			mcc->dcs_ctl_saved = 0;
+ 		apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
+ 		mutex_unlock(&apple_mcc_t8132_lock);
+ 	}
+-- 
+2.55.0
+

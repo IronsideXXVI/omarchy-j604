@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 10:06:16 -0600
+Subject: [PATCH] soc: apple: clpc: clear cluster caps on profile change
+
+apple_clpc_profile_set() flips clpc->low_power without clearing the
+per-cluster ceilings (max_khz, power_khz, all_core_held) or the last
+cached package power reading (power_mw).
+
+When entering the low-power profile from balanced or performance while
+a P-cluster is busy, apple_clpc_e_cap() may have left the slow cluster
+capped below its low-power top frequency (for example 2808 MHz instead
+of 2892 MHz on J604) and all-core / sustained-power state may have left
+a fast cluster above low_power_khz (for example 3936 MHz instead of
+2088 MHz). Because apple_clpc_profile_limit() only initialized
+cl->max_khz when it was zero, those stale ceilings could latch for the
+entire low-power session whenever low_power_mw was zero or no power step
+triggered.
+
+Reset clusters[i].max_khz, clusters[i].power_khz,
+clusters[i].all_core_held, clpc->power_mw, and clpc->power_poll_next
+under sample_lock whenever clpc->low_power changes in
+apple_clpc_profile_set(). Also extract apple_clpc_low_power_limit() and
+defensively clamp cl->max_khz to cl->top_khz whenever !cl->max_khz,
+!clpc->hw->low_power_mw, or cl->max_khz > cl->top_khz.
+
+Add a KUnit test covering balanced-to-low-power transitions with active
+e_cap/all-core/sustained state, low_power_mw == 0 static top snapping,
+low_power_mw > 0 upper clamping and step-down preservation, and
+low-power exit / non-low-power profile switches.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/clpc.c | 163 ++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 153 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index 3f24cff2b..617361f9b 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -1607,6 +1607,22 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
+ 		clpc->clusters[slow].max_khz = khz;
+ }
+ 
++static void apple_clpc_low_power_limit(struct apple_clpc *clpc,
++				       struct apple_clpc_cluster *cl,
++				       struct cpufreq_policy *policy)
++{
++	/* The top: the first table frequency at or above hw->low_power_khz */
++	cl->top_khz = apple_clpc_step_khz(policy, clpc->low_power_khz - 1, true);
++	if (cl->top_khz < clpc->low_power_khz ||
++	    (clpc->hw->low_power_fast_only &&
++	     !apple_clpc_has_khz(policy, clpc->low_power_khz)))
++		cl->top_khz = policy->cpuinfo.max_freq;
++	cl->power_khz = 0;
++	if (!cl->max_khz || !clpc->hw->low_power_mw ||
++	    cl->max_khz > cl->top_khz)
++		cl->max_khz = cl->top_khz;
++}
++
+ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ {
+ 	bool low = READ_ONCE(clpc->low_power);
+@@ -1645,12 +1661,6 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ 		    freq_qos_add_request(&policy[i]->constraints, &cl->max_qos, FREQ_QOS_MAX,
+ 					 FREQ_QOS_MAX_DEFAULT_VALUE) < 0)
+ 			clpc->update_errors++;
+-		/* The top: the first table frequency at or above hw->low_power_khz */
+-		cl->top_khz = apple_clpc_step_khz(policy[i], clpc->low_power_khz - 1, true);
+-		if (cl->top_khz < clpc->low_power_khz ||
+-		    (clpc->hw->low_power_fast_only &&
+-		     !apple_clpc_has_khz(policy[i], clpc->low_power_khz)))
+-			cl->top_khz = policy[i]->cpuinfo.max_freq;
+ 		if (!low) {
+ 			unsigned int cap = READ_ONCE(idle_cap_pct);
+ 
+@@ -1659,9 +1669,7 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ 			if (!cl->max_khz && cap && cl->online && cl->busy < cap)
+ 				cl->max_khz = policy[i]->cpuinfo.min_freq;
+ 		} else {
+-			cl->power_khz = 0;
+-			if (!cl->max_khz)
+-				cl->max_khz = cl->top_khz;
++			apple_clpc_low_power_limit(clpc, cl, policy[i]);
+ 		}
+ 		if (!step)
+ 			continue;
+@@ -2284,10 +2292,21 @@ static int apple_clpc_profile_get(struct device *dev, enum platform_profile_opti
+ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_option profile)
+ {
+ 	struct apple_clpc *clpc = dev_get_drvdata(dev);
++	bool low = profile == PLATFORM_PROFILE_LOW_POWER;
++	unsigned int i;
+ 
+ 	mutex_lock(&clpc->sample_lock);
+ 	WRITE_ONCE(clpc->profile, profile);
+-	WRITE_ONCE(clpc->low_power, profile == PLATFORM_PROFILE_LOW_POWER);
++	if (low != clpc->low_power) {
++		WRITE_ONCE(clpc->low_power, low);
++		for (i = 0; i < clpc->nr_clusters; i++) {
++			clpc->clusters[i].max_khz = 0;
++			clpc->clusters[i].power_khz = 0;
++			clpc->clusters[i].all_core_held = false;
++		}
++		clpc->power_mw = -1;
++		clpc->power_poll_next = jiffies;
++	}
+ 	/* The next sample applies it. */
+ 	clpc->power_next = jiffies;
+ 	mutex_unlock(&clpc->sample_lock);
+@@ -3445,6 +3464,129 @@ static void apple_clpc_cpg_keepalive_absent_test(struct kunit *test)
+ 	apple_clpc_cpg_test_ctx = NULL;
+ }
+ 
++static void apple_clpc_low_power_transition_test(struct kunit *test)
++{
++	struct cpufreq_frequency_table p_tbl[] = {
++		{ .frequency = 1800000 },
++		{ .frequency = 2088000 },
++		{ .frequency = 3756000 },
++		{ .frequency = 3936000 },
++		{ .frequency = 4464000 },
++		{ .frequency = CPUFREQ_TABLE_END },
++	};
++	struct cpufreq_frequency_table e_tbl[] = {
++		{ .frequency = 2496000 },
++		{ .frequency = 2808000 },
++		{ .frequency = 2892000 },
++		{ .frequency = CPUFREQ_TABLE_END },
++	};
++	struct apple_clpc_hw budget_hw = apple_clpc_hw_t8132_j604;
++	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
++	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	struct cpufreq_policy *p_pol = kunit_kzalloc(test, sizeof(*p_pol), GFP_KERNEL);
++	struct cpufreq_policy *e_pol = kunit_kzalloc(test, sizeof(*e_pol), GFP_KERNEL);
++	struct cpufreq_policy *policies[APPLE_CLPC_MAX_CLUSTERS];
++	unsigned int saved_e_cap_khz = e_cap_khz;
++	bool saved_all_core_e_cap = all_core_e_cap;
++
++	KUNIT_ASSERT_NOT_NULL(test, clpc);
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	KUNIT_ASSERT_NOT_NULL(test, p_pol);
++	KUNIT_ASSERT_NOT_NULL(test, e_pol);
++
++	p_pol->freq_table = p_tbl;
++	p_pol->cpuinfo.min_freq = 1800000;
++	p_pol->cpuinfo.max_freq = 4464000;
++	e_pol->freq_table = e_tbl;
++	e_pol->cpuinfo.min_freq = 2496000;
++	e_pol->cpuinfo.max_freq = 2892000;
++	policies[0] = p_pol;
++	policies[1] = e_pol;
++
++	mutex_init(&clpc->sample_lock);
++	clpc->hw = &apple_clpc_hw_t8132_j604;
++	clpc->low_power_khz = apple_clpc_hw_t8132_j604.low_power_khz;
++	clpc->profile = PLATFORM_PROFILE_BALANCED;
++	clpc->nr_clusters = 2;
++	clpc->stopped = true;
++	dev_set_drvdata(dev, clpc);
++
++	WRITE_ONCE(e_cap_khz, 0);
++	WRITE_ONCE(all_core_e_cap, true);
++
++	/* Balanced with busy P-cluster: all-core, sustained power, and e_cap active. */
++	clpc->clusters[0].nbusy = 4;
++	clpc->clusters[0].all_core_held = true;
++	clpc->clusters[0].max_khz = 3936000;
++	clpc->clusters[0].power_khz = 3756000;
++	clpc->power_mw = 15800;
++	apple_clpc_e_cap(clpc, policies);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2808000U);
++
++	/* Entering low-power clears stale non-low-power caps and power reading. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_LOW_POWER), 0);
++	KUNIT_EXPECT_TRUE(test, clpc->low_power);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0U);
++	KUNIT_EXPECT_FALSE(test, clpc->clusters[0].all_core_held);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].power_khz, 0U);
++	KUNIT_EXPECT_FALSE(test, clpc->clusters[1].all_core_held);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
++
++	/* Next low-power sample deterministically sets P=2088 MHz and E=2892 MHz. */
++	apple_clpc_low_power_limit(clpc, &clpc->clusters[0], p_pol);
++	apple_clpc_low_power_limit(clpc, &clpc->clusters[1], e_pol);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].top_khz, 2088000U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2088000U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].top_khz, 2892000U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2892000U);
++
++	/* With low_power_mw == 0, even a stale lower cap snaps back to top_khz. */
++	clpc->clusters[1].max_khz = 2808000;
++	apple_clpc_low_power_limit(clpc, &clpc->clusters[1], e_pol);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 2892000U);
++
++	/* With low_power_mw > 0: clamp > top_khz, preserve stepped-down cap. */
++	budget_hw.low_power_mw = 15000;
++	clpc->hw = &budget_hw;
++	clpc->clusters[0].max_khz = 3936000;
++	apple_clpc_low_power_limit(clpc, &clpc->clusters[0], p_pol);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2088000U);
++
++	clpc->clusters[0].max_khz = 1800000;
++	clpc->power_mw = 15500;
++	apple_clpc_low_power_limit(clpc, &clpc->clusters[0], p_pol);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 1800000U);
++
++	/* Redundant low-power set does not reset active low-power stepping. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_LOW_POWER), 0);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 1800000U);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15500);
++
++	/* Leaving low-power resets ceilings and power reading. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_BALANCED), 0);
++	KUNIT_EXPECT_FALSE(test, clpc->low_power);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
++
++	/* Switching between non-low-power profiles preserves active caps. */
++	clpc->clusters[0].max_khz = 3936000;
++	clpc->clusters[0].power_khz = 3756000;
++	clpc->clusters[0].all_core_held = true;
++	clpc->power_mw = 15800;
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_PERFORMANCE), 0);
++	KUNIT_EXPECT_FALSE(test, clpc->low_power);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 3756000U);
++	KUNIT_EXPECT_TRUE(test, clpc->clusters[0].all_core_held);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15800);
++
++	WRITE_ONCE(e_cap_khz, saved_e_cap_khz);
++	WRITE_ONCE(all_core_e_cap, saved_all_core_e_cap);
++}
++
+ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_all_core_window_test),
+ 	KUNIT_CASE(apple_clpc_sustained_power_test),
+@@ -3456,6 +3598,7 @@ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_absent_test),
++	KUNIT_CASE(apple_clpc_low_power_transition_test),
+ 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
+ 	KUNIT_CASE(apple_clpc_ane_states_test),
+ 	KUNIT_CASE(apple_clpc_ane_cluster_test),
+-- 
+2.55.0
+
