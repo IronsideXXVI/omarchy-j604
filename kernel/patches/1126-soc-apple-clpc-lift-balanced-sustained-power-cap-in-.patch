@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 15:45:27 -0600
+Subject: [PATCH] soc: apple: clpc: lift balanced sustained power cap in
+ performance profile
+
+apple_clpc_profile_probe() advertises low-power, balanced, and performance
+platform profiles, but apple_clpc_profile_limit() currently checks only
+clpc->low_power and enforces hw->sustained_mw (15.5 W PHPC on T8132 J604)
+identically in balanced and performance modes.
+
+While the 15.5 W sustained package-power target matches macOS quiet
+balanced efficiency during long multi-core loads (such as 7-Zip mtall in
+balanced), enforcing it immediately in performance mode steps policy0 down
+from 3936 MHz to 3468-3300 MHz within seconds during high-bandwidth
+compute bursts (such as 4- and 6-thread llama.cpp inference at 21-24 W
+PHPC), causing monotonic per-rep slowdown and wide run-to-run variance.
+
+Scope the machine-table sustained_mw default to non-performance profiles
+so balanced keeps the 15.5 W ceiling while performance runs uncapped by
+the balanced efficiency target (retaining all_core_khz and e_cap_khz
+hardware-clamp matching, and still honoring an explicit positive
+sustained_power_mw override). Clear stale power_khz and cached SMC power
+on balanced <-> performance transitions so switching into performance
+releases any active sustained throttle immediately.
+
+Update existing KUnit assertions and add a performance-profile test
+covering balanced vs performance defaults, explicit 0/positive overrides,
+redundant profile writes, and balanced <-> performance state resets.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/clpc.c | 106 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 95 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index 32d64dea2..f7b1bdb58 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -341,7 +341,7 @@ MODULE_PARM_DESC(all_core_e_cap,
+ static int sustained_power_mw = -1;
+ module_param(sustained_power_mw, int, 0644);
+ MODULE_PARM_DESC(sustained_power_mw,
+-		 "Sustained all-core PHPC package power target in mW (-1 = machine table, 0 = off)");
++		 "Sustained all-core PHPC package power target in mW (-1 = machine table in balanced, 0 = off)");
+ 
+ /*
+  * Override on-time idle sampling at runtime (-1 = machine table, 0 = deferrable,
+@@ -1498,13 +1498,16 @@ static unsigned int apple_clpc_effective_e_cap_khz(const struct apple_clpc_hw *h
+ 	return READ_ONCE(all_core_e_cap) ? hw->e_cap_khz : 0;
+ }
+ 
+-static unsigned int apple_clpc_effective_sustained_mw(const struct apple_clpc_hw *hw)
++static unsigned int apple_clpc_effective_sustained_mw(const struct apple_clpc_hw *hw,
++						      enum platform_profile_option profile)
+ {
+ 	int mw = READ_ONCE(sustained_power_mw);
+ 
+-	if (mw < 0)
+-		return hw->sustained_mw;
+-	return (unsigned int)mw;
++	if (mw >= 0)
++		return (unsigned int)mw;
++	if (profile == PLATFORM_PROFILE_PERFORMANCE)
++		return 0;
++	return hw->sustained_mw;
+ }
+ 
+ static unsigned int apple_clpc_sustained_poll_ms(int power_mw,
+@@ -1639,11 +1642,12 @@ static void apple_clpc_low_power_limit(struct apple_clpc *clpc,
+ 
+ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
+ {
++	enum platform_profile_option profile = READ_ONCE(clpc->profile);
+ 	bool low = READ_ONCE(clpc->low_power);
+ 	struct cpufreq_policy *policy[APPLE_CLPC_MAX_CLUSTERS] = {};
+ 	unsigned int all_core[APPLE_CLPC_MAX_CLUSTERS] = {};
+ 	unsigned int i, khz, pick_khz = 0, slow = 0;
+-	unsigned int sustained_mw = apple_clpc_effective_sustained_mw(clpc->hw);
++	unsigned int sustained_mw = apple_clpc_effective_sustained_mw(clpc->hw, profile);
+ 	unsigned long now = jiffies;
+ 	bool have_slow = false, any_sustained = false;
+ 	int mw, step = 0, s_step = 0, pick = -1;
+@@ -2306,10 +2310,12 @@ static int apple_clpc_profile_get(struct device *dev, enum platform_profile_opti
+ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_option profile)
+ {
+ 	struct apple_clpc *clpc = dev_get_drvdata(dev);
++	enum platform_profile_option prev;
+ 	bool low = profile == PLATFORM_PROFILE_LOW_POWER;
+ 	unsigned int i;
+ 
+ 	mutex_lock(&clpc->sample_lock);
++	prev = clpc->profile;
+ 	WRITE_ONCE(clpc->profile, profile);
+ 	if (low != clpc->low_power) {
+ 		WRITE_ONCE(clpc->low_power, low);
+@@ -2320,6 +2326,11 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
+ 		}
+ 		clpc->power_mw = -1;
+ 		clpc->power_poll_next = jiffies;
++	} else if (profile != prev) {
++		for (i = 0; i < clpc->nr_clusters; i++)
++			clpc->clusters[i].power_khz = 0;
++		clpc->power_mw = -1;
++		clpc->power_poll_next = jiffies;
+ 	}
+ 	/* The next sample applies it. */
+ 	clpc->power_next = jiffies;
+@@ -3175,9 +3186,19 @@ static void apple_clpc_j604_power_defaults_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8132_j604.sustained_mw, 15500U);
+ 	KUNIT_EXPECT_STREQ(test, apple_clpc_hw_t8132_j604.smc_compat, "apple,t8132-smc");
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_effective_e_cap_khz(&apple_clpc_hw_t8132_j604), 2808000U);
+-	KUNIT_EXPECT_EQ(test, apple_clpc_effective_sustained_mw(&apple_clpc_hw_t8132_j604), 15500U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(&apple_clpc_hw_t8132_j604,
++							  PLATFORM_PROFILE_BALANCED),
++			15500U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(&apple_clpc_hw_t8132_j604,
++							  PLATFORM_PROFILE_PERFORMANCE),
++			0U);
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_effective_e_cap_khz(&apple_clpc_hw_t8132), 0U);
+-	KUNIT_EXPECT_EQ(test, apple_clpc_effective_sustained_mw(&apple_clpc_hw_t8132), 0U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(&apple_clpc_hw_t8132,
++							  PLATFORM_PROFILE_BALANCED),
++			0U);
+ }
+ 
+ static void apple_clpc_j604_idle_on_time_test(struct kunit *test)
+@@ -3589,7 +3610,10 @@ static void apple_clpc_low_power_transition_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0U);
+ 	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+ 
+-	/* Switching between non-low-power profiles preserves active caps. */
++	/*
++	 * Switching balanced -> performance clears sustained-power throttling
++	 * and cached SMC power while preserving all-core window state.
++	 */
+ 	clpc->clusters[0].max_khz = 3936000;
+ 	clpc->clusters[0].power_khz = 3756000;
+ 	clpc->clusters[0].all_core_held = true;
+@@ -3597,14 +3621,73 @@ static void apple_clpc_low_power_transition_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+ 	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+ 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000U);
+-	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 3756000U);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0U);
+ 	KUNIT_EXPECT_TRUE(test, clpc->clusters[0].all_core_held);
+-	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15800);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+ 
+ 	WRITE_ONCE(e_cap_khz, saved_e_cap_khz);
+ 	WRITE_ONCE(all_core_e_cap, saved_all_core_e_cap);
+ }
+ 
++static void apple_clpc_performance_profile_test(struct kunit *test)
++{
++	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
++	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
++	int saved_sustained = sustained_power_mw;
++
++	KUNIT_ASSERT_NOT_NULL(test, dev);
++	KUNIT_ASSERT_NOT_NULL(test, clpc);
++
++	mutex_init(&clpc->sample_lock);
++	clpc->hw = &apple_clpc_hw_t8132_j604;
++	clpc->profile = PLATFORM_PROFILE_BALANCED;
++	clpc->nr_clusters = 2;
++	clpc->stopped = true;
++	dev_set_drvdata(dev, clpc);
++
++	/* Machine table default (-1): active in balanced, lifted in performance. */
++	WRITE_ONCE(sustained_power_mw, -1);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_BALANCED),
++			15500U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_PERFORMANCE),
++			0U);
++
++	/* Explicit 0 disables in both; positive override applies in both. */
++	WRITE_ONCE(sustained_power_mw, 0);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_BALANCED),
++			0U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_PERFORMANCE),
++			0U);
++
++	WRITE_ONCE(sustained_power_mw, 18000);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_BALANCED),
++			18000U);
++	KUNIT_EXPECT_EQ(test,
++			apple_clpc_effective_sustained_mw(clpc->hw, PLATFORM_PROFILE_PERFORMANCE),
++			18000U);
++
++	/* Redundant performance set does not disturb active state. */
++	WRITE_ONCE(sustained_power_mw, -1);
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_PERFORMANCE), 0);
++	clpc->clusters[0].power_khz = 3624000;
++	clpc->power_mw = 19000;
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_PERFORMANCE), 0);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 3624000U);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, 19000);
++
++	/* Switching performance -> balanced resets power_khz and cached power_mw. */
++	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(dev, PLATFORM_PROFILE_BALANCED), 0);
++	KUNIT_EXPECT_EQ(test, clpc->clusters[0].power_khz, 0U);
++	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
++
++	WRITE_ONCE(sustained_power_mw, saved_sustained);
++}
++
+ static void apple_clpc_e_cap_concurrency_test(struct kunit *test)
+ {
+ 	struct cpufreq_frequency_table p_tbl[] = {
+@@ -3717,6 +3800,7 @@ static struct kunit_case apple_clpc_cases[] = {
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
+ 	KUNIT_CASE(apple_clpc_cpg_keepalive_absent_test),
+ 	KUNIT_CASE(apple_clpc_low_power_transition_test),
++	KUNIT_CASE(apple_clpc_performance_profile_test),
+ 	KUNIT_CASE(apple_clpc_e_cap_concurrency_test),
+ 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
+ 	KUNIT_CASE(apple_clpc_ane_states_test),
+-- 
+2.55.0
+

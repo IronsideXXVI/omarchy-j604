@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1704` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1705` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1704` (`3d8203582e31`, tree `aee7f189da32`), the carried kernel series is 1,122 patches (`0001`–`1122`: adding T8132 `DCS_CTL` dynamic power gating default-ON, opt-in s2idle SLC/NVMe-SHN/USB-ATC/PMGR gating, CLPC profile-change cap reset and slow-cluster concurrency gating, and T8132 `soc-tvm` default-ON in `1116`–`1122`).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1705` (`c624131dc661`, tree `ac63e735d830`), the carried kernel series is 1,130 patches (`0001`–`1130`: adding G16 default RT poller and selective multi-queue compute `job_ahead=2`, CLPC performance-profile sustained-cap lift, default T8132 s2idle SLC/USB gating, opt-in s2idle ANS/APCIe power-off, and AOP per-endpoint EPIC serialization plus `aop_spkr` timeout cascade protection in `1123`–`1130`).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1152 |
+| Dylan Ironside | 1160 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |

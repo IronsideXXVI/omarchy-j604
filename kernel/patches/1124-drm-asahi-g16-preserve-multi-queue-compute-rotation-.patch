@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 15:10:48 -0600
+Subject: [PATCH] drm/asahi: g16: preserve multi-queue compute rotation
+ under job_ahead
+
+When g16_job_ahead or g16_same_queue_nowait is enabled,
+compute_queue_for() previously set cqueue::State::queue_order
+unconditionally and cqueue::place() pinned every compute command to
+queue 0 regardless of whether the command actually depended on an
+in-flight predecessor. With g16_compute_queues=2 this serialized
+independent multi-command compute streams (such as compute.heavy at
+depth 64) onto queue 0 and regressed throughput by ~2%.
+
+Apply queue-order pinning selectively only when a command has an unmet
+same-queue wait (!waits_retired) and every running compute flight of
+its logical queue sits on one registered firmware queue
+(cqueue::single_queue):
+
+- Independent commands (waits_retired == true) keep rotating across all
+  registered compute queues (or keeping their queue per g16_cq_split_us),
+  preserving 2-queue parallelism.
+- Idle engine placement continues registering unregistered compute queues
+  even when queue_order is enabled.
+- Dependent commands (!waits_retired) follow their logical queue's
+  running predecessors onto whichever single registered firmware queue
+  they occupy (queue 0 or queue 1), eliminating mid-chain host-wait
+  bubbles without stalling when a chain starts on queue 1.
+- If a logical queue has running compute flights spread across more than
+  one firmware queue, dependent commands return Place::Wait until all
+  remaining in-flight predecessors sit on a single queue or retire,
+  preserving strict barrier and historical-prior ordering.
+- Gate queue_order on job_ahead() >= 2 || same_queue_nowait() to match
+  Job::check_command_dependencies() and count cq.kept only on
+  independent placements.
+
+Leave g16_job_ahead and g16_same_queue_nowait defaults at 0 until
+verified on hardware.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/asahi/g16/cqueue.rs | 138 ++++++++++++++++++++++------
+ drivers/gpu/drm/asahi/g16/engine.rs |  17 ++--
+ 2 files changed, 119 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16/cqueue.rs b/drivers/gpu/drm/asahi/g16/cqueue.rs
+index b3f20e100..d26d7a73e 100644
+--- a/drivers/gpu/drm/asahi/g16/cqueue.rs
++++ b/drivers/gpu/drm/asahi/g16/cqueue.rs
+@@ -98,11 +98,13 @@ pub(crate) struct State<'a> {
+     pub(crate) registered: &'a [bool],
+     /// Some flight is running: the command would go behind it.
+     pub(crate) ahead: bool,
+-    /// `g16_job_ahead` or `g16_same_queue_nowait` is on: a command may rely on the order of
+-    /// its queue instead of a retirement, so every command uses queue 0.
++    /// `g16_job_ahead` >= 2 or `g16_same_queue_nowait` is on: a command whose own-queue wait is
++    /// not yet retired may follow its running predecessors on their firmware queue instead of
++    /// waiting for retirement.
+     pub(crate) queue_order: bool,
+-    /// Some running compute flight is on a queue other than 0.
+-    pub(crate) running_off_zero: bool,
++    /// When every running compute flight that this command may depend on sits on one firmware
++    /// queue `q`, `Some(q)`; `None` when none is running or running flights span multiple queues.
++    pub(crate) dep_queue: Option<usize>,
+     /// Every barrier, historical prior and in-fence of the command has retired.
+     pub(crate) waits_retired: bool,
+     /// `g16_cq_split_us`: the queue this command's client keeps because its recent compute
+@@ -194,19 +196,19 @@ pub(crate) fn keeps_queue(split: u32, recent: u32) -> bool {
+     split != 0 && (recent == SPAN_UNKNOWN || recent < split)
+ }
+ 
++/// The sole firmware compute queue among `queues`: `Some(q)` when non-empty and every item
++/// equals `q`, `None` when empty or when items span more than one queue.
++pub(crate) fn single_queue(mut queues: impl Iterator<Item = usize>) -> Option<usize> {
++    let first = queues.next()?;
++    queues.all(|q| q == first).then_some(first)
++}
++
+ /// The queue for the next compute command. With one queue always queue 0, as before.
+ pub(crate) fn place(s: &State<'_>) -> Place {
+     let n = s.queues.clamp(1, QUEUES_MAX).min(s.registered.len());
+     if n <= 1 {
+         return Place::Queue(0);
+     }
+-    if s.queue_order {
+-        return if s.ahead && s.running_off_zero {
+-            Place::Wait
+-        } else {
+-            Place::Queue(0)
+-        };
+-    }
+     let keep = s.keep.filter(|&k| k < n && s.registered[k]);
+     if !s.ahead {
+         // Nothing runs: a queue is registered on an idle engine, as queue 0 always was.
+@@ -219,8 +221,14 @@ pub(crate) fn place(s: &State<'_>) -> Place {
+         return Place::Queue((s.last + 1) % n);
+     }
+     if !s.waits_retired {
+-        // It names a running command. Not reached while queue_order is off: a command goes
+-        // behind running flights only once everything it names has retired.
++        // It names a running same-queue command. With `g16_job_ahead` >= 2 or
++        // `g16_same_queue_nowait`, queue order satisfies the wait only when every running
++        // compute flight it may depend on sits on one registered queue.
++        if s.queue_order {
++            if let Some(q) = s.dep_queue.filter(|&q| q < n && s.registered[q]) {
++                return Place::Queue(q);
++            }
++        }
+         return Place::Wait;
+     }
+     // `g16_cq_split_us`: a short client stays behind its own previous command, as on one queue.
+@@ -421,7 +429,7 @@ mod tests {
+             registered,
+             ahead,
+             queue_order: false,
+-            running_off_zero: false,
++            dep_queue: None,
+             waits_retired: true,
+             keep: None,
+         }
+@@ -511,7 +519,7 @@ mod tests {
+         s.waits_retired = false;
+         assert_eq!(place(&s), Place::Wait);
+         s.queue_order = true;
+-        s.running_off_zero = false;
++        s.dep_queue = Some(0);
+         assert_eq!(place(&s), Place::Queue(0));
+         // A kept queue that is not registered (or out of range) falls back to rotation.
+         let mut s = st(2, 0, &[true, false], true);
+@@ -529,14 +537,16 @@ mod tests {
+             for last in 0..queues {
+                 for bits in 0..(1u32 << queues) {
+                     let reg: Vec<bool> = (0..queues).map(|q| bits & (1 << q) != 0).collect();
+-                    for flags in 0..16u32 {
+-                        let mut s = st(queues, last, &reg, flags & 1 != 0);
+-                        s.queue_order = flags & 2 != 0;
+-                        s.running_off_zero = flags & 4 != 0;
+-                        s.waits_retired = flags & 8 != 0;
+-                        let mut k = s;
+-                        k.keep = keeps_queue(0, SPAN_UNKNOWN).then_some(0);
+-                        assert_eq!(place(&s), place(&k));
++                    for flags in 0..8u32 {
++                        for dep in [None, Some(0), Some(1), Some(queues)] {
++                            let mut s = st(queues, last, &reg, flags & 1 != 0);
++                            s.queue_order = flags & 2 != 0;
++                            s.waits_retired = flags & 4 != 0;
++                            s.dep_queue = dep;
++                            let mut k = s;
++                            k.keep = keeps_queue(0, SPAN_UNKNOWN).then_some(0);
++                            assert_eq!(place(&s), place(&k));
++                        }
+                     }
+                 }
+             }
+@@ -578,7 +588,7 @@ mod tests {
+             assert_eq!(place(&s), Place::Queue(0));
+             s.waits_retired = false;
+             s.queue_order = true;
+-            s.running_off_zero = true;
++            s.dep_queue = Some(1);
+             assert_eq!(place(&s), Place::Queue(0));
+         }
+     }
+@@ -683,15 +693,85 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn queue_order_modes_keep_queue_zero() {
++    fn single_queue_detects_sole_queue() {
++        assert_eq!(single_queue(core::iter::empty()), None);
++        assert_eq!(single_queue([0].into_iter()), Some(0));
++        assert_eq!(single_queue([1, 1, 1].into_iter()), Some(1));
++        assert_eq!(single_queue([0, 1].into_iter()), None);
++        assert_eq!(single_queue([1, 0, 1].into_iter()), None);
++    }
++
++    #[test]
++    fn selective_queue_order_pins_dependent_and_rotates_independent() {
+         let r = [true; 2];
++
++        // Idle registration still happens even with queue_order enabled.
++        let mut reg = st(2, 0, &[true, false], false);
++        reg.queue_order = true;
++        assert_eq!(place(&reg), Place::Queue(1));
++
++        // Independent commands (waits_retired = true) keep rotating across queues.
++        let mut last = 0;
++        let mut independent = Vec::new();
++        for _ in 0..8 {
++            let mut s = st(2, last, &r, true);
++            s.queue_order = true;
++            s.dep_queue = Some(last);
++            let Place::Queue(q) = place(&s) else {
++                panic!("independent command waited under queue_order");
++            };
++            independent.push(q);
++            last = q;
++        }
++        assert_eq!(independent, [1, 0, 1, 0, 1, 0, 1, 0]);
++
++        // A dependent chain (waits_retired = false) stays pinned on whichever single queue its
++        // running predecessor occupies, whether queue 0 or queue 1.
++        for start_q in [0usize, 1usize] {
++            let mut running = vec![start_q];
++            let mut last_q = start_q;
++            for _ in 0..7 {
++                let mut s = st(2, last_q, &r, true);
++                s.queue_order = true;
++                s.waits_retired = false;
++                s.dep_queue = single_queue(running.iter().copied());
++                assert_eq!(place(&s), Place::Queue(start_q));
++                running.push(start_q);
++                last_q = start_q;
++            }
++        }
++
++        // Dependent command whose logical queue has running work on both queues must wait until
++        // only one queue remains (or all waits retire).
+         let mut s = st(2, 1, &r, true);
+         s.queue_order = true;
+-        assert_eq!(place(&s), Place::Queue(0));
+-        s.running_off_zero = true;
++        s.waits_retired = false;
++        s.dep_queue = single_queue([0, 1].into_iter());
+         assert_eq!(place(&s), Place::Wait);
+-        s.ahead = false;
+-        assert_eq!(place(&s), Place::Queue(0));
++        // Once the queue-0 flight retires, only queue 1 remains running and the command follows.
++        s.dep_queue = single_queue([1].into_iter());
++        assert_eq!(place(&s), Place::Queue(1));
++
++        // An unregistered or out-of-range dep_queue never bypasses the wait.
++        let mut u = st(2, 0, &[true, false], true);
++        u.queue_order = true;
++        u.waits_retired = false;
++        u.dep_queue = Some(1);
++        assert_eq!(place(&u), Place::Wait);
++        u.dep_queue = Some(2);
++        assert_eq!(place(&u), Place::Wait);
++        u.dep_queue = None;
++        assert_eq!(place(&u), Place::Wait);
++
++        // g16_cq_split_us keep still applies to short independent commands under queue_order.
++        let mut k = st(2, 0, &r, true);
++        k.queue_order = true;
++        k.keep = Some(0);
++        assert_eq!(place(&k), Place::Queue(0));
++        // But keep never overrides a dependent command's dep_queue.
++        k.waits_retired = false;
++        k.dep_queue = Some(1);
++        assert_eq!(place(&k), Place::Queue(1));
+     }
+ 
+     // Retirement model: commands 1..=N rotate over two queues, each numbered by its own
+diff --git a/drivers/gpu/drm/asahi/g16/engine.rs b/drivers/gpu/drm/asahi/g16/engine.rs
+index c209c9248..683b8d575 100644
+--- a/drivers/gpu/drm/asahi/g16/engine.rs
++++ b/drivers/gpu/drm/asahi/g16/engine.rs
+@@ -2061,17 +2061,20 @@ impl Firmware {
+         for (q, r) in registered.iter_mut().enumerate() {
+             *r = self.engine.c_registered(q);
+         }
++        let dep_queue = cqueue::single_queue(
++            self.engine
++                .flights
++                .iter()
++                .filter(|f| f.computes != 0 && Arc::ptr_eq(&f.job.queue, &job.queue))
++                .map(|f| f.cq),
++        );
+         let state = cqueue::State {
+             queues: n,
+             last: self.engine.cq.last,
+             registered: &registered[..n],
+             ahead,
+-            queue_order: params::job_ahead() != 0 || params::same_queue_nowait(),
+-            running_off_zero: self
+-                .engine
+-                .flights
+-                .iter()
+-                .any(|f| f.computes != 0 && f.cq != 0),
++            queue_order: params::job_ahead() >= 2 || params::same_queue_nowait(),
++            dep_queue,
+             waits_retired: job.waits_retired(index),
+             keep: None,
+         };
+@@ -2095,7 +2098,7 @@ impl Firmware {
+         let rotate = (self.engine.cq.last + 1) % n;
+         match cqueue::place(&state) {
+             cqueue::Place::Queue(q) => {
+-                if state.keep.is_some() && state.ahead && q != rotate {
++                if state.keep.is_some() && state.ahead && state.waits_retired && q != rotate {
+                     self.engine.cq.kept += 1;
+                 }
+                 Ok(q)
+-- 
+2.55.0
+

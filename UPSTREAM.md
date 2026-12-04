@@ -1,12 +1,12 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-04** from GitHub (`72` merged — `69` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `75` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-04** from GitHub (`75` merged — `72` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `73` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-04)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 47 | 22 | 7 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 50 | 20 | 7 |
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 11 | 5 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
@@ -18,14 +18,17 @@ Last synced **2026-12-04** from GitHub (`72` merged — `69` across `aurora-sili
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **72** | **53** | **22** |
+| **Total** | **75** | **51** | **22** |
 
-## Merged upstream (72)
+## Merged upstream (75)
 
 | Pull Request | Opened | Updated | Title |
 | --- | --- | --- | --- |
+| [aurora-silicon/linux#4356](https://github.com/aurora-silicon/linux/pull/4356) | 2026-12-04 | 2026-12-04 | soc: apple: clpc: reset cluster ceilings and power reading on low-power toggle |
+| [aurora-silicon/linux#4351](https://github.com/aurora-silicon/linux/pull/4351) | 2026-12-04 | 2026-12-04 | soc: apple: mcc: enable T8132 DCS dynamic power gating |
 | [aurora-silicon/linux#4266](https://github.com/aurora-silicon/linux/pull/4266) | 2026-12-04 | 2026-12-04 | wifi: brcmfmac: pcie: cold-reprobe on s2idle_d0 resume when radio lost power |
 | [aurora-silicon/linux#4219](https://github.com/aurora-silicon/linux/pull/4219) | 2026-12-03 | 2026-12-04 | Bluetooth: hci_bcm4377: guard resume BAR accesses against absent or unconfigured PCIe device |
+| [aurora-silicon/linux#4212](https://github.com/aurora-silicon/linux/pull/4212) | 2026-12-03 | 2026-12-04 | mm/page-writeback: speed up cold upward bandwidth ramp and guard idle collapse |
 | [aurora-silicon/linux#4211](https://github.com/aurora-silicon/linux/pull/4211) | 2026-12-03 | 2026-12-04 | media: apple-prores: skip error-detail MMIO reads on normal IRQ completion |
 | [aurora-silicon/linux#4194](https://github.com/aurora-silicon/linux/pull/4194) | 2026-12-03 | 2026-12-03 | drm/asahi: g16: provide syncobj wait hint on GPU-bound streams |
 | [aurora-silicon/linux#4172](https://github.com/aurora-silicon/linux/pull/4172) | 2026-12-03 | 2026-12-03 | power: supply: macsmc-power: use CHIE=0x08 for force-discharge when available |
@@ -63,7 +66,7 @@ Last synced **2026-12-04** from GitHub (`72` merged — `69` across `aurora-sili
 | [aurora-silicon/linux#1927](https://github.com/aurora-silicon/linux/pull/1927) | 2026-11-14 | 2026-11-15 | iommu: apple-dart: leave a powered-down DCP DART alone in its IRQ handler |
 | [aurora-silicon/linux#1924](https://github.com/aurora-silicon/linux/pull/1924) | 2026-11-14 | 2026-11-21 | iio: aop_motion: run the reports only while someone reads them |
 | [aurora-silicon/linux#1919](https://github.com/aurora-silicon/linux/pull/1919) | 2026-11-14 | 2026-11-21 | leds: pwm: optional duty cycle range; J604 keyboard light on macOS's scale |
-| [aurora-silicon/linux#1918](https://github.com/aurora-silicon/linux/pull/1918) | 2026-11-14 | 2026-11-27 | media: apple: isp: leave the coprocessor control word at power-down |
+| [aurora-silicon/linux#1918](https://github.com/aurora-silicon/linux/pull/1918) | 2026-11-14 | 2026-11-21 | media: apple: isp: leave the coprocessor control word at power-down |
 | [aurora-silicon/linux#1917](https://github.com/aurora-silicon/linux/pull/1917) | 2026-11-14 | 2026-11-21 | t8132: Wi-Fi follows the regulatory country (trivial ccode map) and brcmfmac says which country it runs |
 | [aurora-silicon/linux#1895](https://github.com/aurora-silicon/linux/pull/1895) | 2026-11-14 | 2026-11-21 | ASoC: cs42l84: ring-sense plug detection for the J604 |
 | [aurora-silicon/linux#1886](https://github.com/aurora-silicon/linux/pull/1886) | 2026-11-14 | 2026-11-14 | arm64: dts: apple: t8132-j604: describe the trackpad actuator |
@@ -97,12 +100,11 @@ Last synced **2026-12-04** from GitHub (`72` merged — `69` across `aurora-sili
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (75: 53 ready, 22 draft)
+## Open upstream (73: 51 ready, 22 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
-| [aurora-silicon/linux#4356](https://github.com/aurora-silicon/linux/pull/4356) | ready | 2026-12-04 | 2026-12-04 | soc: apple: clpc: reset cluster ceilings and power reading on low-power toggle |
-| [aurora-silicon/linux#4351](https://github.com/aurora-silicon/linux/pull/4351) | ready | 2026-12-04 | 2026-12-04 | soc: apple: mcc: enable T8132 DCS dynamic power gating |
+| [aurora-silicon/linux#4380](https://github.com/aurora-silicon/linux/pull/4380) | ready | 2026-12-04 | 2026-12-04 | soc/ASoC: apple: aop: serialize EPIC calls per endpoint and avoid cascading spkr timeouts |
 | [aurora-silicon/linux#4325](https://github.com/aurora-silicon/linux/pull/4325) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple-pmc: track active display domains in T8132 DVMR registers |
 | [aurora-silicon/linux#4308](https://github.com/aurora-silicon/linux/pull/4308) | ready | 2026-12-04 | 2026-12-04 | pmdomain: apple: gfx-tvm: enable T8132 DCS and display TVM domains |
 | [aurora-silicon/linux#4307](https://github.com/aurora-silicon/linux/pull/4307) | ready | 2026-12-04 | 2026-12-04 | soc: apple: clpc: toggle T8132 CPM CPG keep-alive with DCS floor |
@@ -114,7 +116,6 @@ Last synced **2026-12-04** from GitHub (`72` merged — `69` across `aurora-sili
 | [aurora-silicon/linux#4263](https://github.com/aurora-silicon/linux/pull/4263) | ready | 2026-12-04 | 2026-12-04 | soc/ASoC: apple: aop: stop AFK endpoints and quiesce audio during s2idle |
 | [aurora-silicon/linux#4262](https://github.com/aurora-silicon/linux/pull/4262) | ready | 2026-12-04 | 2026-12-04 | ASoC: cs42l84: hold codec in reset across suspend-to-idle |
 | [aurora-silicon/linux#4220](https://github.com/aurora-silicon/linux/pull/4220) | ready | 2026-12-03 | 2026-12-04 | iommu/apple-dart: restore CIO clock protection state on wake |
-| [aurora-silicon/linux#4212](https://github.com/aurora-silicon/linux/pull/4212) | ready | 2026-12-03 | 2026-12-04 | mm/page-writeback: speed up cold upward bandwidth ramp and guard idle collapse |
 | [aurora-silicon/linux#4193](https://github.com/aurora-silicon/linux/pull/4193) | ready | 2026-12-03 | 2026-12-04 | ASoC: apple: aop-spkr: defer pw1 for idle ring-backed sense capture |
 | [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | ready | 2026-12-03 | 2026-12-04 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
 | [aurora-silicon/linux#4175](https://github.com/aurora-silicon/linux/pull/4175) | ready | 2026-12-03 | 2026-12-04 | soc: apple: rtkit, drm/apple: iomfb_m4: expose read-only dcp_ioreport debugfs |
