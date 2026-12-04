@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 22:34:34 -0600
+Subject: [PATCH] pmdomain: apple-pmc, drm/apple: add T8132 disp0 BWR/boost
+ toggles and enable int_rt_bw
+
+On T8132 (M4), iBoot leaves the internal display PMC BWR enable bit 0
+(0x3828ac020) cleared and the boost enable bit 0 (0x3828ac028) set.
+Because pmc_disp0 is consumer-switched, apple_pmc_interface_add() skips
+genpd initialization and apple_pmc_interface_consumer_set() preserves
+whatever bits iBoot left across DPMS power-gating.
+
+Add two boot-default-off 0644 runtime module parameters in apple-pmc:
+- t8132_disp0_bwr_enable: sets or restores PMC BWR enable bit 0 while
+  disp0 is powered on, updates consumer_bwr cleanly if disp0 is
+  consumer-gated, and restores across deep-sleep resume_early.
+- t8132_disp0_boost_disable: diagnostic knob to clear or restore PMC
+  boost enable bit 0 while disp0 is powered on, respecting
+  consumer_off and resume_early.
+
+Extend apple-pmc debugfs status to report disp0 toggle and consumer_off
+state, add three KUnit tests in pmc-test.c covering BWR toggle + DPMS
+save/restore, boost_disable + deferred consumer_off updates, and -EIO
+handling, and enable int_rt_bw by default in iomfb_m4.c so D003 grants
+the 0x382820000 realtime bandwidth mailbox at boot.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c  |   4 +-
+ drivers/pmdomain/apple/pmc-test.c | 157 ++++++++++++++++++++++++++++++
+ drivers/pmdomain/apple/pmc.c      | 139 ++++++++++++++++++++++++++
+ 3 files changed, 298 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 83e456ec7..cb099ede9 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -539,10 +539,10 @@ module_param(int_early_flip, bool, 0644);
+ MODULE_PARM_DESC(int_early_flip,
+ 		 "J604: with int_async_flip, send the internal-panel flip event once the firmware accepts the swap (A407) so a triple-buffered compositor can overlap the next frame's render with the firmware's tick wait, while keeping one swap in flight and retiring the previous framebuffer only on D590 (default: on; from the next frame)");
+ 
+-static bool int_rt_bw;
++static bool int_rt_bw = true;
+ module_param(int_rt_bw, bool, 0644);
+ MODULE_PARM_DESC(int_rt_bw,
+-		 "T8132 internal panel: answer D003 rt_bandwidth_setup_ap with the DT bw-scratch mailbox (default: off; boot or next D003)");
++		 "T8132 internal panel: answer D003 rt_bandwidth_setup_ap with the DT bw-scratch mailbox (default: on; boot or next D003)");
+ 
+ static unsigned int swap_target;
+ module_param(swap_target, uint, 0644);
+diff --git a/drivers/pmdomain/apple/pmc-test.c b/drivers/pmdomain/apple/pmc-test.c
+index b827d2a0c..5b8eb774f 100644
+--- a/drivers/pmdomain/apple/pmc-test.c
++++ b/drivers/pmdomain/apple/pmc-test.c
+@@ -654,6 +654,160 @@ static void apple_pmc_test_t8140_ignores_pending_word(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, readl(reg) & 0xff, 0x35);
+ }
+ 
++/*
++ * T8132 disp0 BWR runtime toggle: sets BWR bit 0 without disturbing boost,
++ * survives DPMS consumer off/on save and restore, and restores saved_bwr on off.
++ */
++static void apple_pmc_test_disp0_bwr_enable_toggle(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	struct kernel_param kp = { .arg = &t8132_disp0_bwr_enable };
++	bool saved_param = READ_ONCE(t8132_disp0_bwr_enable);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(0, pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_bwr_enable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_bwr_set("Y", &kp), 0);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(t8132_disp0_bwr_enable));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	/* DPMS power-gate clears both and power-ungate restores both. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
++	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	/* Clearing the toggle returns BWR bit 0 to saved_bwr (0). */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_bwr_set("N", &kp), 0);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(t8132_disp0_bwr_enable));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	WRITE_ONCE(t8132_disp0_bwr_enable, saved_param);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/*
++ * T8132 disp0 boost_disable diagnostic toggle and deferred update while
++ * consumer_off is true (DPMS power-gated).
++ */
++static void apple_pmc_test_disp0_boost_disable_toggle(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	struct kernel_param kp_bwr = { .arg = &t8132_disp0_bwr_enable };
++	struct kernel_param kp_boost = { .arg = &t8132_disp0_boost_disable };
++	bool saved_bwr = READ_ONCE(t8132_disp0_bwr_enable);
++	bool saved_boost = READ_ONCE(t8132_disp0_boost_disable);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(0, pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_bwr_enable, false);
++	WRITE_ONCE(t8132_disp0_boost_disable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_boost_set("Y", &kp_boost), 0);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(t8132_disp0_boost_disable));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_boost_set("N", &kp_boost), 0);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(t8132_disp0_boost_disable));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	/* While consumer_off, toggles update saved bits without writing MMIO. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_bwr_set("Y", &kp_bwr), 0);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_boost_set("Y", &kp_boost), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_bwr);
++	KUNIT_EXPECT_FALSE(test, dom.consumer_boost);
++
++	/* Consumer power-on applies the deferred BWR/boost states. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_boost_set("N", &kp_boost), 0);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_bwr_set("N", &kp_bwr), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	WRITE_ONCE(t8132_disp0_bwr_enable, saved_bwr);
++	WRITE_ONCE(t8132_disp0_boost_disable, saved_boost);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/* Stuck PMC interface register fails with -EIO without desyncing param state. */
++static void apple_pmc_test_disp0_toggle_io_error(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable, .value = 0 };
++	struct kernel_param kp_bwr = { .arg = &t8132_disp0_bwr_enable };
++	struct kernel_param kp_boost = { .arg = &t8132_disp0_boost_disable };
++	bool saved_bwr = READ_ONCE(t8132_disp0_bwr_enable);
++	bool saved_boost = READ_ONCE(t8132_disp0_boost_disable);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(0, pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_bwr_enable, false);
++	WRITE_ONCE(t8132_disp0_boost_disable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	test->priv = &stuck;
++	kunit_activate_static_stub(test, apple_pmc_interface_read,
++				   apple_pmc_test_stuck_read);
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_bwr_set("Y", &kp_bwr), -EIO);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(t8132_disp0_bwr_enable));
++	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable), BIT(0));
++
++	stuck.offset = hw->boost_enable;
++	stuck.value = BIT(0);
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_boost_set("Y", &kp_boost), -EIO);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(t8132_disp0_boost_disable));
++
++	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
++	test->priv = NULL;
++	WRITE_ONCE(t8132_disp0_bwr_enable, saved_bwr);
++	WRITE_ONCE(t8132_disp0_boost_disable, saved_boost);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
+ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_dcs_floor),
+ 	KUNIT_CASE(apple_pmc_test_partial_enable),
+@@ -675,6 +829,9 @@ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_t8132_floor_update),
+ 	KUNIT_CASE(apple_pmc_test_t8132_pending_stuck),
+ 	KUNIT_CASE(apple_pmc_test_t8140_ignores_pending_word),
++	KUNIT_CASE(apple_pmc_test_disp0_bwr_enable_toggle),
++	KUNIT_CASE(apple_pmc_test_disp0_boost_disable_toggle),
++	KUNIT_CASE(apple_pmc_test_disp0_toggle_io_error),
+ 	{}
+ };
+ 
+diff --git a/drivers/pmdomain/apple/pmc.c b/drivers/pmdomain/apple/pmc.c
+index c9c8df695..09fd6689a 100644
+--- a/drivers/pmdomain/apple/pmc.c
++++ b/drivers/pmdomain/apple/pmc.c
+@@ -1000,6 +1000,112 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
+ 	return ret;
+ }
+ 
++static bool t8132_disp0_bwr_enable;
++static bool t8132_disp0_boost_disable;
++
++static struct apple_pmc_domain *apple_pmc_find_disp0_interface(struct apple_pmc *pmc)
++{
++	struct apple_pmc_domain *dom;
++
++	list_for_each_entry(dom, &pmc->domains, list)
++		if (dom->interface && dom->consumer_switched &&
++		    dom->bwr_bit == 0 && dom->boost_bit == 0)
++			return dom;
++	return NULL;
++}
++
++static int apple_pmc_disp0_iface_apply(struct apple_pmc *pmc, bool is_boost,
++				       bool val)
++{
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *dom;
++	unsigned long flags;
++	bool target;
++	int ret = 0;
++
++	if (!hw->bwr_enable || !hw->boost_enable)
++		return -EOPNOTSUPP;
++
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	dom = apple_pmc_find_disp0_interface(pmc);
++	if (!dom) {
++		ret = -ENODEV;
++	} else if (is_boost) {
++		target = val ? false : !!(pmc->saved_boost & BIT(dom->boost_bit));
++		if (dom->consumer_off)
++			dom->consumer_boost = target;
++		else
++			ret = apple_pmc_interface_update(pmc, hw->boost_enable,
++							 dom->boost_bit, target);
++	} else {
++		target = val ? true : !!(pmc->saved_bwr & BIT(dom->bwr_bit));
++		if (dom->consumer_off)
++			dom->consumer_bwr = target;
++		else
++			ret = apple_pmc_interface_update(pmc, hw->bwr_enable,
++							 dom->bwr_bit, target);
++	}
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++
++	return ret;
++}
++
++static int apple_pmc_disp0_bwr_set(const char *val,
++				   const struct kernel_param *kp)
++{
++	struct apple_pmc *pmc = READ_ONCE(apple_pmc_ap_floor_pmc);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++	if (pmc) {
++		ret = apple_pmc_disp0_iface_apply(pmc, false, next);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(*(bool *)kp->arg, next);
++	return 0;
++}
++
++static const struct kernel_param_ops apple_pmc_disp0_bwr_ops = {
++	.set = apple_pmc_disp0_bwr_set,
++	.get = param_get_bool,
++};
++module_param_cb(t8132_disp0_bwr_enable, &apple_pmc_disp0_bwr_ops,
++		&t8132_disp0_bwr_enable, 0644);
++MODULE_PARM_DESC(t8132_disp0_bwr_enable,
++		 "T8132 disp0: set PMC BWR interface enable bit 0 while display is on (default: off)");
++
++static int apple_pmc_disp0_boost_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	struct apple_pmc *pmc = READ_ONCE(apple_pmc_ap_floor_pmc);
++	bool next;
++	int ret;
++
++	ret = kstrtobool(val, &next);
++	if (ret)
++		return ret;
++	if (pmc) {
++		ret = apple_pmc_disp0_iface_apply(pmc, true, next);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(*(bool *)kp->arg, next);
++	return 0;
++}
++
++static const struct kernel_param_ops apple_pmc_disp0_boost_ops = {
++	.set = apple_pmc_disp0_boost_set,
++	.get = param_get_bool,
++};
++module_param_cb(t8132_disp0_boost_disable, &apple_pmc_disp0_boost_ops,
++		&t8132_disp0_boost_disable, 0644);
++MODULE_PARM_DESC(t8132_disp0_boost_disable,
++		 "T8132 disp0: clear PMC boost interface enable bit 0 while display is on (diagnostic; default: off)");
++
+ static struct platform_driver apple_pmc_driver;
+ 
+ /* The consumer-switched interface named by @consumer's apple,pmc-interface. */
+@@ -1426,12 +1532,26 @@ static int apple_pmc_status_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "dcs limit: state %lu of %u\n", READ_ONCE(pmc->dcs_state),
+ 		   hw->dcs_max);
+ 	if (hw->bwr_enable && hw->boost_enable) {
++		struct apple_pmc_domain *disp0;
++		unsigned long flags;
++		bool consumer_off = false;
++
+ 		seq_printf(s, "bwr enable: %#010x (saved %#010x)\n",
+ 			   apple_pmc_interface_read(pmc, hw->bwr_enable),
+ 			   pmc->saved_bwr);
+ 		seq_printf(s, "boost enable: %#010x (saved %#010x)\n",
+ 			   apple_pmc_interface_read(pmc, hw->boost_enable),
+ 			   pmc->saved_boost);
++		raw_spin_lock_irqsave(&pmc->lock, flags);
++		disp0 = apple_pmc_find_disp0_interface(pmc);
++		if (disp0)
++			consumer_off = disp0->consumer_off;
++		raw_spin_unlock_irqrestore(&pmc->lock, flags);
++		if (disp0)
++			seq_printf(s, "disp0 bwr_enable=%u boost_disable=%u consumer_off=%u\n",
++				   READ_ONCE(t8132_disp0_bwr_enable),
++				   READ_ONCE(t8132_disp0_boost_disable),
++				   consumer_off);
+ 	}
+ 	list_for_each_entry(dom, &pmc->domains, list)
+ 		if (dom->floor)
+@@ -1746,6 +1866,25 @@ static int apple_pmc_resume_early(struct device *dev)
+ 			ret = ret ?: err;
+ 		}
+ 	}
++	if (pmc->hw->bwr_enable && pmc->hw->boost_enable) {
++		struct apple_pmc_domain *dom;
++
++		dom = apple_pmc_find_disp0_interface(pmc);
++		if (dom && !dom->consumer_off) {
++			if (READ_ONCE(t8132_disp0_bwr_enable)) {
++				err = apple_pmc_interface_update(pmc,
++								 pmc->hw->bwr_enable,
++								 dom->bwr_bit, true);
++				ret = ret ?: err;
++			}
++			if (READ_ONCE(t8132_disp0_boost_disable)) {
++				err = apple_pmc_interface_update(pmc,
++								 pmc->hw->boost_enable,
++								 dom->boost_bit, false);
++				ret = ret ?: err;
++			}
++		}
++	}
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+ 	if (ret)
+ 		dev_err(dev, "state not restored after sleep: %d\n", ret);

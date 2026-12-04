@@ -1,0 +1,682 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 19:46:30 -0600
+Subject: [PATCH] soc/apple: mcc, iommu/dart, drm/apple: add T8132 DCS_CTL
+ power-gate and cacheable idle_frame
+
+Add two independent T8132 display-idle memory power controls atop the
+hardware Replay and AMCC entry-replay baseline:
+
+1. T8132 DCS_CTL (+0x020) BIT(12) power-gating toggle (mcc.c):
+   Add a boot-OFF runtime bool parameter t8132_dcs_pwr_gate (0644,
+   default false) that reuses apple_mcc_t8132_ensure_ch() across
+   enabled DCS channels (amcc-enable-mask 0x55: channels 0, 2, 4, 6)
+   to RMW BIT(12) (DCS_CTL_PWR_GATE) while preserving BIT(8)
+   (DCS_CTL_CLK_GATE) and all other control bits, logging before/after
+   values per channel. Cleanly restores BIT(12) when disabled, shut
+   down, removed, or suspended before deep sleep, and reapplies BIT(12)
+   in apple_mcc_resume_noirq() if enabled.
+
+2. Cacheable DCP idle-cache surface (disp0_dart SID0 NO_CACHE=0):
+   Factor apple_dart_dcp_scanout_alloc_flags(dev, size, &dva, cacheable)
+   keeping apple_dart_dcp_scanout_alloc() non-cacheable (NO_CACHE=1)
+   for CPU-written scanout surfaces and keeping iBoot foreign leaf
+   checks unchanged. When cacheable is requested on a claimed SID0
+   arena slice, omit the Normal-NC CPU remap after
+   arch_dma_prep_coherent(), pass IOMMU_CACHE so BIT(1) (NO_CACHE) is
+   cleared on those owned PTEs only, and validate with
+   dcp_dart_pte_frontend_cacheable(). Wire r->idle_frame in
+   dcp_m4_prepare_scanout() through boot-only idle_frame_cacheable
+   (0444, default true) and expose cacheable=%u on the idle_wire
+   debugfs line.
+
+Add KUnit coverage for DCS_CTL BIT(12) RMW set/restore/resume in
+apple-mcc and SID0 cacheable vs non-cacheable PTE flag/validation in
+apple-dcp-m4-frame.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-frame-test.c |  33 ++++++
+ drivers/gpu/drm/apple/iomfb_m4.c          |  19 +++-
+ drivers/iommu/apple-dart-dcp-format.h     |  20 ++++
+ drivers/iommu/apple-dart-dcp-scanout.h    |  35 ++++--
+ drivers/iommu/apple-dart-dcp.h            |  17 ++-
+ drivers/soc/apple/mcc-test.c              | 100 +++++++++++++++++
+ drivers/soc/apple/mcc.c                   | 126 ++++++++++++++++++++++
+ include/linux/soc/apple/dart.h            |   8 ++
+ 8 files changed, 333 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-frame-test.c b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+index 2e8453f16..a9799c9db 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-frame-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+@@ -17,6 +17,7 @@
+ #include "dcp-m4-frame.h"
+ #include "dcp-m4-ioreport.h"
+ #include "iomfb_plane.h"
++#include "../../../iommu/apple-dart-dcp-format.h"
+ 
+ /* Pin dcp_m4_surface_encode() wire offsets against struct dcp_surface. */
+ static_assert(sizeof(struct dcp_surface) <= DCP_M4_SURFACE_SIZE);
+@@ -765,6 +766,37 @@ static void frame_frec_parse_wrapped(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, sum->around_last[31].event_id, 0x12U);
+ }
+ 
++static void frame_idle_cacheable_pte(struct kunit *test)
++{
++	const u64 phys = 0x12340000ULL;
++	u64 pte_nc, pte_c, pte_ro, pte_wo;
++
++	/* cacheable=false sets BIT(1) (NO_CACHE) for CPU-written scanout surfaces. */
++	pte_nc = (phys >> 4) | dcp_dart_pte_leaf_flags(true, true, false);
++	KUNIT_EXPECT_TRUE(test, pte_nc & BIT(1));
++	KUNIT_EXPECT_EQ(test, dcp_dart_pte_phys(pte_nc), phys);
++	KUNIT_EXPECT_TRUE(test, dcp_dart_pte_frontend(pte_nc));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend_cacheable(pte_nc));
++
++	/* cacheable=true clears BIT(1) while preserving every other PTE bit. */
++	pte_c = (phys >> 4) | dcp_dart_pte_leaf_flags(true, true, true);
++	KUNIT_EXPECT_FALSE(test, pte_c & BIT(1));
++	KUNIT_EXPECT_EQ(test, pte_nc ^ pte_c, (u64)BIT(1));
++	KUNIT_EXPECT_EQ(test, dcp_dart_pte_phys(pte_c), phys);
++	KUNIT_EXPECT_TRUE(test, dcp_dart_pte_frontend_cacheable(pte_c));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend(pte_c));
++
++	/* Read-only or write-only leaves are rejected by both frontend checks. */
++	pte_ro = (phys >> 4) | dcp_dart_pte_leaf_flags(true, false, true);
++	pte_wo = (phys >> 4) | dcp_dart_pte_leaf_flags(false, true, true);
++	KUNIT_EXPECT_TRUE(test, pte_ro & BIT(2));
++	KUNIT_EXPECT_TRUE(test, pte_wo & BIT(3));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend_cacheable(pte_ro));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend_cacheable(pte_wo));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend(pte_ro));
++	KUNIT_EXPECT_FALSE(test, dcp_dart_pte_frontend(pte_wo));
++}
++
+ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_drm_formats),
+ 	KUNIT_CASE(frame_format_helpers),
+@@ -784,6 +816,7 @@ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_idle_macos_wire),
+ 	KUNIT_CASE(frame_frec_a440_encode),
+ 	KUNIT_CASE(frame_frec_parse_wrapped),
++	KUNIT_CASE(frame_idle_cacheable_pte),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index ec58ab0da..83e456ec7 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -121,6 +121,11 @@ module_param(idle_macos_wire_mask, uint, 0644);
+ MODULE_PARM_DESC(idle_macos_wire_mask,
+ 		 "Internal panel: macOS idle-cache wire parity mask (default: 1; bit0=30.28MB Interchange idle_frame, bit1=mask=1+sf0=1+bg=0, bit2=surface+0x35=sid, bit3=24MHz scaled cntpct timestamps, bit4=normal presents_surface+has_completion; 31=all)");
+ 
++static bool idle_frame_cacheable = true;
++module_param(idle_frame_cacheable, bool, 0444);
++MODULE_PARM_DESC(idle_frame_cacheable,
++		 "Internal panel: map DCP idle-cache surface without DART NO_CACHE so DISP0 can hit SLC Grp5 (default: Y)");
++
+ static unsigned int idle_prc_reload = 1;
+ module_param(idle_prc_reload, uint, 0644);
+ MODULE_PARM_DESC(idle_prc_reload,
+@@ -1837,6 +1842,7 @@ struct dcp_m4_runtime {
+ 	u32 idle_size, idle_flag;
+ 	u32 idle_surface_id;
+ 	bool idle_surface_ix;
++	bool idle_cacheable;
+ 	bool idle_registered;	/* from its first intent swap until D580 */
+ 	bool idle_unavailable;
+ 	u64 idle_entries;
+@@ -4306,9 +4312,10 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
+ 						    &idle_ix_size) &&
+ 		    idle_ix_size > idle_alloc_size && idle_ix_size <= SZ_32M)
+ 			idle_alloc_size = idle_ix_size;
+-		r->idle_cpu = apple_dart_dcp_scanout_alloc(dcp->scanout,
+-							   idle_alloc_size,
+-							   &dva);
++		r->idle_cpu = apple_dart_dcp_scanout_alloc_flags(dcp->scanout,
++								 idle_alloc_size,
++								 &dva,
++								 idle_frame_cacheable);
+ 		if (IS_ERR(r->idle_cpu)) {
+ 			dev_warn(dcp->dev, "no idle-cache surface: %ld\n",
+ 				 PTR_ERR(r->idle_cpu));
+@@ -4321,6 +4328,7 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
+ 			r->idle_backing_size = idle_alloc_size;
+ 			r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
+ 			r->idle_surface_ix = false;
++			r->idle_cacheable = idle_frame_cacheable;
+ 		}
+ 	}
+ 	return dcp_m4_runtime_health(r);
+@@ -10174,9 +10182,10 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   dcp->idle_blm_swaps);
+ 		seq_printf(s, "idle_d117 size=%u flag=%u\n",
+ 			   r->idle_size, r->idle_flag);
+-		seq_printf(s, "idle_wire mask=%#x backing=%llu ix=%u sid=%u\n",
++		seq_printf(s, "idle_wire mask=%#x backing=%llu ix=%u sid=%u cacheable=%u\n",
+ 			   READ_ONCE(idle_macos_wire_mask), r->idle_backing_size,
+-			   r->idle_frame.interchange, r->idle_surface_id);
++			   r->idle_frame.interchange, r->idle_surface_id,
++			   r->idle_cacheable);
+ 	}
+ 	if (!dcp->external)
+ 		seq_printf(s, "rt_bw enabled=%c mailbox=%#llx calls=%u granted=%u declined=%u\n",
+diff --git a/drivers/iommu/apple-dart-dcp-format.h b/drivers/iommu/apple-dart-dcp-format.h
+index 52b853b59..52ef91300 100644
+--- a/drivers/iommu/apple-dart-dcp-format.h
++++ b/drivers/iommu/apple-dart-dcp-format.h
+@@ -2,6 +2,7 @@
+ #ifndef APPLE_DART_DCP_FORMAT_H
+ #define APPLE_DART_DCP_FORMAT_H
+ 
++#include <linux/bits.h>
+ #include <linux/errno.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+@@ -126,6 +127,25 @@ static inline bool dcp_dart_pte_frontend(u64 pte)
+ 	return (pte & 2) && dcp_dart_pte_full_rw(pte, false);
+ }
+ 
++static inline bool dcp_dart_pte_frontend_cacheable(u64 pte)
++{
++	/* Device-only frontend surface (idle cache): NO_CACHE cleared for SLC hits. */
++	return dcp_dart_pte_full_rw(pte, true);
++}
++
++static inline u64 dcp_dart_pte_leaf_flags(bool read, bool write, bool cacheable)
++{
++	u64 flags = 1 | (0xfffULL << 40);
++
++	if (!read)
++		flags |= BIT(3);
++	if (!write)
++		flags |= BIT(2);
++	if (!cacheable)
++		flags |= BIT(1);
++	return flags;
++}
++
+ static inline const struct dcp_adt_segment *
+ dcp_adt_segment_match(const struct dcp_adt_tables *tables, u64 phys, u64 iova, u64 size)
+ {
+diff --git a/drivers/iommu/apple-dart-dcp-scanout.h b/drivers/iommu/apple-dart-dcp-scanout.h
+index 770cbcf75..6829ff8d1 100644
+--- a/drivers/iommu/apple-dart-dcp-scanout.h
++++ b/drivers/iommu/apple-dart-dcp-scanout.h
+@@ -1,12 +1,14 @@
+ /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+ /* Retained SID0 copy surfaces, confined to the arena fixed at admission. */
+-void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
++void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size,
++					 dma_addr_t *dva, bool cacheable)
+ {
+ 	struct apple_dart_dcp_allocation *allocation;
+ 	struct apple_dart_dcp *dcp;
+ 	struct device_node *node;
+ 	unsigned int root, count, allocated = 0;
+ 	unsigned long flags;
++	int prot = IOMMU_READ | IOMMU_WRITE | (cacheable ? IOMMU_CACHE : 0);
+ 	int ret;
+ 	void *result;
+ 	bool match;
+@@ -56,12 +58,14 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 			goto free_unpublished;
+ 		arch_dma_prep_coherent(allocation->pages[allocated], PAGE_SIZE);
+ 	}
+-	/* Only this Normal-NC mapping may access payload bytes after cache cleaning. */
+-	allocation->cpu = dma_common_pages_remap(allocation->pages, size,
+-						 dma_pgprot(dev, PAGE_KERNEL, 0),
+-						 __builtin_return_address(0));
+-	if (!allocation->cpu)
+-		goto free_unpublished;
++	if (!cacheable) {
++		/* Only this Normal-NC mapping may access payload bytes after cache cleaning. */
++		allocation->cpu = dma_common_pages_remap(allocation->pages, size,
++							 dma_pgprot(dev, PAGE_KERNEL, 0),
++							 __builtin_return_address(0));
++		if (!allocation->cpu)
++			goto free_unpublished;
++	}
+ 	list_add_tail(&allocation->link, &dcp->allocations);
+ 	dcp->allocated += size;
+ 	/* Every outcome after the first possible PTE retains all backing and claims. */
+@@ -69,8 +73,8 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 		size_t mapped = 0;
+ 
+ 		ret = apple_dart_dcp_map_owned(dcp, allocation->dva + i * PAGE_SIZE,
+-				page_to_phys(allocation->pages[i]), PAGE_SIZE, 1,
+-				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped, true);
++					       page_to_phys(allocation->pages[i]), PAGE_SIZE, 1,
++					       prot, GFP_KERNEL, &mapped, true);
+ 		if (!ret && mapped != PAGE_SIZE)
+ 			ret = -EIO;
+ 		if (ret)
+@@ -82,9 +86,12 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 	if (ret)
+ 		goto pin_failure;
+ 	for (unsigned int i = 0; i < count; i++) {
++		u64 pte = READ_ONCE(dcp->table[root][i]);
++		bool pte_ok = cacheable ? dcp_dart_pte_frontend_cacheable(pte) :
++					  dcp_dart_pte_frontend(pte);
++
+ 		if (apple_dart_dcp_translate(dcp, allocation->dva + i * PAGE_SIZE) !=
+-		    page_to_phys(allocation->pages[i]) ||
+-		    !dcp_dart_pte_frontend(READ_ONCE(dcp->table[root][i]))) {
++		    page_to_phys(allocation->pages[i]) || !pte_ok) {
+ 			ret = -EIO;
+ 			goto pin_failure;
+ 		}
+@@ -105,4 +112,10 @@ unlock:
+ 	mutex_unlock(&dcp->alloc_lock);
+ 	return result;
+ }
++EXPORT_SYMBOL_GPL(apple_dart_dcp_scanout_alloc_flags);
++
++void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
++{
++	return apple_dart_dcp_scanout_alloc_flags(dev, size, dva, false);
++}
+ EXPORT_SYMBOL_GPL(apple_dart_dcp_scanout_alloc);
+diff --git a/drivers/iommu/apple-dart-dcp.h b/drivers/iommu/apple-dart-dcp.h
+index 8d4da7305..8d35b811c 100644
+--- a/drivers/iommu/apple-dart-dcp.h
++++ b/drivers/iommu/apple-dart-dcp.h
+@@ -1310,15 +1310,18 @@ static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_a
+ {
+ 	unsigned int root = (iova >> 25) & 2047;
+ 	unsigned int leaf = (iova >> 14) & 2047;
+-	u64 flags = 1 | (0xfffULL << 40);
++	u64 flags;
+ 	u64 *fresh = NULL, *expected = NULL;
+ 	unsigned long irqflags;
+ 	bool generic = !shared && dcp->sid == 0;
++	bool shared_ok = shared && test_bit(root, dcp->claimed) &&
++			 ((dcp->sid == 16 && prot == (IOMMU_READ | IOMMU_WRITE)) ||
++			  (dcp->sid == 0 && (prot == (IOMMU_READ | IOMMU_WRITE) ||
++					     prot == (IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE))));
+ 	int ret = 0;
+ 
+ 	/* Generic SID0 DMA keeps the display's no-cache leaf policy. */
+-	if ((dcp->sid != 23 && !generic && !(shared && (dcp->sid == 16 || dcp->sid == 0) &&
+-	     test_bit(root, dcp->claimed) && prot == (IOMMU_READ | IOMMU_WRITE))) ||
++	if ((dcp->sid != 23 && !generic && !shared_ok) ||
+ 	    (generic && (prot & ~(IOMMU_READ | IOMMU_WRITE | IOMMU_NOEXEC))) ||
+ 	    (shared && dcp->sid == 0 && !test_bit(root, dcp->arena)) ||
+ 	    !apple_dart_dcp_iova(iova) || size != DCP_DART_PAGE || !count ||
+@@ -1349,12 +1352,8 @@ static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_a
+ 		}
+ 	if (count * size > BIT_ULL(42) - phys)
+ 		return -ERANGE;
+-	if (!(prot & IOMMU_READ))
+-		flags |= BIT(3);
+-	if (!(prot & IOMMU_WRITE))
+-		flags |= BIT(2);
+-	if (!(prot & IOMMU_CACHE))
+-		flags |= BIT(1);
++	flags = dcp_dart_pte_leaf_flags(prot & IOMMU_READ, prot & IOMMU_WRITE,
++					prot & IOMMU_CACHE);
+ 	if (!READ_ONCE(dcp->table[root])) {
+ 		fresh = (void *)get_zeroed_page(gfp);
+ 		if (!fresh)
+diff --git a/drivers/soc/apple/mcc-test.c b/drivers/soc/apple/mcc-test.c
+index 037ac3f20..b4f932352 100644
+--- a/drivers/soc/apple/mcc-test.c
++++ b/drivers/soc/apple/mcc-test.c
+@@ -13,6 +13,9 @@ struct apple_mcc_test {
+ 	u32 dcs_val[MCC_T8132_DCS_MAX_CH];
+ 	unsigned int dcs_reads[MCC_T8132_DCS_MAX_CH];
+ 	unsigned int dcs_writes[MCC_T8132_DCS_MAX_CH];
++	u32 dcs_ctl_val[MCC_T8132_DCS_MAX_CH];
++	unsigned int dcs_ctl_reads[MCC_T8132_DCS_MAX_CH];
++	unsigned int dcs_ctl_writes[MCC_T8132_DCS_MAX_CH];
+ 	unsigned int replay_writes;
+ 	unsigned int replay_first_plane;
+ 	u64 replay_first_off;
+@@ -77,6 +80,25 @@ static void apple_mcc_test_dramcfg_write(struct apple_mcc *mcc, unsigned int ch,
+ 	ctx->dcs_val[ch] = val;
+ }
+ 
++static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct apple_mcc_test *ctx = test->priv;
++
++	ctx->dcs_ctl_reads[ch]++;
++	return ctx->dcs_ctl_val[ch];
++}
++
++static void apple_mcc_test_dcs_ctl_write(struct apple_mcc *mcc, unsigned int ch,
++					 u32 val)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct apple_mcc_test *ctx = test->priv;
++
++	ctx->dcs_ctl_writes[ch]++;
++	ctx->dcs_ctl_val[ch] = val;
++}
++
+ static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
+ 				 u32 val, u32 offset)
+ {
+@@ -195,11 +217,16 @@ static struct apple_mcc_test *apple_mcc_test_alloc_t8132(struct kunit *test)
+ 	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+ 		mcc->dcs_regs[ch] = (__force void __iomem *)(uintptr_t)(0x1000 + ch * 0x100);
+ 		ctx->dcs_val[ch] = 0x0813057fU;
++		ctx->dcs_ctl_val[ch] = 0x07070100U;
+ 	}
+ 	kunit_activate_static_stub(test, apple_mcc_dramcfg_readl,
+ 				   apple_mcc_test_dramcfg_read);
+ 	kunit_activate_static_stub(test, apple_mcc_dramcfg_writel,
+ 				   apple_mcc_test_dramcfg_write);
++	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
++				   apple_mcc_test_dcs_ctl_read);
++	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
++				   apple_mcc_test_dcs_ctl_write);
+ 	return ctx;
+ }
+ 
+@@ -344,6 +371,78 @@ static void apple_mcc_test_t8132_resume_entry_replay(struct kunit *test)
+ 	t8132_entry_replay = saved_replay;
+ }
+ 
++static void apple_mcc_test_t8132_dcs_pwr_gate(struct kunit *test)
++{
++	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
++	struct apple_mcc *mcc = &ctx->mcc;
++	bool saved_pwr_gate = t8132_dcs_pwr_gate;
++	bool saved_replay = t8132_entry_replay;
++	unsigned int ch;
++
++	dev_set_drvdata(mcc->dev, mcc);
++	kunit_activate_static_stub(test, apple_mcc_replay_write,
++				   apple_mcc_test_replay_write);
++	kunit_activate_static_stub(test, apple_mcc_enable_t8132,
++				   apple_mcc_test_enable_t8132);
++
++	/* Default off at boot: zero MMIO reads or writes. */
++	KUNIT_EXPECT_FALSE(test, t8132_dcs_pwr_gate);
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
++		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 0U);
++		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 0U);
++		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07070100U);
++	}
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0UL);
++
++	/* Enabling RMWs BIT(12) only on enabled channels {0, 2, 4, 6} (0x55). */
++	t8132_dcs_pwr_gate = true;
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0x55UL);
++	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
++		if (MCC_T8132_DCS_ENABLE_MASK & BIT(ch)) {
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch],
++					0x07070100U | MCC_T8132_DCS_CTL_PWR_GATE);
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
++			KUNIT_EXPECT_TRUE(test, ctx->dcs_ctl_val[ch] &
++					  MCC_T8132_DCS_CTL_CLK_GATE);
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 1U);
++		} else {
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 0U);
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 0U);
++			KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07070100U);
++		}
++	}
++
++	/* Repeated sync while enabled is idempotent. */
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
++
++	/* Disabling clears BIT(12) while preserving BIT(8) and any other bits. */
++	ctx->dcs_ctl_val[0] |= BIT(4);
++	t8132_dcs_pwr_gate = false;
++	apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0UL);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070110U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07070100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[4], 0x07070100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[6], 0x07070100U);
++
++	/* Deep-sleep resume reapplies BIT(12) when enabled. */
++	ctx->dcs_ctl_val[0] = 0x07070100U;
++	t8132_dcs_pwr_gate = true;
++	t8132_entry_replay = false;
++	mcc->sleep_disabled = true;
++	mcc->enabled = false;
++	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, mcc->dcs_ctl_active, 0x55UL);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
++	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[6], 0x07071100U);
++
++	t8132_dcs_pwr_gate = saved_pwr_gate;
++	t8132_entry_replay = saved_replay;
++}
++
+ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_partial_enable),
+ 	KUNIT_CASE(apple_mcc_test_quiesce),
+@@ -353,6 +452,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_toggle_and_restore),
+ 	KUNIT_CASE(apple_mcc_test_t8132_entry_replay),
+ 	KUNIT_CASE(apple_mcc_test_t8132_resume_entry_replay),
++	KUNIT_CASE(apple_mcc_test_t8132_dcs_pwr_gate),
+ 	{}
+ };
+ 
+diff --git a/drivers/soc/apple/mcc.c b/drivers/soc/apple/mcc.c
+index 11cf6793c..0053b1002 100644
+--- a/drivers/soc/apple/mcc.c
++++ b/drivers/soc/apple/mcc.c
+@@ -42,6 +42,10 @@
+ #define MCC_T8132_DCS_PER_AMCC		4
+ #define MCC_T8132_DCS_BASE_OFF		0x400000
+ #define MCC_T8132_DCS_STRIDE		0x200000
++#define MCC_T8132_DCS_CTL_OFF		0x020
++#define MCC_T8132_DCS_CTL_CLK_GATE	BIT(8)
++#define MCC_T8132_DCS_CTL_PWR_GATE	BIT(12)
++#define MCC_T8132_DCS_ENABLE_MASK	0x55
+ #define MCC_T8132_DRAMCFG_OFF		0x1d48
+ #define MCC_T8132_DRAMCFG_PAGE_SIZE	0x4000
+ #define MCC_T8132_DRAMCFG_FAST_DEFAULT	0x133
+@@ -62,6 +66,9 @@ struct apple_mcc {
+ 	unsigned long dramcfg_saved;
+ 	unsigned long dramcfg_active;
+ 	bool dramcfg_want;
++	u32 dcs_ctl_boot[MCC_T8132_DCS_MAX_CH];
++	unsigned long dcs_ctl_saved;
++	unsigned long dcs_ctl_active;
+ };
+ 
+ static DEFINE_MUTEX(apple_mcc_t8132_lock);
+@@ -507,10 +514,114 @@ module_param(t8132_dramcfg_val, uint, 0644);
+ MODULE_PARM_DESC(t8132_dramcfg_val,
+ 		 "T8132: DRAMCFG fast-mode word written while active (default: 0x133)");
+ 
++/*
++ * T8132 per-channel DCS_CTL (+0x020) power-gating toggle (default off at boot).
++ *
++ * When enabled, sets BIT(12) (DCS_CTL_PWR_GATE) via RMW on every enabled DCS
++ * channel (amcc-enable-mask 0x55: channels 0, 2, 4, 6), preserving BIT(8)
++ * (DCS_CTL_CLK_GATE) and all other control bits, and cleanly restores BIT(12)
++ * when disabled, shut down, or suspended before deep sleep.
++ */
++static bool t8132_dcs_pwr_gate;
++
++static u32 apple_mcc_dcs_ctl_readl(struct apple_mcc *mcc, unsigned int ch)
++{
++#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dcs_ctl_readl, mcc, ch);
++#endif
++	return readl(mcc->dcs_regs[ch] + MCC_T8132_DCS_CTL_OFF);
++}
++
++static void apple_mcc_dcs_ctl_writel(struct apple_mcc *mcc, unsigned int ch,
++				     u32 value)
++{
++#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dcs_ctl_writel, mcc, ch, value);
++#endif
++	writel(value, mcc->dcs_regs[ch] + MCC_T8132_DCS_CTL_OFF);
++}
++
++static void apple_mcc_t8132_dcs_pwr_gate_restore_locked(struct apple_mcc *mcc)
++{
++	unsigned int ch;
++
++	for_each_set_bit(ch, &mcc->dcs_ctl_active, MCC_T8132_DCS_MAX_CH) {
++		if (test_bit(ch, &mcc->dcs_ctl_saved) && mcc->dcs_regs[ch]) {
++			u32 cur = apple_mcc_dcs_ctl_readl(mcc, ch);
++			u32 next = (cur & ~MCC_T8132_DCS_CTL_PWR_GATE) |
++				   (mcc->dcs_ctl_boot[ch] & MCC_T8132_DCS_CTL_PWR_GATE);
++
++			if (next != cur) {
++				apple_mcc_dcs_ctl_writel(mcc, ch, next);
++				dev_info(mcc->dev,
++					 "t8132: DCS ch %u DCS_CTL %#010x -> %#010x\n",
++					 ch, cur, next);
++			}
++		}
++	}
++	mcc->dcs_ctl_active = 0;
++}
++
++static void apple_mcc_t8132_dcs_pwr_gate_sync_locked(struct apple_mcc *mcc)
++{
++	unsigned long mask = MCC_T8132_DCS_ENABLE_MASK;
++	bool enable = READ_ONCE(t8132_dcs_pwr_gate) && mcc->retained &&
++		      mcc->nr_planes == 2;
++	unsigned int ch;
++
++	if (!enable) {
++		apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
++		return;
++	}
++
++	for_each_set_bit(ch, &mask, MCC_T8132_DCS_MAX_CH) {
++		u32 cur, next;
++
++		if (!apple_mcc_t8132_ensure_ch(mcc, ch))
++			continue;
++		cur = apple_mcc_dcs_ctl_readl(mcc, ch);
++		if (!test_bit(ch, &mcc->dcs_ctl_saved)) {
++			mcc->dcs_ctl_boot[ch] = cur;
++			set_bit(ch, &mcc->dcs_ctl_saved);
++		}
++		next = cur | MCC_T8132_DCS_CTL_PWR_GATE;
++		if (!test_bit(ch, &mcc->dcs_ctl_active) && next != cur) {
++			apple_mcc_dcs_ctl_writel(mcc, ch, next);
++			set_bit(ch, &mcc->dcs_ctl_active);
++			dev_info(mcc->dev,
++				 "t8132: DCS ch %u DCS_CTL %#010x -> %#010x\n",
++				 ch, cur, next);
++		}
++	}
++}
++
++static int t8132_dcs_pwr_gate_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (ret)
++		return ret;
++	mutex_lock(&apple_mcc_t8132_lock);
++	if (apple_mcc_t8132_inst)
++		apple_mcc_t8132_dcs_pwr_gate_sync_locked(apple_mcc_t8132_inst);
++	mutex_unlock(&apple_mcc_t8132_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops t8132_dcs_pwr_gate_ops = {
++	.set = t8132_dcs_pwr_gate_set,
++	.get = param_get_bool,
++};
++module_param_cb(t8132_dcs_pwr_gate, &t8132_dcs_pwr_gate_ops,
++		&t8132_dcs_pwr_gate, 0644);
++MODULE_PARM_DESC(t8132_dcs_pwr_gate,
++		 "T8132: enable DCS_CTL (+0x020) BIT(12) power gating on enabled DCS channels (default: N)");
++
+ static void apple_mcc_t8132_dramcfg_unmap_locked(struct apple_mcc *mcc)
+ {
+ 	unsigned int ch;
+ 
++	apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
+ 	apple_mcc_t8132_dramcfg_restore_locked(mcc);
+ 	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+ 		if (mcc->dcs_regs[ch]) {
+@@ -519,6 +630,7 @@ static void apple_mcc_t8132_dramcfg_unmap_locked(struct apple_mcc *mcc)
+ 		}
+ 	}
+ 	mcc->dramcfg_saved = 0;
++	mcc->dcs_ctl_saved = 0;
+ }
+ 
+ static int apple_mcc_probe(struct platform_device *pdev)
+@@ -583,6 +695,11 @@ static int apple_mcc_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	mcc->enabled = true;
++	if (mcc->retained && mcc->nr_planes == 2) {
++		mutex_lock(&apple_mcc_t8132_lock);
++		apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++		mutex_unlock(&apple_mcc_t8132_lock);
++	}
+ 	dev_info(dev, "system level cache allocation enabled on %u planes\n", mcc->nr_planes);
+ 	return 0;
+ }
+@@ -613,6 +730,7 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
+ 		return;
+ 	if (mcc->retained) {
+ 		mutex_lock(&apple_mcc_t8132_lock);
++		apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
+ 		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+ 		mutex_unlock(&apple_mcc_t8132_lock);
+ 	}
+@@ -633,6 +751,7 @@ static int apple_mcc_suspend_noirq(struct device *dev)
+ 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
+ 	if (mcc->retained) {
+ 		mutex_lock(&apple_mcc_t8132_lock);
++		apple_mcc_t8132_dcs_pwr_gate_restore_locked(mcc);
+ 		apple_mcc_t8132_dramcfg_restore_locked(mcc);
+ 		mutex_unlock(&apple_mcc_t8132_lock);
+ 		ret = apple_mcc_disable_t8132(mcc);
+@@ -671,6 +790,13 @@ static int apple_mcc_resume_noirq(struct device *dev)
+ 	mcc->enabled = !ret;
+ 	if (ret)
+ 		dev_warn(dev, "system level cache allocation stays off after the sleep: %d\n", ret);
++	if (mcc->retained && mcc->nr_planes == 2) {
++		mutex_lock(&apple_mcc_t8132_lock);
++		mcc->dcs_ctl_active = 0;
++		mcc->dcs_ctl_saved = 0;
++		apple_mcc_t8132_dcs_pwr_gate_sync_locked(mcc);
++		mutex_unlock(&apple_mcc_t8132_lock);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/include/linux/soc/apple/dart.h b/include/linux/soc/apple/dart.h
+index f6f27b4e0..ab1eba101 100644
+--- a/include/linux/soc/apple/dart.h
++++ b/include/linux/soc/apple/dart.h
+@@ -62,6 +62,8 @@ int apple_dart_dcp_dispext_window_unmap(struct device *piodma, u64 dva);
+ int apple_dart_dcp_dispext_qualify(struct device *piodma);
+ 
+ /* Private retained SID0 scanout, not the firmware's capped D451 allocation class. */
++void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size, dma_addr_t *dva,
++					 bool cacheable);
+ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva);
+ 
+ #else
+@@ -137,6 +139,12 @@ static inline void *apple_dart_dcp_dispext_scanout_alloc(struct device *piodma,
+ 	return ERR_PTR(-EOPNOTSUPP);
+ }
+ 
++static inline void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size,
++						       dma_addr_t *dva, bool cacheable)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
+ static inline void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
+ {
+ 	return ERR_PTR(-EOPNOTSUPP);

@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 21:10:23 -0600
+Subject: [PATCH] soc: apple: rtkit: expose read-only PMP IOReport debugfs
+ snapshot
+
+Apple PMP firmware (apple,t8132-pmp-v2 / apple,t6000-pmp-v2) starts
+APPLE_RTKIT_EP_IOREPORT (EP 4) and maps an IORb shared buffer containing
+live DSID Stats (e.g. Grp5 SLC Hits/Misses), AF/DCS display bandwidth
+histograms, PMP power residency, and PMC floor residencies.
+
+RTKit already provides apple_rtkit_ioreport_size() and
+apple_rtkit_ioreport_snapshot(), used by the DCP debugfs reader, but PMP
+has no userspace debugfs reader. Expose read-only debugfs files under
+/sys/kernel/debug/apple-pmp/ for PMP RTKit instances without altering
+boot, mailbox, or power behavior:
+
+- ioreport_raw: triggers apple_rtkit_ioreport_snapshot() on open and
+  streams the raw IORb snapshot bytes consistently across reads.
+- ioreport_peek: copies the current mapped IOReport buffer under
+  ioreport_lock without sending an EP 4 mailbox trigger.
+- ioreport_info: reports device name, running/crashed state, EP 4
+  presence/started bits, buffer size, and current 16-byte header.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/soc/apple/rtkit-internal.h |   3 +
+ drivers/soc/apple/rtkit.c          | 189 +++++++++++++++++++++++++++++
+ 2 files changed, 192 insertions(+)
+
+diff --git a/drivers/soc/apple/rtkit-internal.h b/drivers/soc/apple/rtkit-internal.h
+index e71e18c67..b1ae9c811 100644
+--- a/drivers/soc/apple/rtkit-internal.h
++++ b/drivers/soc/apple/rtkit-internal.h
+@@ -27,6 +27,8 @@
+ /* A container of crashlogs (one per task or core): 'CLGH'. */
+ #define APPLE_RTKIT_CRASHLOG_CONTAINER_FOURCC 0x434c4748
+ 
++struct dentry;
++
+ struct apple_rtkit_crashlog_header {
+ 	u32 fourcc;
+ 	u32 version;
+@@ -119,6 +121,7 @@ struct apple_rtkit {
+ 	unsigned int crashlog_late_polls;
+ 
+ 	struct workqueue_struct *wq;
++	struct dentry *debugfs;
+ };
+ 
+ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size);
+diff --git a/drivers/soc/apple/rtkit.c b/drivers/soc/apple/rtkit.c
+index d01f8e24c..b6213cfa4 100644
+--- a/drivers/soc/apple/rtkit.c
++++ b/drivers/soc/apple/rtkit.c
+@@ -7,14 +7,18 @@
+ #include "rtkit-internal.h"
+ #include <linux/of.h>
+ 
++#include <linux/debugfs.h>
+ #include <linux/iommu.h>
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
++#include <linux/mm.h>
+ #include <linux/of.h>
+ #include <linux/overflow.h>
++#include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/soc/apple/sleep.h>
+ #include <linux/suspend.h>
++#include <linux/unaligned.h>
+ 
+ enum {
+ 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
+@@ -83,6 +87,7 @@ enum {
+ #define APPLE_RTKIT_IOREPORT_UNKNOWN1 0x8
+ #define APPLE_RTKIT_IOREPORT_UNKNOWN2 0xc
+ #define APPLE_RTKIT_IOREPORT_TIMEOUT_MS 1000
++#define APPLE_RTKIT_IOREPORT_MAX_DUMP SZ_4M
+ 
+ #define APPLE_RTKIT_SYSLOG_LOG 5
+ 
+@@ -1687,6 +1692,185 @@ unlock:
+ }
+ EXPORT_SYMBOL_GPL(apple_rtkit_ioreport_snapshot);
+ 
++#ifdef CONFIG_DEBUG_FS
++struct apple_rtkit_ioreport_snap {
++	void *buf;
++	size_t len;
++};
++
++static int apple_rtkit_ioreport_buf_open(struct inode *inode,
++					 struct file *file, bool trigger)
++{
++	struct apple_rtkit *rtk = inode->i_private;
++	struct apple_rtkit_ioreport_snap *snap;
++	size_t size;
++	int ret;
++
++	if (trigger && !apple_rtkit_is_running(rtk))
++		return -EAGAIN;
++
++	size = apple_rtkit_ioreport_size(rtk);
++	if (!size || size > APPLE_RTKIT_IOREPORT_MAX_DUMP)
++		return -ENODEV;
++
++	snap = kzalloc_obj(*snap);
++	if (!snap)
++		return -ENOMEM;
++
++	snap->buf = kvmalloc(size, GFP_KERNEL);
++	if (!snap->buf) {
++		kfree(snap);
++		return -ENOMEM;
++	}
++
++	if (trigger) {
++		ret = apple_rtkit_ioreport_snapshot(rtk, snap->buf, size,
++						    &snap->len);
++	} else {
++		mutex_lock(&rtk->ioreport_lock);
++		if (rtk->crashed || rtk->shutting_down ||
++		    !rtk->ioreport_buffer.size ||
++		    (!rtk->ioreport_buffer.buffer &&
++		     !rtk->ioreport_buffer.iomem)) {
++			ret = -ENODEV;
++		} else {
++			snap->len = min(rtk->ioreport_buffer.size, size);
++			apple_rtkit_memcpy(rtk, snap->buf,
++					   &rtk->ioreport_buffer, 0,
++					   snap->len);
++			ret = 0;
++		}
++		mutex_unlock(&rtk->ioreport_lock);
++	}
++
++	if (ret) {
++		kvfree(snap->buf);
++		kfree(snap);
++		return ret;
++	}
++
++	file->private_data = snap;
++	return 0;
++}
++
++static int apple_rtkit_ioreport_raw_open(struct inode *inode,
++					 struct file *file)
++{
++	return apple_rtkit_ioreport_buf_open(inode, file, true);
++}
++
++static int apple_rtkit_ioreport_peek_open(struct inode *inode,
++					  struct file *file)
++{
++	return apple_rtkit_ioreport_buf_open(inode, file, false);
++}
++
++static ssize_t apple_rtkit_ioreport_raw_read(struct file *file,
++					     char __user *buf, size_t count,
++					     loff_t *ppos)
++{
++	struct apple_rtkit_ioreport_snap *snap = file->private_data;
++
++	return simple_read_from_buffer(buf, count, ppos, snap->buf, snap->len);
++}
++
++static int apple_rtkit_ioreport_raw_release(struct inode *inode,
++					    struct file *file)
++{
++	struct apple_rtkit_ioreport_snap *snap = file->private_data;
++
++	if (snap) {
++		kvfree(snap->buf);
++		kfree(snap);
++	}
++	return 0;
++}
++
++static const struct file_operations apple_rtkit_ioreport_raw_fops = {
++	.owner = THIS_MODULE,
++	.open = apple_rtkit_ioreport_raw_open,
++	.read = apple_rtkit_ioreport_raw_read,
++	.release = apple_rtkit_ioreport_raw_release,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations apple_rtkit_ioreport_peek_fops = {
++	.owner = THIS_MODULE,
++	.open = apple_rtkit_ioreport_peek_open,
++	.read = apple_rtkit_ioreport_raw_read,
++	.release = apple_rtkit_ioreport_raw_release,
++	.llseek = default_llseek,
++};
++
++static int apple_rtkit_ioreport_info_show(struct seq_file *m, void *unused)
++{
++	struct apple_rtkit *rtk = m->private;
++	u8 hdr[16];
++	size_t buf_size = 0;
++	bool has_hdr = false;
++
++	mutex_lock(&rtk->ioreport_lock);
++	if (!rtk->crashed && !rtk->shutting_down &&
++	    (rtk->ioreport_buffer.buffer || rtk->ioreport_buffer.iomem)) {
++		buf_size = rtk->ioreport_buffer.size;
++		if (buf_size >= sizeof(hdr)) {
++			apple_rtkit_memcpy(rtk, hdr, &rtk->ioreport_buffer,
++					   0, sizeof(hdr));
++			has_hdr = true;
++		}
++	}
++	mutex_unlock(&rtk->ioreport_lock);
++
++	seq_printf(m, "dev=%s\n", dev_name(rtk->dev));
++	seq_printf(m, "running=%d\n", apple_rtkit_is_running(rtk));
++	seq_printf(m, "crashed=%d\n", rtk->crashed);
++	seq_printf(m, "ep4_present=%d\n",
++		   test_bit(APPLE_RTKIT_EP_IOREPORT, rtk->endpoints));
++	seq_printf(m, "ep4_started=%d\n",
++		   test_bit(APPLE_RTKIT_EP_IOREPORT, rtk->started));
++	seq_printf(m, "buffer_size=%zu\n", buf_size);
++	if (has_hdr) {
++		seq_printf(m, "hdr_magic=0x%08x\n", get_unaligned_le32(hdr));
++		seq_printf(m, "hdr_channels=%u\n", get_unaligned_le32(hdr + 4));
++		seq_printf(m, "hdr_timestamp=%llu\n",
++			   get_unaligned_le64(hdr + 8));
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(apple_rtkit_ioreport_info);
++
++static void apple_rtkit_debugfs_init(struct apple_rtkit *rtk)
++{
++	if (!rtk->dev || !rtk->dev->of_node)
++		return;
++	if (!of_device_is_compatible(rtk->dev->of_node, "apple,t8132-pmp-v2") &&
++	    !of_device_is_compatible(rtk->dev->of_node, "apple,t6000-pmp-v2"))
++		return;
++
++	rtk->debugfs = debugfs_create_dir("apple-pmp", NULL);
++	debugfs_create_file("ioreport_raw", 0444, rtk->debugfs, rtk,
++			    &apple_rtkit_ioreport_raw_fops);
++	debugfs_create_file("ioreport_peek", 0444, rtk->debugfs, rtk,
++			    &apple_rtkit_ioreport_peek_fops);
++	debugfs_create_file("ioreport_info", 0444, rtk->debugfs, rtk,
++			    &apple_rtkit_ioreport_info_fops);
++}
++
++static void apple_rtkit_debugfs_remove(struct apple_rtkit *rtk)
++{
++	debugfs_remove_recursive(rtk->debugfs);
++	rtk->debugfs = NULL;
++}
++#else
++static inline void apple_rtkit_debugfs_init(struct apple_rtkit *rtk)
++{
++}
++
++static inline void apple_rtkit_debugfs_remove(struct apple_rtkit *rtk)
++{
++}
++#endif
++
+ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
+ {
+ 	u64 msg;
+@@ -1932,6 +2116,8 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
+ 	if (ret)
+ 		goto stop_rx;
+ 
++	apple_rtkit_debugfs_init(rtk);
++
+ 	return rtk;
+ 
+ stop_rx:
+@@ -2758,6 +2944,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_wake_retained);
+ 
+ void apple_rtkit_free(struct apple_rtkit *rtk)
+ {
++	apple_rtkit_debugfs_remove(rtk);
+ 	apple_rtkit_stop_rx(rtk);
+ 
+ 	apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
+@@ -2777,6 +2964,8 @@ EXPORT_SYMBOL_GPL(apple_rtkit_free);
+ 
+ void apple_rtkit_free_retaining_buffers(struct apple_rtkit *rtk)
+ {
++	apple_rtkit_debugfs_remove(rtk);
++
+ 	/* No callback or worker may retain the consumer's context after return. */
+ 	apple_rtkit_stop_rx(rtk);
+ 

@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 18:38:33 -0600
+Subject: [PATCH] soc/apple: mcc: enable T8132 entry replay across
+ probe/resume and match macOS dcal_props
+
+Enable T8132 AMCC entry replay by default (keeping t8132_entry_replay
+boot-only 0444 so live SLC apertures are never mutated at runtime) and
+preserve it across deep-sleep resume:
+
+- Save plane_size[2] alongside plane_pa[2] in struct apple_mcc during
+  apple_mcc_probe() and refactor apple_mcc_replay_t8132() to take only
+  struct apple_mcc so it can run with zero allocations from resume_noirq.
+- Call apple_mcc_replay_t8132() in apple_mcc_resume_noirq() when
+  sleep_disabled is set (deep sleep only, never s2idle) immediately
+  before apple_mcc_enable_t8132() re-enables SLC allocation.
+- Add KUnit coverage in mcc-test.c verifying all 119 entry writes,
+  aperture bounds clamping, s2idle no-op, and deep-sleep resume replay
+  ordering before SLC enable.
+- Update iomfb_m4 default dcal_props[] to match macOS
+  IOMobileFramebufferShim defaults ({28,0}, {29,0}, {35,0}, {42,0},
+  {166,1} alongside {103,0}) so 2D temperature correction does not
+  abort Hardware Replay.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c |  13 ++--
+ drivers/soc/apple/mcc-test.c     | 123 +++++++++++++++++++++++++++++++
+ drivers/soc/apple/mcc.c          |  65 ++++++++++------
+ 3 files changed, 173 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 59a113d38..ec58ab0da 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -260,10 +260,11 @@ static unsigned int blm_props_count = 7;
+  * APTPDCEnable 181, APTPDCEnablePM 182, VUCEnable 216, disableBLKSFComp 253
+  * and enableDisplayTMDpc 254. Brightness levels, caps and counters, logging,
+  * test and capability entries are left to the firmware. Sent after the BLM
+- * set through the same applyProperty path; empty sends nothing. The values are
+- * those of macOS's unlocked desktop: its lock screen turns brightness and
+- * temperature compensation, 2D temperature correction and uniformity2D off
+- * and scales EDR in the GP, and the desktop turns them back.
++ * set through the same applyProperty path; empty sends nothing. Values match
++ * macOS's IOMobileFramebufferShim store (brightness and temperature
++ * compensation 28/29, 2D temperature correction 35, uniformity2D 42 and
++ * APTEnablePRC 103 disabled; edrScaleinGP 166 enabled) so 2D temperature
++ * correction does not abort Hardware Replay.
+  */
+ static const u16 dcp_m4_dcal_prop_ids[] = {
+ 	28, 29, 30, 31, 35, 36, 42, 47, 50, 67, 72, 73, 103, 127, 128, 129,
+@@ -271,10 +272,10 @@ static const u16 dcp_m4_dcal_prop_ids[] = {
+ };
+ 
+ static struct dcp_m4_blm_prop dcal_props[DCP_M4_PROPS_MAX] = {
+-	{ 28, 1 }, { 29, 1 }, { 30, 1 }, { 31, 1 }, { 35, 1 }, { 36, 0 }, { 42, 1 },
++	{ 28, 0 }, { 29, 0 }, { 30, 1 }, { 31, 1 }, { 35, 0 }, { 36, 0 }, { 42, 0 },
+ 	{ 47, 1 }, { 50, 1 }, { 67, 1 }, { 72, 1 }, { 73, 1 }, { 103, 0 },
+ 	{ 127, 1 }, { 128, 9 }, { 129, 50000 }, { 145, 1 }, { 147, 1 }, { 150, 0 },
+-	{ 153, 0 }, { 159, 1 }, { 160, 1 }, { 161, 0 }, { 166, 0 }, { 180, 1 },
++	{ 153, 0 }, { 159, 1 }, { 160, 1 }, { 161, 0 }, { 166, 1 }, { 180, 1 },
+ 	{ 181, 1 }, { 182, 1 }, { 216, 1 }, { 253, 0 }, { 254, 1 },
+ };
+ 
+diff --git a/drivers/soc/apple/mcc-test.c b/drivers/soc/apple/mcc-test.c
+index b935416f8..037ac3f20 100644
+--- a/drivers/soc/apple/mcc-test.c
++++ b/drivers/soc/apple/mcc-test.c
+@@ -13,8 +13,51 @@ struct apple_mcc_test {
+ 	u32 dcs_val[MCC_T8132_DCS_MAX_CH];
+ 	unsigned int dcs_reads[MCC_T8132_DCS_MAX_CH];
+ 	unsigned int dcs_writes[MCC_T8132_DCS_MAX_CH];
++	unsigned int replay_writes;
++	unsigned int replay_first_plane;
++	u64 replay_first_off;
++	u8 replay_first_width;
++	u64 replay_first_val;
++	unsigned int replay_last_plane;
++	u64 replay_last_off;
++	u64 replay_last_val;
++	unsigned int replay_slot5_hits;
++	unsigned int t8132_enable_calls;
++	unsigned int t8132_enable_saw_replayed;
+ };
+ 
++static void apple_mcc_test_replay_write(struct apple_mcc *mcc,
++					unsigned int plane, u64 offset,
++					u8 width, u64 value)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct apple_mcc_test *ctx = test->priv;
++
++	if (!ctx->replay_writes) {
++		ctx->replay_first_plane = plane;
++		ctx->replay_first_off = offset;
++		ctx->replay_first_width = width;
++		ctx->replay_first_val = value;
++	}
++	ctx->replay_last_plane = plane;
++	ctx->replay_last_off = offset;
++	ctx->replay_last_val = value;
++	if ((offset == 0x24068 || offset == 0x64068) &&
++	    value == 0xff000000000ULL)
++		ctx->replay_slot5_hits++;
++	ctx->replay_writes++;
++}
++
++static int apple_mcc_test_enable_t8132(struct apple_mcc *mcc)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct apple_mcc_test *ctx = test->priv;
++
++	ctx->t8132_enable_calls++;
++	ctx->t8132_enable_saw_replayed = ctx->replay_writes;
++	return 0;
++}
++
+ static u32 apple_mcc_test_dramcfg_read(struct apple_mcc *mcc, unsigned int ch)
+ {
+ 	struct kunit *test = kunit_get_current_test();
+@@ -147,6 +190,8 @@ static struct apple_mcc_test *apple_mcc_test_alloc_t8132(struct kunit *test)
+ 	mcc->nr_planes = 2;
+ 	mcc->plane_pa[0] = 0x220000000ULL;
+ 	mcc->plane_pa[1] = 0x222000000ULL;
++	mcc->plane_size[0] = 0x1c1c04;
++	mcc->plane_size[1] = 0x1c1c04;
+ 	for (ch = 0; ch < MCC_T8132_DCS_MAX_CH; ch++) {
+ 		mcc->dcs_regs[ch] = (__force void __iomem *)(uintptr_t)(0x1000 + ch * 0x100);
+ 		ctx->dcs_val[ch] = 0x0813057fU;
+@@ -223,6 +268,82 @@ static void apple_mcc_test_t8132_dramcfg_toggle_and_restore(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, mcc->dramcfg_active, 0UL);
+ }
+ 
++static void apple_mcc_test_t8132_entry_replay(struct kunit *test)
++{
++	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
++	struct apple_mcc *mcc = &ctx->mcc;
++
++	kunit_activate_static_stub(test, apple_mcc_replay_write,
++				   apple_mcc_test_replay_write);
++
++	KUNIT_EXPECT_TRUE(test, t8132_entry_replay);
++	apple_mcc_replay_t8132(mcc);
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes,
++			(unsigned int)ARRAY_SIZE(mcc_t8132_entry_seq));
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes, 119U);
++	KUNIT_EXPECT_EQ(test, ctx->replay_first_plane, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->replay_first_off, 0x24098ULL);
++	KUNIT_EXPECT_EQ(test, ctx->replay_first_width, (u8)8);
++	KUNIT_EXPECT_EQ(test, ctx->replay_first_val, 0xff000000000ULL);
++	KUNIT_EXPECT_EQ(test, ctx->replay_last_plane, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->replay_last_off, 0x67000ULL);
++	KUNIT_EXPECT_EQ(test, ctx->replay_last_val, 0x1ULL);
++	KUNIT_EXPECT_EQ(test, ctx->replay_slot5_hits, 4U);
++
++	/* Truncated second aperture skips out-of-range writes safely. */
++	ctx->replay_writes = 0;
++	mcc->plane_size[1] = 0x24000;
++	apple_mcc_replay_t8132(mcc);
++	KUNIT_EXPECT_LT(test, ctx->replay_writes, 119U);
++	KUNIT_EXPECT_GT(test, ctx->replay_writes, 0U);
++}
++
++static void apple_mcc_test_t8132_resume_entry_replay(struct kunit *test)
++{
++	struct apple_mcc_test *ctx = apple_mcc_test_alloc_t8132(test);
++	struct apple_mcc *mcc = &ctx->mcc;
++	bool saved_replay = t8132_entry_replay;
++
++	dev_set_drvdata(mcc->dev, mcc);
++	kunit_activate_static_stub(test, apple_mcc_replay_write,
++				   apple_mcc_test_replay_write);
++	kunit_activate_static_stub(test, apple_mcc_enable_t8132,
++				   apple_mcc_test_enable_t8132);
++
++	/* s2idle keeps sleep_disabled false: never touch live AMCC apertures. */
++	t8132_entry_replay = true;
++	mcc->sleep_disabled = false;
++	mcc->enabled = true;
++	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 0U);
++
++	/* Deep-sleep wake replays all 119 entry words before enabling SLC. */
++	mcc->sleep_disabled = true;
++	mcc->enabled = false;
++	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes, 119U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_saw_replayed, 119U);
++	KUNIT_EXPECT_TRUE(test, mcc->enabled);
++	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
++
++	/* Opting out at boot skips entry replay while still enabling SLC. */
++	ctx->replay_writes = 0;
++	ctx->t8132_enable_calls = 0;
++	ctx->t8132_enable_saw_replayed = 0;
++	t8132_entry_replay = false;
++	mcc->sleep_disabled = true;
++	mcc->enabled = false;
++	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
++	KUNIT_EXPECT_EQ(test, ctx->replay_writes, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_saw_replayed, 0U);
++	KUNIT_EXPECT_TRUE(test, mcc->enabled);
++
++	t8132_entry_replay = saved_replay;
++}
++
+ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_partial_enable),
+ 	KUNIT_CASE(apple_mcc_test_quiesce),
+@@ -230,6 +351,8 @@ static struct kunit_case apple_mcc_test_cases[] = {
+ 	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_pa),
+ 	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_default_off),
+ 	KUNIT_CASE(apple_mcc_test_t8132_dramcfg_toggle_and_restore),
++	KUNIT_CASE(apple_mcc_test_t8132_entry_replay),
++	KUNIT_CASE(apple_mcc_test_t8132_resume_entry_replay),
+ 	{}
+ };
+ 
+diff --git a/drivers/soc/apple/mcc.c b/drivers/soc/apple/mcc.c
+index b9021e3cd..11cf6793c 100644
+--- a/drivers/soc/apple/mcc.c
++++ b/drivers/soc/apple/mcc.c
+@@ -51,6 +51,7 @@ struct apple_mcc {
+ 	struct device *dev;
+ 	void __iomem *planes[MCC_MAX_PLANES];
+ 	phys_addr_t plane_pa[2];
++	resource_size_t plane_size[2];
+ 	unsigned int nr_planes;
+ 	bool enabled;
+ 	bool retained;
+@@ -117,6 +118,9 @@ static int apple_mcc_enable_t8132(struct apple_mcc *mcc)
+ 	unsigned int p;
+ 	int ret;
+ 
++#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_enable_t8132, mcc);
++#endif
+ 	if (mcc->nr_planes != 2)
+ 		return -EINVAL;
+ 	for (p = 0; p < 4; p++) {
+@@ -275,40 +279,53 @@ static void apple_mcc_log_locks_t8132(struct apple_mcc *mcc)
+ #include "mcc-t8132-entry.h"
+ 
+ /*
+- * Test switch: before allocation is enabled, write the AMCC plane-enable and stage words
+- * macOS's kernel writes right after it starts (mcc-t8132-entry.h), in its order, through
+- * the apertures probe has mapped. Nothing outside them is mapped, read or written.
+- * Default N: nothing is written.
++ * Before allocation is enabled (at probe and after deep-sleep wake), write the
++ * AMCC plane-enable and stage words macOS's kernel writes right after it starts
++ * (mcc-t8132-entry.h), in its order, through the apertures probe has mapped.
++ * Nothing outside them is mapped, read or written. Boot-only (0444): mutating
++ * live AMCC apertures while SLC allocation is active can trigger fabric SErrors.
+  */
+-static bool t8132_entry_replay;
++static bool t8132_entry_replay = true;
+ module_param(t8132_entry_replay, bool, 0444);
+ MODULE_PARM_DESC(t8132_entry_replay,
+-		 "T8132: replay macOS's AMCC plane-enable and stage words at probe (default: N)");
++		 "T8132: replay macOS's AMCC plane-enable and stage words at probe and deep-sleep resume (default: Y)");
++
++static void apple_mcc_replay_write(struct apple_mcc *mcc, unsigned int plane,
++				   u64 offset, u8 width, u64 value)
++{
++#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_replay_write, mcc, plane, offset,
++				   width, value);
++#endif
++	if (width == 8)
++		writeq(value, mcc->planes[plane] + offset);
++	else
++		writel(value, mcc->planes[plane] + offset);
++}
+ 
+-static void apple_mcc_replay_t8132(struct platform_device *pdev, struct apple_mcc *mcc)
++static void apple_mcc_replay_t8132(struct apple_mcc *mcc)
+ {
+ 	unsigned int i, done = 0, skipped = 0;
+-	struct resource *res[2];
+ 
+-	for (i = 0; i < 2; i++) {
+-		res[i] = platform_get_resource(pdev, IORESOURCE_MEM, i);
+-		if (!res[i])
+-			return;
+-	}
++	if (mcc->nr_planes != 2 || !mcc->plane_size[0] || !mcc->plane_size[1])
++		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(mcc_t8132_entry_seq); i++) {
+ 		const struct mcc_t8132_entry_write *w = &mcc_t8132_entry_seq[i];
+-		unsigned int p = w->pa >= res[1]->start;
+-		u64 off = w->pa - res[p]->start;
++		unsigned int p = w->pa >= mcc->plane_pa[1];
++		u64 off;
+ 
+-		if (w->pa < res[p]->start || off + w->width > resource_size(res[p])) {
++		if (w->pa < mcc->plane_pa[p]) {
+ 			skipped++;
+ 			continue;
+ 		}
+-		if (w->width == 8)
+-			writeq(w->value, mcc->planes[p] + off);
+-		else
+-			writel(w->value, mcc->planes[p] + off);
++		off = w->pa - mcc->plane_pa[p];
++		if (w->width > mcc->plane_size[p] ||
++		    off > mcc->plane_size[p] - w->width) {
++			skipped++;
++			continue;
++		}
++		apple_mcc_replay_write(mcc, p, off, w->width, w->value);
+ 		udelay(1);
+ 		done++;
+ 	}
+@@ -523,8 +540,10 @@ static int apple_mcc_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, -EINVAL, "too many planes\n");
+ 		if (resource_size(res) < (mcc->retained ? 0x1c1c04 : 0x4000))
+ 			return dev_err_probe(dev, -EINVAL, "cache register aperture too small\n");
+-		if (mcc->retained && mcc->nr_planes < ARRAY_SIZE(mcc->plane_pa))
++		if (mcc->retained && mcc->nr_planes < ARRAY_SIZE(mcc->plane_pa)) {
+ 			mcc->plane_pa[mcc->nr_planes] = res->start;
++			mcc->plane_size[mcc->nr_planes] = resource_size(res);
++		}
+ 		mcc->planes[mcc->nr_planes] = devm_platform_ioremap_resource(pdev, mcc->nr_planes);
+ 		if (IS_ERR(mcc->planes[mcc->nr_planes]))
+ 			return PTR_ERR(mcc->planes[mcc->nr_planes]);
+@@ -539,7 +558,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
+ 	if (mcc->retained && mcc->nr_planes == 2)
+ 		apple_mcc_log_locks_t8132(mcc);
+ 	if (mcc->retained && mcc->nr_planes == 2 && t8132_entry_replay)
+-		apple_mcc_replay_t8132(pdev, mcc);
++		apple_mcc_replay_t8132(mcc);
+ 
+ 	platform_set_drvdata(pdev, mcc);
+ 	if (mcc->retained && mcc->nr_planes == 2) {
+@@ -645,6 +664,8 @@ static int apple_mcc_resume_noirq(struct device *dev)
+ 	if (!mcc->sleep_disabled)
+ 		return 0;
+ 	mcc->sleep_disabled = false;
++	if (mcc->retained && mcc->nr_planes == 2 && t8132_entry_replay)
++		apple_mcc_replay_t8132(mcc);
+ 	/* Only a performance setting: a cache not ready after the wake stays off. */
+ 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+ 	mcc->enabled = !ret;

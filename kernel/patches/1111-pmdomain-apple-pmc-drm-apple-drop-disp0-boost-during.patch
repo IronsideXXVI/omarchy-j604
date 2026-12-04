@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 23:38:25 -0600
+Subject: [PATCH] pmdomain: apple-pmc, drm/apple: drop disp0 boost during
+ idle replay
+
+On T8132 (M4), clearing the internal display PMC boost interface enable
+bit 0 (0x3828ac028) while the panel is parked in Hardware Replay
+idle_state 4 saves ~12 mW on PPSR with zero display faults, while
+active 120 Hz scanout requires boost enabled (VNOM).
+
+Add an O(1), atomic-safe helper in apple-pmc:
+- Track idle_boost_off on struct apple_pmc_domain and export
+  apple_pmc_disp0_set_idle_boost(bool on) using
+  READ_ONCE(apple_pmc_ap_floor_pmc) and raw_spin_lock_irqsave(&pmc->lock)
+  (no OF lookups, safe from dcp_m4_failed() RX/crash context).
+- Fix the consumer_off race in apple_pmc_interface_consumer_set(dom, false)
+  by saving consumer_boost = boost_was || dom->idle_boost_off and clearing
+  idle_boost_off, so DPMS wake never restores boost_enable = 0 during
+  active 120 Hz scanout.
+- Clear idle_boost_off (and restore boost_enable if needed) in
+  apple_pmc_resume_early() and report idle_boost_off in apple-pmc debugfs.
+
+Wire iomfb_m4 to drop disp0 boost strictly during internal
+D117(state == 4), gated by 0644 module parameter idle_replay_boost_drop
+(default true), and restore it immediately on D117(state != 4), D578,
+non-idle-cache dcp_m4_runtime_swap_full() before A406,
+iomfb_m4_prc_reload(), iomfb_m4_blank(), dcp_m4_set_power_state(),
+iomfb_m4_power_gate(), iomfb_m4_power_ungate(), and dcp_m4_failed().
+Expose idle_boost_dropped in iomfb_m4 debugfs and add three KUnit tests
+in pmc-test.c covering idle boost toggle, the DPMS consumer_off/on race,
+and deep-sleep resume_early cleanup.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c  |  64 +++++++++++-
+ drivers/pmdomain/apple/pmc-test.c | 161 ++++++++++++++++++++++++++++++
+ drivers/pmdomain/apple/pmc.c      | 101 +++++++++++++++++--
+ include/linux/soc/apple/pmc.h     |  10 ++
+ 4 files changed, 326 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index cb099ede9..7fee37685 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -126,6 +126,11 @@ module_param(idle_frame_cacheable, bool, 0444);
+ MODULE_PARM_DESC(idle_frame_cacheable,
+ 		 "Internal panel: map DCP idle-cache surface without DART NO_CACHE so DISP0 can hit SLC Grp5 (default: Y)");
+ 
++static bool idle_replay_boost_drop = true;
++module_param(idle_replay_boost_drop, bool, 0644);
++MODULE_PARM_DESC(idle_replay_boost_drop,
++		 "T8132 internal panel: clear PMC disp0 boost interface enable bit 0 while in Hardware Replay idle_state 4 and restore it before any active swap or exit (default: on)");
++
+ static unsigned int idle_prc_reload = 1;
+ module_param(idle_prc_reload, uint, 0644);
+ MODULE_PARM_DESC(idle_prc_reload,
+@@ -809,6 +814,7 @@ struct iomfb_m4 {
+ 	 */
+ 	bool gate_capable;
+ 	bool gated;
++	bool idle_boost_dropped;
+ 	/*
+ 	 * An external DCP: whether the board describes its power-down for a
+ 	 * sleep that powers the SoC down (iomfb_m4_ext_power_gate()). Then
+@@ -1093,6 +1099,39 @@ static bool dcp_m4_reserved(struct iomfb_m4 *dcp, u64 pa, size_t size, bool oslo
+ 	return found;
+ }
+ 
++/*
++ * Drop or restore the internal panel's PMC disp0 boost interface bit while
++ * sitting in Hardware Replay idle_state 4. Dropping requires dcp->lock and
++ * an active, non-error internal panel; restoring is atomic-safe so
++ * dcp_m4_failed() can call it from RX/crash context without dcp->lock.
++ */
++static void iomfb_m4_idle_boost_restore(struct iomfb_m4 *dcp)
++{
++	int ret;
++
++	if (dcp->external || !READ_ONCE(dcp->idle_boost_dropped))
++		return;
++	ret = apple_pmc_disp0_set_idle_boost(true);
++	if (!ret || ret == -ENODEV || ret == -EOPNOTSUPP)
++		WRITE_ONCE(dcp->idle_boost_dropped, false);
++}
++
++static void iomfb_m4_idle_boost_drop(struct iomfb_m4 *dcp)
++{
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(idle_replay_boost_drop) ||
++	    dcp->display_off || dcp->gated || dcp->powered_off ||
++	    READ_ONCE(dcp->error) || READ_ONCE(dcp->idle_boost_dropped))
++		return;
++	if (!apple_pmc_disp0_set_idle_boost(false)) {
++		WRITE_ONCE(dcp->idle_boost_dropped, true);
++		/* Order idle_boost_dropped store before checking dcp->error. */
++		smp_mb();
++		if (READ_ONCE(dcp->error))
++			iomfb_m4_idle_boost_restore(dcp);
++	}
++}
++
+ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ {
+ 	unsigned long flags;
+@@ -1105,6 +1144,13 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ 	dcp->ready = false;
+ 	WRITE_ONCE(dcp->owner->crashed, true);
+ 	spin_unlock_irqrestore(&dcp->state_lock, flags);
++	if (!dcp->external) {
++		int boost_ret = apple_pmc_disp0_set_idle_boost(true);
++
++		if (!boost_ret || boost_ret == -ENODEV ||
++		    boost_ret == -EOPNOTSUPP)
++			WRITE_ONCE(dcp->idle_boost_dropped, false);
++	}
+ 	if (first)
+ 		dev_err(dcp->dev, "Retained DCP session quarantined: %d\n", error);
+ 	complete_all(&dcp->reply);
+@@ -2819,6 +2865,10 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 		r->idle_state = get_unaligned_le32(input);
+ 		r->idle_size = get_unaligned_le32((const u8 *)input + 4);
+ 		r->idle_flag = *((const u8 *)input + 8);
++		if (r->idle_state == 4)
++			iomfb_m4_idle_boost_drop(dcp);
++		else
++			iomfb_m4_idle_boost_restore(dcp);
+ 		if (r->idle_state)
+ 			return 0;
+ 		/* Leaving the cache completes every fence first. */
+@@ -2834,6 +2884,7 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 		 * refresh (state 6) ask for one; grant them only for the surface
+ 		 * this host registered.
+ 		 */
++		iomfb_m4_idle_boost_restore(dcp);
+ 		grant = r->idle_registered && !dcp->display_off && !dcp->powered_off;
+ 		r->idle_fences += grant;
+ 		put_unaligned_le32(grant, output);
+@@ -3785,6 +3836,9 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	u64 word;
+ 	int ret;
+ 
++	if (!ext && intent != DCP_M4_SWAP_INTENT_IDLE_CACHE)
++		iomfb_m4_idle_boost_restore(dcp);
++
+ 	if (((primary && frame) || (upper && upper->frame)) &&
+ 	    (ext ? !width || !height :
+ 	     !r->power_done || !r->background_done || !dcp->scanout))
+@@ -6265,6 +6319,7 @@ static void iomfb_m4_prc_reload(struct iomfb_m4 *dcp)
+ 	if (!r || dcp->external || dcp->powered_off || dcp->display_off ||
+ 	    dcp->gated || READ_ONCE(dcp->owner->quiescing))
+ 		return;
++	iomfb_m4_idle_boost_restore(dcp);
+ 
+ 	rc_103 = iomfb_m4_blm_send(dcp, DCP_M4_PROP_APT_ENABLE_PRC, 0, &st_103);
+ 	if (!rc_103) {
+@@ -6808,6 +6863,7 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 		return -ENODEV;
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
++	iomfb_m4_idle_boost_restore(dcp);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	/* Already blanked and powered down: nothing to swap or power down */
+ 	if (!ret && dcp->display_off && !dcp->active_frame.dva) {
+@@ -6885,6 +6941,7 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dcp->lock);
++	iomfb_m4_idle_boost_restore(dcp);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	if (!ret)
+ 		ret = dcp_m4_runtime_call_stream(dcp->runtime, 473, 1, false, &req,
+@@ -6963,6 +7020,7 @@ static int iomfb_m4_power_gate(struct iomfb_m4 *dcp)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dcp->lock);
++	iomfb_m4_idle_boost_restore(dcp);
+ 	if (!dcp->gate_capable || dcp->gated || !dcp->display_off || dcp->powered_off ||
+ 	    dcp->active_fb || dcp->lost_fb || dcp->active_frame.dva || dcp->transaction.calls)
+ 		return -EBUSY;
+@@ -7071,6 +7129,8 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
+ 	if (!ret) {
+ 		step = "PMC";
+ 		ret = apple_pmc_interface_consumer_on(dcp->dev);
++		if (!ret)
++			iomfb_m4_idle_boost_restore(dcp);
+ 	}
+ 	if (!ret) {
+ 		step = "DART";
+@@ -10176,10 +10236,10 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   r->pace_over_hist[3], r->pace_over_hist[4], r->pace_over_hist[5]);
+ 	}
+ 	if (r) {
+-		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu\n",
++		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu idle_boost_dropped=%u\n",
+ 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
+ 			   r->idle_fences, r->idle_registered, r->idle_entries,
+-			   dcp->idle_blm_swaps);
++			   dcp->idle_blm_swaps, READ_ONCE(dcp->idle_boost_dropped));
+ 		seq_printf(s, "idle_d117 size=%u flag=%u\n",
+ 			   r->idle_size, r->idle_flag);
+ 		seq_printf(s, "idle_wire mask=%#x backing=%llu ix=%u sid=%u cacheable=%u\n",
+diff --git a/drivers/pmdomain/apple/pmc-test.c b/drivers/pmdomain/apple/pmc-test.c
+index 5b8eb774f..76a600507 100644
+--- a/drivers/pmdomain/apple/pmc-test.c
++++ b/drivers/pmdomain/apple/pmc-test.c
+@@ -654,6 +654,164 @@ static void apple_pmc_test_t8140_ignores_pending_word(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, readl(reg) & 0xff, 0x35);
+ }
+ 
++/*
++ * T8132 disp0 idle boost drop/restore: clears and restores boost_enable BIT(0)
++ * cleanly, respects diagnostic boost_disable, and returns -EOPNOTSUPP on T8140.
++ */
++static void apple_pmc_test_disp0_idle_boost_toggle(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	bool saved_boost = READ_ONCE(t8132_disp0_boost_disable);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_boost_disable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	/* Drop boost during idle replay without disturbing BWR. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++
++	/* Second drop is idempotent. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	/* Restore brings boost_enable BIT(0) back and clears idle_boost_off. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(true), 0);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	/* Diagnostic boost_disable suppresses idle_boost_off tracking. */
++	WRITE_ONCE(t8132_disp0_boost_disable, true);
++	writel(0, pmc->rails + hw->boost_enable);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	/* Non-T8132 PMC without boost_enable returns -EOPNOTSUPP. */
++	pmc->hw = &apple_pmc_hw_t8140;
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_set_idle_boost(false), -EOPNOTSUPP);
++	pmc->hw = hw;
++
++	WRITE_ONCE(t8132_disp0_boost_disable, saved_boost);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/*
++ * DPMS consumer_off while idle_boost_off is active must save consumer_boost=true
++ * and clear idle_boost_off, so consumer_on wakes with boost_enable=BIT(0).
++ */
++static void apple_pmc_test_disp0_idle_boost_consumer_race(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	bool saved_boost = READ_ONCE(t8132_disp0_boost_disable);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(BIT(0), pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_boost_disable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	/* Consumer power-gate while boost is dropped for idle replay. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_bwr);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_boost);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	/* Idle drop while consumer_off must leave consumer_boost untouched. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_TRUE(test, dom.consumer_boost);
++
++	/* Consumer wake restores boost_enable=BIT(0) for active 120 Hz scanout. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
++	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	WRITE_ONCE(t8132_disp0_boost_disable, saved_boost);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
++/*
++ * Deep-sleep resume_early clears stale idle_boost_off and restores boost_enable
++ * if disp0 is not consumer-gated, without touching MMIO when consumer_off.
++ */
++static void apple_pmc_test_disp0_idle_boost_resume_early(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	bool saved_boost = READ_ONCE(t8132_disp0_boost_disable);
++	unsigned long flags;
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(0, pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_boost_disable, false);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_set_idle_boost(false), 0);
++	KUNIT_EXPECT_TRUE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_idle_boost_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++
++	/* If consumer_off is set, resume clears idle_boost_off without writing MMIO. */
++	dom.consumer_off = true;
++	dom.idle_boost_off = true;
++	writel(0, pmc->rails + hw->boost_enable);
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_idle_boost_resume_locked(pmc), 0);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++	KUNIT_EXPECT_FALSE(test, dom.idle_boost_off);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
++
++	WRITE_ONCE(t8132_disp0_boost_disable, saved_boost);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
+ /*
+  * T8132 disp0 BWR runtime toggle: sets BWR bit 0 without disturbing boost,
+  * survives DPMS consumer off/on save and restore, and restores saved_bwr on off.
+@@ -829,6 +987,9 @@ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_t8132_floor_update),
+ 	KUNIT_CASE(apple_pmc_test_t8132_pending_stuck),
+ 	KUNIT_CASE(apple_pmc_test_t8140_ignores_pending_word),
++	KUNIT_CASE(apple_pmc_test_disp0_idle_boost_toggle),
++	KUNIT_CASE(apple_pmc_test_disp0_idle_boost_consumer_race),
++	KUNIT_CASE(apple_pmc_test_disp0_idle_boost_resume_early),
+ 	KUNIT_CASE(apple_pmc_test_disp0_bwr_enable_toggle),
+ 	KUNIT_CASE(apple_pmc_test_disp0_boost_disable_toggle),
+ 	KUNIT_CASE(apple_pmc_test_disp0_toggle_io_error),
+diff --git a/drivers/pmdomain/apple/pmc.c b/drivers/pmdomain/apple/pmc.c
+index 09fd6689a..a8374caaf 100644
+--- a/drivers/pmdomain/apple/pmc.c
++++ b/drivers/pmdomain/apple/pmc.c
+@@ -173,6 +173,8 @@ struct apple_pmc {
+  *	and restores its bits (apple_pmc_interface_consumer_off())
+  * @consumer_off: with @consumer_switched, cleared by its consumer, and the
+  *	bits it had then (@consumer_bwr, @consumer_boost); protected by pmc->lock
++ * @idle_boost_off: with @consumer_switched, boost bit cleared during display
++ *	idle replay; protected by pmc->lock
+  */
+ struct apple_pmc_domain {
+ 	struct generic_pm_domain genpd;
+@@ -193,6 +195,7 @@ struct apple_pmc_domain {
+ 	bool consumer_off;
+ 	bool consumer_bwr;
+ 	bool consumer_boost;
++	bool idle_boost_off;
+ 	bool provider;
+ };
+ 
+@@ -981,19 +984,23 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
+ 		if (!ret)
+ 			dom->consumer_off = false;
+ 	} else {
++		bool boost_was = !!(apple_pmc_interface_read(pmc, hw->boost_enable) &
++				    BIT(dom->boost_bit));
++
+ 		dom->consumer_bwr = apple_pmc_interface_read(pmc, hw->bwr_enable) &
+ 				    BIT(dom->bwr_bit);
+-		dom->consumer_boost = apple_pmc_interface_read(pmc, hw->boost_enable) &
+-				      BIT(dom->boost_bit);
++		dom->consumer_boost = boost_was || dom->idle_boost_off;
+ 		ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit, false);
+ 		if (!ret) {
+ 			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit, false);
+ 			if (ret)
+ 				apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit,
+-							   dom->consumer_boost);
++							   boost_was);
+ 		}
+-		if (!ret)
++		if (!ret) {
++			dom->idle_boost_off = false;
+ 			dom->consumer_off = true;
++		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+ 
+@@ -1032,11 +1039,15 @@ static int apple_pmc_disp0_iface_apply(struct apple_pmc *pmc, bool is_boost,
+ 		ret = -ENODEV;
+ 	} else if (is_boost) {
+ 		target = val ? false : !!(pmc->saved_boost & BIT(dom->boost_bit));
+-		if (dom->consumer_off)
++		if (dom->consumer_off) {
+ 			dom->consumer_boost = target;
+-		else
++			dom->idle_boost_off = false;
++		} else {
+ 			ret = apple_pmc_interface_update(pmc, hw->boost_enable,
+ 							 dom->boost_bit, target);
++			if (!ret)
++				dom->idle_boost_off = false;
++		}
+ 	} else {
+ 		target = val ? true : !!(pmc->saved_bwr & BIT(dom->bwr_bit));
+ 		if (dom->consumer_off)
+@@ -1163,6 +1174,50 @@ int apple_pmc_interface_consumer_on(struct device *consumer)
+ }
+ EXPORT_SYMBOL_GPL(apple_pmc_interface_consumer_on);
+ 
++int apple_pmc_disp0_set_idle_boost(bool on)
++{
++	struct apple_pmc *pmc = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw;
++	struct apple_pmc_domain *dom;
++	unsigned long flags;
++	int ret = 0;
++
++	if (!pmc)
++		return -ENODEV;
++	hw = pmc->hw;
++	if (!hw->bwr_enable || !hw->boost_enable)
++		return -EOPNOTSUPP;
++
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	dom = apple_pmc_find_disp0_interface(pmc);
++	if (!dom) {
++		ret = -ENODEV;
++	} else if (!on) {
++		if (!dom->consumer_off && !dom->idle_boost_off &&
++		    !READ_ONCE(t8132_disp0_boost_disable) &&
++		    (pmc->saved_boost & BIT(dom->boost_bit))) {
++			ret = apple_pmc_interface_update(pmc, hw->boost_enable,
++							 dom->boost_bit, false);
++			if (!ret)
++				dom->idle_boost_off = true;
++		}
++	} else if (dom->idle_boost_off) {
++		if (!dom->consumer_off &&
++		    !READ_ONCE(t8132_disp0_boost_disable)) {
++			bool target = !!(pmc->saved_boost & BIT(dom->boost_bit));
++
++			ret = apple_pmc_interface_update(pmc, hw->boost_enable,
++							 dom->boost_bit, target);
++		}
++		if (!ret)
++			dom->idle_boost_off = false;
++	}
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(apple_pmc_disp0_set_idle_boost);
++
+ static int apple_pmc_domain_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct apple_pmc_domain *dom = genpd_to_apple_pmc_domain(genpd);
+@@ -1535,6 +1590,7 @@ static int apple_pmc_status_show(struct seq_file *s, void *unused)
+ 		struct apple_pmc_domain *disp0;
+ 		unsigned long flags;
+ 		bool consumer_off = false;
++		bool idle_boost_off = false;
+ 
+ 		seq_printf(s, "bwr enable: %#010x (saved %#010x)\n",
+ 			   apple_pmc_interface_read(pmc, hw->bwr_enable),
+@@ -1544,12 +1600,15 @@ static int apple_pmc_status_show(struct seq_file *s, void *unused)
+ 			   pmc->saved_boost);
+ 		raw_spin_lock_irqsave(&pmc->lock, flags);
+ 		disp0 = apple_pmc_find_disp0_interface(pmc);
+-		if (disp0)
++		if (disp0) {
+ 			consumer_off = disp0->consumer_off;
++			idle_boost_off = disp0->idle_boost_off;
++		}
+ 		raw_spin_unlock_irqrestore(&pmc->lock, flags);
+ 		if (disp0)
+-			seq_printf(s, "disp0 bwr_enable=%u boost_disable=%u consumer_off=%u\n",
++			seq_printf(s, "disp0 bwr_enable=%u idle_boost_off=%u boost_disable=%u consumer_off=%u\n",
+ 				   READ_ONCE(t8132_disp0_bwr_enable),
++				   idle_boost_off,
+ 				   READ_ONCE(t8132_disp0_boost_disable),
+ 				   consumer_off);
+ 	}
+@@ -1843,6 +1902,30 @@ static const struct apple_pmc_hw apple_pmc_hw_t6050 = {
+ 	.has_pending = true,
+ };
+ 
++/* Caller holds pmc->lock. Clear stale idle-boost drop after deep sleep. */
++static int apple_pmc_disp0_idle_boost_resume_locked(struct apple_pmc *pmc)
++{
++	struct apple_pmc_domain *dom;
++	bool was_idle_boost_off;
++
++	if (!pmc->hw->bwr_enable || !pmc->hw->boost_enable)
++		return 0;
++
++	dom = apple_pmc_find_disp0_interface(pmc);
++	if (!dom)
++		return 0;
++
++	was_idle_boost_off = dom->idle_boost_off;
++	dom->idle_boost_off = false;
++	if (!dom->consumer_off && was_idle_boost_off &&
++	    !READ_ONCE(t8132_disp0_boost_disable) &&
++	    (pmc->saved_boost & BIT(dom->boost_bit)))
++		return apple_pmc_interface_update(pmc, pmc->hw->boost_enable,
++						  dom->boost_bit, true);
++
++	return 0;
++}
++
+ /*
+  * A system sleep that reached the hardware may have taken the enables and floors
+  * with it. Put back what the driver's books say: these are no-ops if they stayed.
+@@ -1866,6 +1949,8 @@ static int apple_pmc_resume_early(struct device *dev)
+ 			ret = ret ?: err;
+ 		}
+ 	}
++	err = apple_pmc_disp0_idle_boost_resume_locked(pmc);
++	ret = ret ?: err;
+ 	if (pmc->hw->bwr_enable && pmc->hw->boost_enable) {
+ 		struct apple_pmc_domain *dom;
+ 
+diff --git a/include/linux/soc/apple/pmc.h b/include/linux/soc/apple/pmc.h
+index f2db3e1d3..7206dc290 100644
+--- a/include/linux/soc/apple/pmc.h
++++ b/include/linux/soc/apple/pmc.h
+@@ -41,6 +41,11 @@ void apple_pmc_ap_floor_put(u32 floor);
+ int apple_pmc_interface_consumer_check(struct device *consumer);
+ int apple_pmc_interface_consumer_off(struct device *consumer);
+ int apple_pmc_interface_consumer_on(struct device *consumer);
++/*
++ * Drop, and later restore, the internal display pipe's boost interface enable
++ * while the panel is in Hardware Replay idle caching. Atomic-safe.
++ */
++int apple_pmc_disp0_set_idle_boost(bool on);
+ #else
+ static inline int apple_pmc_ap_floor_get(u32 floor)
+ {
+@@ -66,6 +71,11 @@ static inline int apple_pmc_interface_consumer_on(struct device *consumer)
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline int apple_pmc_disp0_set_idle_boost(bool on)
++{
++	return 0;
++}
++
+ static inline unsigned int apple_pmc_rail_count(struct device *pmc)
+ {
+ 	return 0;

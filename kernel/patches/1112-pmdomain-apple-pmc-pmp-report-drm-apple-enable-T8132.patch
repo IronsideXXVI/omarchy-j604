@@ -1,0 +1,634 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 4 Dec 2026 01:54:08 -0600
+Subject: [PATCH] pmdomain: apple-pmc, pmp-report, drm/apple: enable T8132
+ disp0 BWR and idle Grp5 MCC quota by default
+
+Promote the remaining T8132 (M4) internal-display idle power savings to
+default-on at boot while preserving clean runtime opt-outs, DPMS
+power-gate/ungate, deep sleep, and error recovery:
+
+- apple-pmc: promote t8132_disp0_bwr_enable to default true (keeping
+  t8132_disp0_boost_disable default false) and apply BWR interface
+  enable bit 0 (0x3828ac020 |= BIT(0)) in apple_pmc_probe() via
+  apple_pmc_disp0_init_bwr(). Leave pmc->saved_bwr untouched so runtime
+  opt-out and teardown restore the bootloader state, while existing
+  consumer_off/on and resume_early paths preserve BWR across DPMS and
+  deep sleep.
+- apple-pmp-report: deduplicate the apple_pmp_report_set_disp_mcc_quota()
+  declaration/stub in pmp-report.h, let a manual t8132_disp_mcc=1
+  override shield entry 441 from dynamic API clears, and reset the T8132
+  MCC sequence and quota shadows on deep-sleep lost_power wake so
+  post-wake writes re-seed cleanly from PMP ack sequence 1.
+- drm/apple (iomfb_m4): wire apple_pmp_report_set_disp_mcc_quota(0x15b)
+  on internal Hardware Replay D117(state == 4) entry (before dropping
+  disp0 boost) and clear to 0 on D117(state != 4), D578, non-idle-cache
+  swaps, PRC reload, blank, power state change, power gate/ungate,
+  suspend, shutdown, recovery, and quiesce, gated by 0644 module
+  parameter idle_replay_mcc_quota (default true). Clear asynchronously
+  via idle_mcc_clear_work from dcp_m4_failed() so RX/crash context never
+  sleeps, and report idle_mcc_active in iomfb_m4 debugfs.
+
+Add KUnit tests in pmc-test.c and pmp-report-start-test.c covering
+default-on BWR probe init/DPMS/opt-out/-EIO, static t8132_disp_mcc
+override protection, and lost_power wake seq/shadow reset.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/iomfb_m4.c              |  96 ++++++++++++++-
+ drivers/pmdomain/apple/pmc-test.c             |  67 +++++++++++
+ drivers/pmdomain/apple/pmc.c                  |  33 +++++-
+ .../pmdomain/apple/pmp-report-start-test.c    | 111 ++++++++++++++++++
+ drivers/pmdomain/apple/pmp-report.c           |  12 +-
+ include/linux/soc/apple/pmp-report.h          |  11 --
+ 6 files changed, 310 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 7fee37685..b2fcc898e 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -53,6 +53,7 @@
+ #include <linux/soc/apple/dart-cio.h>
+ #include <linux/soc/apple/rtkit.h>
+ #include <linux/soc/apple/pmp-display.h>
++#include <linux/soc/apple/pmp-report.h>
+ #include <linux/soc/apple/pmc.h>
+ #include <linux/soc/apple/pmgr-pwrstate.h>
+ 
+@@ -131,6 +132,13 @@ module_param(idle_replay_boost_drop, bool, 0644);
+ MODULE_PARM_DESC(idle_replay_boost_drop,
+ 		 "T8132 internal panel: clear PMC disp0 boost interface enable bit 0 while in Hardware Replay idle_state 4 and restore it before any active swap or exit (default: on)");
+ 
++#define DCP_M4_IDLE_MCC_QUOTA		0x15bU
++
++static bool idle_replay_mcc_quota = true;
++module_param(idle_replay_mcc_quota, bool, 0644);
++MODULE_PARM_DESC(idle_replay_mcc_quota,
++		 "T8132 internal panel: request PMP display Grp5 MCC quota (0x15b) while in Hardware Replay idle_state 4 and clear it on exit (default: on)");
++
+ static unsigned int idle_prc_reload = 1;
+ module_param(idle_prc_reload, uint, 0644);
+ MODULE_PARM_DESC(idle_prc_reload,
+@@ -815,6 +823,8 @@ struct iomfb_m4 {
+ 	bool gate_capable;
+ 	bool gated;
+ 	bool idle_boost_dropped;
++	bool idle_mcc_active;
++	struct work_struct idle_mcc_clear_work;
+ 	/*
+ 	 * An external DCP: whether the board describes its power-down for a
+ 	 * sleep that powers the SoC down (iomfb_m4_ext_power_gate()). Then
+@@ -1132,6 +1142,56 @@ static void iomfb_m4_idle_boost_drop(struct iomfb_m4 *dcp)
+ 	}
+ }
+ 
++/*
++ * Request or clear the T8132 internal display's PMP Grp5 MCC system-cache
++ * quota (0x15b) while parked in Hardware Replay idle_state 4, matching macOS.
++ * apple_pmp_report_set_disp_mcc_quota() acquires apple_pmp_reports_lock and
++ * may sleep polling PMP acknowledgment, so callers must run in process context
++ * holding dcp->lock; dcp_m4_failed() schedules idle_mcc_clear_work instead so
++ * RX/crash context never sleeps.
++ */
++static void iomfb_m4_idle_mcc_clear(struct iomfb_m4 *dcp)
++{
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(dcp->idle_mcc_active))
++		return;
++	ret = apple_pmp_report_set_disp_mcc_quota(0);
++	if (!ret || ret == -ENODEV || ret == -EOPNOTSUPP || ret == -ETIMEDOUT)
++		WRITE_ONCE(dcp->idle_mcc_active, false);
++}
++
++static void iomfb_m4_idle_mcc_set(struct iomfb_m4 *dcp)
++{
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(idle_replay_mcc_quota) ||
++	    dcp->display_off || dcp->gated || dcp->powered_off ||
++	    READ_ONCE(dcp->error) || READ_ONCE(dcp->idle_mcc_active))
++		return;
++	ret = apple_pmp_report_set_disp_mcc_quota(DCP_M4_IDLE_MCC_QUOTA);
++	if (!ret || ret == -ETIMEDOUT) {
++		WRITE_ONCE(dcp->idle_mcc_active, true);
++		/* Order idle_mcc_active store before checking dcp->error. */
++		smp_mb();
++		if (READ_ONCE(dcp->error))
++			iomfb_m4_idle_mcc_clear(dcp);
++	}
++}
++
++static void iomfb_m4_idle_mcc_clear_work(struct work_struct *work)
++{
++	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4,
++					    idle_mcc_clear_work);
++
++	mutex_lock(&dcp->lock);
++	if (READ_ONCE(dcp->error))
++		iomfb_m4_idle_mcc_clear(dcp);
++	mutex_unlock(&dcp->lock);
++}
++
+ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ {
+ 	unsigned long flags;
+@@ -1150,6 +1210,10 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ 		if (!boost_ret || boost_ret == -ENODEV ||
+ 		    boost_ret == -EOPNOTSUPP)
+ 			WRITE_ONCE(dcp->idle_boost_dropped, false);
++		/* Order dcp->error store before reading idle_mcc_active. */
++		smp_mb();
++		if (READ_ONCE(dcp->idle_mcc_active))
++			schedule_work(&dcp->idle_mcc_clear_work);
+ 	}
+ 	if (first)
+ 		dev_err(dcp->dev, "Retained DCP session quarantined: %d\n", error);
+@@ -2865,10 +2929,13 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 		r->idle_state = get_unaligned_le32(input);
+ 		r->idle_size = get_unaligned_le32((const u8 *)input + 4);
+ 		r->idle_flag = *((const u8 *)input + 8);
+-		if (r->idle_state == 4)
++		if (r->idle_state == 4) {
++			iomfb_m4_idle_mcc_set(dcp);
+ 			iomfb_m4_idle_boost_drop(dcp);
+-		else
++		} else {
+ 			iomfb_m4_idle_boost_restore(dcp);
++			iomfb_m4_idle_mcc_clear(dcp);
++		}
+ 		if (r->idle_state)
+ 			return 0;
+ 		/* Leaving the cache completes every fence first. */
+@@ -2885,6 +2952,7 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 		 * this host registered.
+ 		 */
+ 		iomfb_m4_idle_boost_restore(dcp);
++		iomfb_m4_idle_mcc_clear(dcp);
+ 		grant = r->idle_registered && !dcp->display_off && !dcp->powered_off;
+ 		r->idle_fences += grant;
+ 		put_unaligned_le32(grant, output);
+@@ -3836,8 +3904,10 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	u64 word;
+ 	int ret;
+ 
+-	if (!ext && intent != DCP_M4_SWAP_INTENT_IDLE_CACHE)
++	if (!ext && intent != DCP_M4_SWAP_INTENT_IDLE_CACHE) {
+ 		iomfb_m4_idle_boost_restore(dcp);
++		iomfb_m4_idle_mcc_clear(dcp);
++	}
+ 
+ 	if (((primary && frame) || (upper && upper->frame)) &&
+ 	    (ext ? !width || !height :
+@@ -4598,6 +4668,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
+ 	INIT_DELAYED_WORK(&dcp->recover_work, iomfb_m4_recover_work);
+ 	spin_lock_init(&dcp->retire_lock);
+ 	INIT_WORK(&dcp->retire_work, iomfb_m4_retire_work);
++	INIT_WORK(&dcp->idle_mcc_clear_work, iomfb_m4_idle_mcc_clear_work);
+ 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
+ 		ret = -EBUSY;
+ 		goto release;
+@@ -6320,6 +6391,7 @@ static void iomfb_m4_prc_reload(struct iomfb_m4 *dcp)
+ 	    dcp->gated || READ_ONCE(dcp->owner->quiescing))
+ 		return;
+ 	iomfb_m4_idle_boost_restore(dcp);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 
+ 	rc_103 = iomfb_m4_blm_send(dcp, DCP_M4_PROP_APT_ENABLE_PRC, 0, &st_103);
+ 	if (!rc_103) {
+@@ -6864,6 +6936,7 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
+ 	iomfb_m4_idle_boost_restore(dcp);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	/* Already blanked and powered down: nothing to swap or power down */
+ 	if (!ret && dcp->display_off && !dcp->active_frame.dva) {
+@@ -6942,6 +7015,7 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
+ 
+ 	lockdep_assert_held(&dcp->lock);
+ 	iomfb_m4_idle_boost_restore(dcp);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	if (!ret)
+ 		ret = dcp_m4_runtime_call_stream(dcp->runtime, 473, 1, false, &req,
+@@ -7021,6 +7095,7 @@ static int iomfb_m4_power_gate(struct iomfb_m4 *dcp)
+ 
+ 	lockdep_assert_held(&dcp->lock);
+ 	iomfb_m4_idle_boost_restore(dcp);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	if (!dcp->gate_capable || dcp->gated || !dcp->display_off || dcp->powered_off ||
+ 	    dcp->active_fb || dcp->lost_fb || dcp->active_frame.dva || dcp->transaction.calls)
+ 		return -EBUSY;
+@@ -7129,8 +7204,10 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
+ 	if (!ret) {
+ 		step = "PMC";
+ 		ret = apple_pmc_interface_consumer_on(dcp->dev);
+-		if (!ret)
++		if (!ret) {
+ 			iomfb_m4_idle_boost_restore(dcp);
++			iomfb_m4_idle_mcc_clear(dcp);
++		}
+ 	}
+ 	if (!ret) {
+ 		step = "DART";
+@@ -7222,6 +7299,7 @@ static int __iomfb_m4_recover(struct iomfb_m4 *dcp, bool deep)
+ 	dcp->transaction.external = external;
+ 	r->deadline = 0;
+ 	r->limit = 0;
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	spin_lock_irqsave(&dcp->state_lock, flags);
+ 	dcp->error = 0;
+ 	spin_unlock_irqrestore(&dcp->state_lock, flags);
+@@ -9703,6 +9781,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
+ 	cancel_delayed_work_sync(&dcp->gate_work);
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	/* Also the startup surface, shown before the first frame */
+ 	if (dcp->active_fb || dcp->lost_fb || dcp->active_frame.dva) {
+ 		dev_warn(dcp->dev, "panel still scanning out: refusing system sleep\n");
+@@ -9765,6 +9844,8 @@ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ 		usleep_range(1000, 2000);
+ 	}
+ 	step = "check";
++	iomfb_m4_idle_boost_restore(dcp);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	ret = dcp_m4_runtime_live(r);
+ 	/* Powered down already, or blanked and off: nothing to do. */
+ 	if (!ret && (dcp->gated || (dcp->display_off && !dcp->active_frame.dva)))
+@@ -9901,6 +9982,7 @@ int iomfb_m4_suspend_firmware(struct apple_dcp *owner)
+ 	cancel_delayed_work_sync(&dcp->gate_work);
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	mutex_lock(&dcp->lock);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	/* A quarantined session that can power down cleanly sleeps as a healthy one. */
+ 	iomfb_m4_recover_auto(dcp);
+ 	st = (struct dcp_m4_fw_sleep_state) {
+@@ -10124,6 +10206,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
+ 	cancel_delayed_work_sync(&dcp->ctm_work);
+ 	cancel_delayed_work_sync(&dcp->gate_work);
+ 	cancel_delayed_work_sync(&dcp->recover_work);
++	flush_work(&dcp->idle_mcc_clear_work);
+ }
+ 
+ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+@@ -10236,10 +10319,11 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   r->pace_over_hist[3], r->pace_over_hist[4], r->pace_over_hist[5]);
+ 	}
+ 	if (r) {
+-		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu idle_boost_dropped=%u\n",
++		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu idle_boost_dropped=%u idle_mcc_active=%u\n",
+ 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
+ 			   r->idle_fences, r->idle_registered, r->idle_entries,
+-			   dcp->idle_blm_swaps, READ_ONCE(dcp->idle_boost_dropped));
++			   dcp->idle_blm_swaps, READ_ONCE(dcp->idle_boost_dropped),
++			   READ_ONCE(dcp->idle_mcc_active));
+ 		seq_printf(s, "idle_d117 size=%u flag=%u\n",
+ 			   r->idle_size, r->idle_flag);
+ 		seq_printf(s, "idle_wire mask=%#x backing=%llu ix=%u sid=%u cacheable=%u\n",
+diff --git a/drivers/pmdomain/apple/pmc-test.c b/drivers/pmdomain/apple/pmc-test.c
+index 76a600507..b5b9d15f1 100644
+--- a/drivers/pmdomain/apple/pmc-test.c
++++ b/drivers/pmdomain/apple/pmc-test.c
+@@ -966,6 +966,72 @@ static void apple_pmc_test_disp0_toggle_io_error(struct kunit *test)
+ 	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
+ }
+ 
++/*
++ * T8132 disp0 BWR defaults on at probe, preserves saved_bwr=0 for opt-out,
++ * survives DPMS consumer off/on, and handles opt-out, -EIO, and non-T8132.
++ */
++static void apple_pmc_test_disp0_bwr_default_on_init(struct kunit *test)
++{
++	struct apple_pmc *pmc = apple_pmc_test_alloc_hw(test, &apple_pmc_hw_t8132);
++	struct apple_pmc *old = READ_ONCE(apple_pmc_ap_floor_pmc);
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain dom = {
++		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
++		.consumer_switched = true,
++	};
++	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable, .value = 0 };
++	struct kernel_param kp = { .arg = &t8132_disp0_bwr_enable };
++	bool saved_param = READ_ONCE(t8132_disp0_bwr_enable);
++
++	KUNIT_EXPECT_TRUE(test, saved_param);
++
++	INIT_LIST_HEAD(&pmc->domains);
++	list_add_tail(&dom.list, &pmc->domains);
++	pmc->saved_bwr = 0;
++	pmc->saved_boost = BIT(0);
++	writel(0, pmc->rails + hw->bwr_enable);
++	writel(BIT(0), pmc->rails + hw->boost_enable);
++	WRITE_ONCE(t8132_disp0_bwr_enable, true);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, pmc);
++
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
++	KUNIT_EXPECT_EQ(test, pmc->saved_bwr, 0U);
++
++	/* DPMS power-gate saves BWR=1 and power-ungate restores BWR=1. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
++
++	/* Runtime opt-out restores bootloader saved_bwr (0). */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_bwr_set("N", &kp), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++
++	/* Boot-time opt-out leaves BWR clear at probe. */
++	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
++	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
++
++	/* Stuck BWR register reports -EIO without touching boost. */
++	WRITE_ONCE(t8132_disp0_bwr_enable, true);
++	test->priv = &stuck;
++	kunit_activate_static_stub(test, apple_pmc_interface_read,
++				   apple_pmc_test_stuck_read);
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_init_bwr(pmc), -EIO);
++	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable), BIT(0));
++	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
++	test->priv = NULL;
++
++	/* Non-T8132 PMC without interface enables is a no-op. */
++	pmc->hw = &apple_pmc_hw_t8140;
++	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
++	pmc->hw = hw;
++
++	WRITE_ONCE(t8132_disp0_bwr_enable, saved_param);
++	WRITE_ONCE(apple_pmc_ap_floor_pmc, old);
++}
++
+ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_dcs_floor),
+ 	KUNIT_CASE(apple_pmc_test_partial_enable),
+@@ -991,6 +1057,7 @@ static struct kunit_case apple_pmc_test_cases[] = {
+ 	KUNIT_CASE(apple_pmc_test_disp0_idle_boost_consumer_race),
+ 	KUNIT_CASE(apple_pmc_test_disp0_idle_boost_resume_early),
+ 	KUNIT_CASE(apple_pmc_test_disp0_bwr_enable_toggle),
++	KUNIT_CASE(apple_pmc_test_disp0_bwr_default_on_init),
+ 	KUNIT_CASE(apple_pmc_test_disp0_boost_disable_toggle),
+ 	KUNIT_CASE(apple_pmc_test_disp0_toggle_io_error),
+ 	{}
+diff --git a/drivers/pmdomain/apple/pmc.c b/drivers/pmdomain/apple/pmc.c
+index a8374caaf..654900439 100644
+--- a/drivers/pmdomain/apple/pmc.c
++++ b/drivers/pmdomain/apple/pmc.c
+@@ -1007,7 +1007,7 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
+ 	return ret;
+ }
+ 
+-static bool t8132_disp0_bwr_enable;
++static bool t8132_disp0_bwr_enable = true;
+ static bool t8132_disp0_boost_disable;
+ 
+ static struct apple_pmc_domain *apple_pmc_find_disp0_interface(struct apple_pmc *pmc)
+@@ -1087,7 +1087,7 @@ static const struct kernel_param_ops apple_pmc_disp0_bwr_ops = {
+ module_param_cb(t8132_disp0_bwr_enable, &apple_pmc_disp0_bwr_ops,
+ 		&t8132_disp0_bwr_enable, 0644);
+ MODULE_PARM_DESC(t8132_disp0_bwr_enable,
+-		 "T8132 disp0: set PMC BWR interface enable bit 0 while display is on (default: off)");
++		 "T8132 disp0: set PMC BWR interface enable bit 0 while display is on (default: on)");
+ 
+ static int apple_pmc_disp0_boost_set(const char *val,
+ 				     const struct kernel_param *kp)
+@@ -1117,6 +1117,31 @@ module_param_cb(t8132_disp0_boost_disable, &apple_pmc_disp0_boost_ops,
+ MODULE_PARM_DESC(t8132_disp0_boost_disable,
+ 		 "T8132 disp0: clear PMC boost interface enable bit 0 while display is on (diagnostic; default: off)");
+ 
++/*
++ * Enable the T8132 internal display's PMC BWR interface bit 0 at probe when
++ * t8132_disp0_bwr_enable is set (default on), leaving saved_bwr untouched so
++ * runtime opt-out and driver teardown restore the bootloader state.
++ */
++static int apple_pmc_disp0_init_bwr(struct apple_pmc *pmc)
++{
++	const struct apple_pmc_hw *hw = pmc->hw;
++	struct apple_pmc_domain *dom;
++	unsigned long flags;
++	int ret = 0;
++
++	if (!hw->bwr_enable || !hw->boost_enable)
++		return 0;
++
++	raw_spin_lock_irqsave(&pmc->lock, flags);
++	dom = apple_pmc_find_disp0_interface(pmc);
++	if (dom && !dom->consumer_off && READ_ONCE(t8132_disp0_bwr_enable))
++		ret = apple_pmc_interface_update(pmc, hw->bwr_enable,
++						 dom->bwr_bit, true);
++	raw_spin_unlock_irqrestore(&pmc->lock, flags);
++
++	return ret;
++}
++
+ static struct platform_driver apple_pmc_driver;
+ 
+ /* The consumer-switched interface named by @consumer's apple,pmc-interface. */
+@@ -1793,6 +1818,10 @@ static int apple_pmc_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	ret = apple_pmc_disp0_init_bwr(pmc);
++	if (ret)
++		dev_warn(dev, "failed to enable disp0 BWR interface: %d\n", ret);
++
+ 	ret = apple_pmc_dcs_init(pmc);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/pmdomain/apple/pmp-report-start-test.c b/drivers/pmdomain/apple/pmp-report-start-test.c
+index 355c76ed1..2d15bcb9e 100644
+--- a/drivers/pmdomain/apple/pmp-report-start-test.c
++++ b/drivers/pmdomain/apple/pmp-report-start-test.c
+@@ -660,11 +660,122 @@ static void pmp_t8132_disp_mcc_seq_ack_test(struct kunit *test)
+ 	apple_pmp_t8132_mcc_seq = saved_seq;
+ }
+ 
++/*
++ * Static t8132_disp_mcc override shields entry 441 from dynamic API clears,
++ * and deep-sleep lost_power wake resets MCC shadow/seq so post-wake writes
++ * re-seed from PMP's fresh ack_seq=1.
++ */
++static void pmp_t8132_disp_mcc_override_and_wake_test(struct kunit *test)
++{
++	struct device *dev = kunit_device_register(test, "apple-pmp-t8132-disp-mcc-wake");
++	struct pmp_t8132_mcc_ack_sim sim;
++	struct apple_pmp_report *rep;
++	struct kernel_param kp = { .arg = &t8132_disp_mcc };
++	u64 *regs;
++	const u32 off_441 = apple_pmp_offsets_t8132.update +
++			    8 * PMP_T8132_MC_QUOTA_DISP_ENTRY;
++	const u32 off_448 = apple_pmp_offsets_t8132.update +
++			    8 * PMP_T8132_MC_CMD_SEQ_ENTRY;
++	const u32 off_457 = 16 * PMP_T8132_MC_GRANT_DISP_ENTRY;
++	const u32 off_464 = 16 * PMP_T8132_MC_ACK_SEQ_ENTRY;
++	const u32 off_status = apple_pmp_offsets_t8132.status;
++	bool saved_disp = t8132_disp_mcc;
++	u64 saved_disp_val = apple_pmp_t8132_disp_mcc_value;
++	u64 saved_gpu_val = apple_pmp_t8132_mcc_value;
++	u64 saved_seq = apple_pmp_t8132_mcc_seq;
++
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++	rep = kunit_kzalloc(test, sizeof(*rep), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, rep);
++	regs = kunit_kzalloc(test, 0x11000, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, regs);
++
++	rep->dev = dev;
++	rep->offsets = &apple_pmp_offsets_t8132;
++	rep->base = (__force void __iomem *)regs;
++	spin_lock_init(&rep->lock);
++	INIT_LIST_HEAD(&rep->list);
++
++	t8132_disp_mcc = false;
++	apple_pmp_t8132_disp_mcc_value = 0;
++	apple_pmp_t8132_mcc_value = 0;
++	apple_pmp_t8132_mcc_seq = 0;
++	regs[off_status / sizeof(u64)] = PMP_REPORT_READY;
++	regs[off_464 / sizeof(u64)] = 1ULL;
++
++	mutex_lock(&apple_pmp_reports_lock);
++	list_add_rcu(&rep->list, &apple_pmp_reports);
++	mutex_unlock(&apple_pmp_reports_lock);
++
++	sim.regs = regs;
++	sim.off_441 = off_441;
++	sim.off_448 = off_448;
++	sim.off_457 = off_457;
++	sim.off_464 = off_464;
++	atomic_set(&sim.stop, 0);
++	INIT_WORK(&sim.work, pmp_t8132_mcc_ack_sim_fn);
++	queue_work(system_wq, &sim.work);
++
++	/* Static override takes 0x15b; dynamic API clear must not disturb it. */
++	KUNIT_ASSERT_EQ(test, apple_pmp_t8132_disp_mcc_set("Y", &kp), 0);
++	KUNIT_EXPECT_EQ(test, regs[off_441 / sizeof(u64)], 0x015b0000ULL);
++	KUNIT_EXPECT_EQ(test, regs[off_448 / sizeof(u64)], 2ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_disp_mcc_quota(0), 0);
++	KUNIT_EXPECT_EQ(test, regs[off_441 / sizeof(u64)], 0x015b0000ULL);
++	KUNIT_EXPECT_EQ(test, regs[off_448 / sizeof(u64)], 2ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_disp_mcc_quota(0x1000U), -EINVAL);
++
++	/* Clearing static override returns dynamic API control. */
++	KUNIT_ASSERT_EQ(test, apple_pmp_t8132_disp_mcc_set("N", &kp), 0);
++	KUNIT_EXPECT_EQ(test, regs[off_441 / sizeof(u64)], 0ULL);
++	KUNIT_EXPECT_EQ(test, regs[off_448 / sizeof(u64)], 3ULL);
++
++	/* Deep-sleep lost_power wake resets seq/shadows so next set uses seq=2. */
++	KUNIT_ASSERT_EQ(test,
++			apple_pmp_report_set_disp_mcc_quota(PMP_T8132_MC_QUOTA_DISP_SIZE),
++			0);
++	KUNIT_EXPECT_EQ(test, regs[off_448 / sizeof(u64)], 4ULL);
++	atomic_set(&sim.stop, 1);
++	flush_work(&sim.work);
++
++	/* Simulate PMP restart after deep sleep with fresh ack_seq=1 and zeroed quotas. */
++	regs[off_441 / sizeof(u64)] = 0ULL;
++	regs[off_448 / sizeof(u64)] = 0ULL;
++	regs[off_457 / sizeof(u64)] = 0ULL;
++	regs[off_464 / sizeof(u64)] = 1ULL;
++	apple_pmp_report_wake(dev, true);
++	KUNIT_EXPECT_EQ(test, apple_pmp_t8132_mcc_seq, 0ULL);
++	KUNIT_EXPECT_EQ(test, apple_pmp_t8132_disp_mcc_value, 0ULL);
++
++	atomic_set(&sim.stop, 0);
++	queue_work(system_wq, &sim.work);
++	KUNIT_EXPECT_EQ(test,
++			apple_pmp_report_set_disp_mcc_quota(PMP_T8132_MC_QUOTA_DISP_SIZE),
++			0);
++	KUNIT_EXPECT_EQ(test, regs[off_441 / sizeof(u64)], 0x015b0000ULL);
++	KUNIT_EXPECT_EQ(test, regs[off_448 / sizeof(u64)], 2ULL);
++	KUNIT_EXPECT_EQ(test, regs[off_464 / sizeof(u64)], 2ULL);
++
++	atomic_set(&sim.stop, 1);
++	flush_work(&sim.work);
++
++	mutex_lock(&apple_pmp_reports_lock);
++	list_del_rcu(&rep->list);
++	mutex_unlock(&apple_pmp_reports_lock);
++	synchronize_rcu();
++
++	t8132_disp_mcc = saved_disp;
++	apple_pmp_t8132_disp_mcc_value = saved_disp_val;
++	apple_pmp_t8132_mcc_value = saved_gpu_val;
++	apple_pmp_t8132_mcc_seq = saved_seq;
++}
++
+ static struct kunit_case pmp_start_cases[] = {
+ 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
+ 	KUNIT_CASE(pmp_start_t6030_external_first_test),
+ 	KUNIT_CASE(pmp_t8132_disp_mcc_test),
+ 	KUNIT_CASE(pmp_t8132_disp_mcc_seq_ack_test),
++	KUNIT_CASE(pmp_t8132_disp_mcc_override_and_wake_test),
+ 	KUNIT_CASE(pmp_start_ok_test),
+ 	KUNIT_CASE(pmp_start_check_fails_test),
+ 	KUNIT_CASE(pmp_start_busy_ptd_test),
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 7a09234de..1da2603c4 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -828,6 +828,11 @@ static int apple_pmp_t8132_disp_mcc_apply(u32 size, const char *why,
+  */
+ int apple_pmp_report_set_disp_mcc_quota(u32 size)
+ {
++	if (size > PMP_T8132_MC_QUOTA_SIZE_MASK)
++		return -EINVAL;
++	/* Manual static override owns entry 441 while enabled. */
++	if (READ_ONCE(t8132_disp_mcc))
++		return 0;
+ 	return apple_pmp_t8132_disp_mcc_apply(size, size ? "api-set" : "api-clear",
+ 					      false);
+ }
+@@ -860,7 +865,7 @@ static const struct kernel_param_ops apple_pmp_t8132_disp_mcc_ops = {
+ module_param_cb(t8132_disp_mcc, &apple_pmp_t8132_disp_mcc_ops,
+ 		&t8132_disp_mcc, 0644);
+ MODULE_PARM_DESC(t8132_disp_mcc,
+-		 "T8132: set the display (Grp5, entry 441) system-cache quota as macOS does (default off)");
++		 "T8132: force the display (Grp5, entry 441) system-cache quota continuously on (diagnostic override; default off, managed dynamically during Hardware Replay)");
+ 
+ /*
+  * T8132 memory bandwidth vote (default off). Under a CPU memory load macOS
+@@ -1080,6 +1085,11 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
+ 				writeq(rep->dvfs_shadow[i],
+ 				       rep->base + offs->update + 8 * (offs->dvfs_first + i));
+ 		want = rep->shadow;
++		if (lost_power && offs == &apple_pmp_offsets_t8132) {
++			apple_pmp_t8132_mcc_seq = 0;
++			apple_pmp_t8132_mcc_value = 0;
++			apple_pmp_t8132_disp_mcc_value = 0;
++		}
+ 		rep->defer = false;
+ 		spin_unlock_irqrestore(&rep->lock, flags);
+ 
+diff --git a/include/linux/soc/apple/pmp-report.h b/include/linux/soc/apple/pmp-report.h
+index a1f066602..ac95d8a8c 100644
+--- a/include/linux/soc/apple/pmp-report.h
++++ b/include/linux/soc/apple/pmp-report.h
+@@ -49,12 +49,6 @@ void apple_pmp_agx_activity_release(void);
+ void apple_pmp_agx_activity_resume(void);
+ /* T8132: the SOC-DEV-PS-REQ and SOC-DEV-PS-ACK words (GFX is bit 12), read only. */
+ int apple_pmp_report_t8132_gfx_words(u64 *req, u64 *ack);
+-/*
+- * T8132: set the display (disp0, Grp5 / DSID 0x21) MCC system-cache way-quota
+- * (MC-DRV-TO-CTRL entry 441 lane 1; 0x15b on Hardware Replay entry, 0 on exit)
+- * and poll MC-CTRL-TO-DRV entry 464 for acknowledgment. May sleep.
+- */
+-int apple_pmp_report_set_disp_mcc_quota(u32 size);
+ /*
+  * T8132: set the display (disp0, Grp5 / DSID 0x21) MCC system-cache way-quota
+  * (MC-DRV-TO-CTRL entry 441 lane 1; 0x15b on Hardware Replay entry, 0 on exit)
+@@ -143,11 +137,6 @@ static inline int apple_pmp_report_set_disp_mcc_quota(u32 size)
+ 	return -ENODEV;
+ }
+ 
+-static inline int apple_pmp_report_set_disp_mcc_quota(u32 size)
+-{
+-	return -ENODEV;
+-}
+-
+ static inline void apple_pmp_agx_activity_end(void)
+ {
+ }
