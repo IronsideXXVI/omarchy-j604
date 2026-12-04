@@ -1,0 +1,568 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 17:05:13 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: add DCP flight-recorder debugfs reader
+ and RP 103 dcal opt-in
+
+Add a read-only debugfs entry iomfb_m4_frec under the internal T8132
+panel debugfs directory that reads the DCP firmware flight-recorder ring
+(block_id 0x7f, 7136 x 32 B = 0x37c00 B) via IOMFBBlockManager A440
+(flow=2 get_block_inout with an out-of-band DCP DVA buffer, in_size
+0x106c, out_size 4, block_size 0x14, idx_count 0, has_dva 1).
+
+The DVA output buffer (0x38000 B) is lazily allocated once on first
+debugfs read via dcp_m4_dma_alloc() under dcp->lock, imposing zero boot
+overhead, zero runtime overhead, and zero AP display MMIO access.
+The reader prints the RPC status, chronological event histogram, up to
+the last 32 event 0x37 (APT M3 status word) records with decoded status
+flags, and up to 32 surrounding raw flight-recorder records.
+
+Also allow opt-in runtime property 103 (APTEnablePRC) in
+dcp_m4_dcal_prop_ids[] (leaving the 29-entry boot default dcal_props[]
+unchanged; DCP_M4_PROPS_MAX is 32) so pre-power dcal_props can toggle
+APTEnablePRC=0 across a DPMS cycle.
+
+Add pure-logic wire-encoding and ring-parsing helpers in
+dcp-m4-ioreport.h with KUnit coverage in apple-dcp-m4-frame.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-frame-test.c | 102 +++++++++++
+ drivers/gpu/drm/apple/dcp-m4-ioreport.h   | 211 ++++++++++++++++++++++
+ drivers/gpu/drm/apple/iomfb_m4.c          | 145 ++++++++++++++-
+ 3 files changed, 456 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-frame-test.c b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+index 92fe528bd..2e8453f16 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-frame-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+@@ -15,6 +15,7 @@
+ #include <drm/drm_fourcc.h>
+ 
+ #include "dcp-m4-frame.h"
++#include "dcp-m4-ioreport.h"
+ #include "iomfb_plane.h"
+ 
+ /* Pin dcp_m4_surface_encode() wire offsets against struct dcp_surface. */
+@@ -665,6 +666,105 @@ static void frame_idle_macos_wire(struct kunit *test)
+ 	dcp_m4_pf = old_pf;
+ }
+ 
++static void put_frec_rec(u8 *ring, u32 slot, u64 ts, u8 core, u8 sub,
++			 u16 ev, u32 tid, u32 w0, u32 w1, u32 w2, u32 w3)
++{
++	u8 *r = ring + (size_t)slot * DCP_M4_FREC_REC_SIZE;
++
++	put_unaligned_le64(ts, r + 0x00);
++	r[0x08] = core;
++	r[0x09] = sub;
++	put_unaligned_le16(ev, r + 0x0a);
++	put_unaligned_le32(tid, r + 0x0c);
++	put_unaligned_le32(w0, r + 0x10);
++	put_unaligned_le32(w1, r + 0x14);
++	put_unaligned_le32(w2, r + 0x18);
++	put_unaligned_le32(w3, r + 0x1c);
++}
++
++static void frame_frec_a440_encode(struct kunit *test)
++{
++	u8 *buf;
++	u64 dva = 0x10000124000ULL;
++
++	buf = kunit_kzalloc(test, DCP_M4_A440_IN_SIZE, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, buf);
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_a440_encode_frec(NULL, DCP_M4_A440_IN_SIZE,
++						      dva, DCP_M4_FREC_DMA_SIZE),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_a440_encode_frec(buf, DCP_M4_A440_IN_SIZE - 1,
++						      dva, DCP_M4_FREC_DMA_SIZE),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_a440_encode_frec(buf, DCP_M4_A440_IN_SIZE,
++						      0, DCP_M4_FREC_DMA_SIZE),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_a440_encode_frec(buf, DCP_M4_A440_IN_SIZE,
++						      dva, DCP_M4_FREC_RING_BYTES - 1),
++			-EINVAL);
++
++	KUNIT_ASSERT_EQ(test, dcp_m4_a440_encode_frec(buf, DCP_M4_A440_IN_SIZE,
++						      dva, DCP_M4_FREC_DMA_SIZE),
++			0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + DCP_M4_A440_OFF_PARAM0), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + DCP_M4_A440_OFF_BLOCK_ID), 0x7fU);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + DCP_M4_A440_OFF_FLAGS), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + DCP_M4_A440_OFF_IDX_COUNT), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + DCP_M4_A440_OFF_BLOCK_SIZE), 0x14ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + DCP_M4_A440_OFF_DVA), dva);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + DCP_M4_A440_OFF_DVA_SIZE),
++			DCP_M4_FREC_DMA_SIZE);
++	KUNIT_EXPECT_EQ(test, buf[DCP_M4_A440_OFF_HAS_DVA], 1U);
++}
++
++static void frame_frec_parse_wrapped(struct kunit *test)
++{
++	u8 *ring;
++	struct dcp_m4_frec_summary *sum;
++	u32 i;
++
++	ring = kunit_kzalloc(test, 64 * DCP_M4_FREC_REC_SIZE, GFP_KERNEL);
++	sum = kunit_kzalloc(test, sizeof(*sum), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ring);
++	KUNIT_ASSERT_NOT_NULL(test, sum);
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_frec_parse(ring, 16, sum), -EINVAL);
++	KUNIT_ASSERT_EQ(test, dcp_m4_frec_parse(ring, 64 * DCP_M4_FREC_REC_SIZE, sum), 0);
++	KUNIT_EXPECT_EQ(test, sum->total_recs, 0U);
++
++	/* Fill 64 chronological records starting at slot 11 -> wrapping to slot 10. */
++	for (i = 0; i < 64; i++) {
++		u32 slot = (11 + i) % 64;
++		u16 ev = (i < 40) ? DCP_M4_FREC_EV_APT_M3 : 0x12U;
++		u32 w1 = (ev == DCP_M4_FREC_EV_APT_M3) ?
++			 (DCP_M4_FREC_W22_ST1_OR_7 | DCP_M4_FREC_W22_STALL1 | i) : i;
++
++		put_frec_rec(ring, slot, 1000ULL + i * 10ULL, 1, 0, ev,
++			     0xaa00U + i, 0x10U + i, w1, 0x20U + i, 0x30U + i);
++	}
++
++	KUNIT_ASSERT_EQ(test, dcp_m4_frec_parse(ring, 64 * DCP_M4_FREC_REC_SIZE, sum), 0);
++	KUNIT_EXPECT_EQ(test, sum->total_recs, 64U);
++	KUNIT_EXPECT_EQ(test, sum->newest_slot, 10U);
++	KUNIT_EXPECT_EQ(test, sum->min_ts, 1000ULL);
++	KUNIT_EXPECT_EQ(test, sum->max_ts, 1630ULL);
++	KUNIT_EXPECT_EQ(test, sum->ev_hist[DCP_M4_FREC_EV_APT_M3], 40U);
++	KUNIT_EXPECT_EQ(test, sum->ev_hist[0x12], 24U);
++	KUNIT_EXPECT_EQ(test, sum->ev_other, 0U);
++	KUNIT_EXPECT_EQ(test, sum->ev37_total, 40U);
++	KUNIT_EXPECT_EQ(test, sum->ev37_count, 32U);
++	KUNIT_EXPECT_EQ(test, sum->ev37_last[0].ts, 1080ULL);
++	KUNIT_EXPECT_EQ(test, sum->ev37_last[31].ts, 1390ULL);
++	KUNIT_EXPECT_EQ(test, sum->ev37_last[31].w1,
++			(u32)(DCP_M4_FREC_W22_ST1_OR_7 | DCP_M4_FREC_W22_STALL1 | 39U));
++	KUNIT_EXPECT_EQ(test, sum->around_count, 32U);
++	KUNIT_EXPECT_EQ(test, sum->around_last[0].ts, 1160ULL);
++	KUNIT_EXPECT_EQ(test, sum->around_last[23].ts, 1390ULL);
++	KUNIT_EXPECT_EQ(test, sum->around_last[23].event_id, DCP_M4_FREC_EV_APT_M3);
++	KUNIT_EXPECT_EQ(test, sum->around_last[31].ts, 1470ULL);
++	KUNIT_EXPECT_EQ(test, sum->around_last[31].event_id, 0x12U);
++}
++
+ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_drm_formats),
+ 	KUNIT_CASE(frame_format_helpers),
+@@ -682,6 +782,8 @@ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_interchange_encoding),
+ 	KUNIT_CASE(frame_interchange_validation),
+ 	KUNIT_CASE(frame_idle_macos_wire),
++	KUNIT_CASE(frame_frec_a440_encode),
++	KUNIT_CASE(frame_frec_parse_wrapped),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-ioreport.h b/drivers/gpu/drm/apple/dcp-m4-ioreport.h
+index 8392c5aa2..657ba066a 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-ioreport.h
++++ b/drivers/gpu/drm/apple/dcp-m4-ioreport.h
+@@ -7,6 +7,7 @@
+ #ifndef _DCP_M4_IOREPORT_H
+ #define _DCP_M4_IOREPORT_H
+ 
++#include <linux/bits.h>
+ #include <linux/errno.h>
+ #include <linux/minmax.h>
+ #include <linux/string.h>
+@@ -147,4 +148,214 @@ static inline int dcp_m4_ioreport_parse(const void *buf, size_t size,
+ 	return 0;
+ }
+ 
++/*
++ * Apple DCP M4 flight-recorder ring reader (A440 get_block_inout, block 0x7f).
++ *
++ * A440 (IOMobileFramebuffer::get_block_inout / flow=2) wire ABI:
++ *   in_size  = 0x106c (4204 B)
++ *   out_size = 0x0004 (4 B IOReturn status)
++ *   +0x0000: u64 param0 (0)
++ *   +0x0008: u32 block_id (0x7f = DCP flight-recorder ring)
++ *   +0x000c: u32 flags (0)
++ *   +0x0010: u32 indexes[16]
++ *   +0x0050: u32 idx_count (0)
++ *   +0x0054: u8  block[0x1000] (inline header, block_size = 0x14)
++ *   +0x1054: u64 block_size (unaligned 4-byte offset)
++ *   +0x105c: u64 dva (out-of-band DCP DVA output buffer, unaligned)
++ *   +0x1064: u32 dva_size (>= 0x37c00)
++ *   +0x1068: u8  has_dva (1)
++ */
++#define DCP_M4_A440_METHOD		440U
++#define DCP_M4_A440_IN_SIZE		0x106cU
++#define DCP_M4_A440_OUT_SIZE		4U
++
++#define DCP_M4_A440_OFF_PARAM0		0x0000U
++#define DCP_M4_A440_OFF_BLOCK_ID	0x0008U
++#define DCP_M4_A440_OFF_FLAGS		0x000cU
++#define DCP_M4_A440_OFF_IDX_COUNT	0x0050U
++#define DCP_M4_A440_OFF_BLOCK_SIZE	0x1054U
++#define DCP_M4_A440_OFF_DVA		0x105cU
++#define DCP_M4_A440_OFF_DVA_SIZE	0x1064U
++#define DCP_M4_A440_OFF_HAS_DVA		0x1068U
++
++#define DCP_M4_FREC_BLOCK_ID		0x7fU
++#define DCP_M4_FREC_HDR_SIZE		0x14U
++#define DCP_M4_FREC_REC_SIZE		32U
++#define DCP_M4_FREC_RING_RECS		7136U
++#define DCP_M4_FREC_RING_BYTES		(DCP_M4_FREC_RING_RECS * DCP_M4_FREC_REC_SIZE)
++#define DCP_M4_FREC_DMA_SIZE		0x38000U
++
++#define DCP_M4_FREC_EV_APT_M3		0x37U
++#define DCP_M4_FREC_HIST_SIZE		256U
++#define DCP_M4_FREC_LAST_MAX		32U
++#define DCP_M4_FREC_AROUND_AFTER	8U
++
++/* Event 0x37 w1 (APT M3 status word) bit masks. */
++#define DCP_M4_FREC_W22_REPLAY4		BIT(4)
++#define DCP_M4_FREC_W22_ABORT		BIT(5)
++#define DCP_M4_FREC_W22_STALL1		BIT(6)
++#define DCP_M4_FREC_W22_PIODMA348	BIT(7)
++#define DCP_M4_FREC_W22_ST1_OR_7	BIT(8)
++
++struct dcp_m4_frec_rec {
++	u64 ts;
++	u32 slot;
++	u32 tid;
++	u32 w0;
++	u32 w1;
++	u32 w2;
++	u32 w3;
++	u16 event_id;
++	u8 core;
++	u8 sub;
++};
++
++struct dcp_m4_frec_summary {
++	u32 total_recs;
++	u32 newest_slot;
++	u64 min_ts;
++	u64 max_ts;
++	u32 ev_hist[DCP_M4_FREC_HIST_SIZE];
++	u32 ev_other;
++	u32 ev37_total;
++	u32 ev37_count;
++	struct dcp_m4_frec_rec ev37_last[DCP_M4_FREC_LAST_MAX];
++	u32 around_count;
++	struct dcp_m4_frec_rec around_last[DCP_M4_FREC_LAST_MAX];
++};
++
++static inline int dcp_m4_a440_encode_frec(void *in_buf, size_t in_size,
++					  u64 dva, u32 dva_size)
++{
++	u8 *p = in_buf;
++
++	if (!in_buf || in_size < DCP_M4_A440_IN_SIZE || !dva ||
++	    dva_size < DCP_M4_FREC_RING_BYTES)
++		return -EINVAL;
++
++	memset(p, 0, DCP_M4_A440_IN_SIZE);
++	put_unaligned_le64(0, p + DCP_M4_A440_OFF_PARAM0);
++	put_unaligned_le32(DCP_M4_FREC_BLOCK_ID, p + DCP_M4_A440_OFF_BLOCK_ID);
++	put_unaligned_le32(0, p + DCP_M4_A440_OFF_FLAGS);
++	put_unaligned_le32(0, p + DCP_M4_A440_OFF_IDX_COUNT);
++	put_unaligned_le64(DCP_M4_FREC_HDR_SIZE, p + DCP_M4_A440_OFF_BLOCK_SIZE);
++	put_unaligned_le64(dva, p + DCP_M4_A440_OFF_DVA);
++	put_unaligned_le32(dva_size, p + DCP_M4_A440_OFF_DVA_SIZE);
++	p[DCP_M4_A440_OFF_HAS_DVA] = 1;
++	return 0;
++}
++
++static inline void dcp_m4_frec_decode_rec(const u8 *raw, u32 slot,
++					  struct dcp_m4_frec_rec *rec)
++{
++	rec->ts = get_unaligned_le64(raw + 0x00);
++	rec->core = raw[0x08];
++	rec->sub = raw[0x09];
++	rec->event_id = get_unaligned_le16(raw + 0x0a);
++	rec->tid = get_unaligned_le32(raw + 0x0c);
++	rec->w0 = get_unaligned_le32(raw + 0x10);
++	rec->w1 = get_unaligned_le32(raw + 0x14);
++	rec->w2 = get_unaligned_le32(raw + 0x18);
++	rec->w3 = get_unaligned_le32(raw + 0x1c);
++	rec->slot = slot;
++}
++
++static inline int dcp_m4_frec_parse(const void *buf, size_t size,
++				    struct dcp_m4_frec_summary *out)
++{
++	const u8 *p = buf;
++	u32 slots, i, k, ord, start_ord, end_ord, last_ev37_ord = 0;
++	u32 ev37_head = 0;
++	struct dcp_m4_frec_rec rec;
++
++	if (!buf || !out || size < DCP_M4_FREC_REC_SIZE)
++		return -EINVAL;
++
++	memset(out, 0, sizeof(*out));
++	slots = min_t(size_t, size / DCP_M4_FREC_REC_SIZE, DCP_M4_FREC_RING_RECS);
++
++	/* Pass 1: locate the newest timestamped slot in the circular ring. */
++	for (i = 0; i < slots; i++) {
++		u64 ts = get_unaligned_le64(p + (size_t)i * DCP_M4_FREC_REC_SIZE);
++
++		if (!ts)
++			continue;
++		if (!out->total_recs || ts < out->min_ts)
++			out->min_ts = ts;
++		if (!out->total_recs || ts >= out->max_ts) {
++			out->max_ts = ts;
++			out->newest_slot = i;
++		}
++		out->total_recs++;
++	}
++
++	if (!out->total_recs)
++		return 0;
++
++	/* Pass 2: walk oldest->newest, build histogram and track last 32 event 0x37. */
++	ord = 0;
++	for (k = 0; k < slots; k++) {
++		u32 slot = (out->newest_slot + 1 + k) % slots;
++		const u8 *raw = p + (size_t)slot * DCP_M4_FREC_REC_SIZE;
++		u64 ts = get_unaligned_le64(raw);
++
++		if (!ts)
++			continue;
++		dcp_m4_frec_decode_rec(raw, slot, &rec);
++		if (rec.event_id < DCP_M4_FREC_HIST_SIZE)
++			out->ev_hist[rec.event_id]++;
++		else
++			out->ev_other++;
++
++		if (rec.event_id == DCP_M4_FREC_EV_APT_M3) {
++			out->ev37_last[ev37_head] = rec;
++			ev37_head = (ev37_head + 1) % DCP_M4_FREC_LAST_MAX;
++			if (out->ev37_count < DCP_M4_FREC_LAST_MAX)
++				out->ev37_count++;
++			out->ev37_total++;
++			last_ev37_ord = ord;
++		}
++		ord++;
++	}
++
++	/* Rotate ev37_last into strict chronological order when wrapped. */
++	if (out->ev37_total > DCP_M4_FREC_LAST_MAX && ev37_head) {
++		for (i = 0; i < ev37_head; i++) {
++			struct dcp_m4_frec_rec tmp = out->ev37_last[0];
++
++			memmove(&out->ev37_last[0], &out->ev37_last[1],
++				sizeof(tmp) * (DCP_M4_FREC_LAST_MAX - 1));
++			out->ev37_last[DCP_M4_FREC_LAST_MAX - 1] = tmp;
++		}
++	}
++
++	/* Pass 3: capture up to 32 raw records around the last 0x37 (or ring tail). */
++	if (out->ev37_total)
++		end_ord = min_t(u32, out->total_recs - 1,
++				last_ev37_ord + DCP_M4_FREC_AROUND_AFTER);
++	else
++		end_ord = out->total_recs - 1;
++	start_ord = end_ord >= DCP_M4_FREC_LAST_MAX - 1 ?
++		    end_ord - (DCP_M4_FREC_LAST_MAX - 1) : 0;
++
++	ord = 0;
++	for (k = 0; k < slots; k++) {
++		u32 slot = (out->newest_slot + 1 + k) % slots;
++		const u8 *raw = p + (size_t)slot * DCP_M4_FREC_REC_SIZE;
++		u64 ts = get_unaligned_le64(raw);
++
++		if (!ts)
++			continue;
++		if (ord >= start_ord && ord <= end_ord &&
++		    out->around_count < DCP_M4_FREC_LAST_MAX) {
++			dcp_m4_frec_decode_rec(raw, slot,
++					       &out->around_last[out->around_count]);
++			out->around_count++;
++		}
++		ord++;
++	}
++
++	return 0;
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index a6d9d4ba3..da6ab00bb 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -217,7 +217,7 @@ MODULE_PARM_DESC(blm_ah_mode,
+  * and again after the DCP comes back from a power gate or a power-off.
+  */
+ #define DCP_M4_BLM_PROPS_MAX	8
+-/* The panel-processing set below has 29 ids. */
++/* The panel-processing set below allows 30 ids (29 stock defaults + opt-in 103). */
+ #define DCP_M4_PROPS_MAX	32
+ 
+ struct dcp_m4_blm_prop {
+@@ -261,7 +261,7 @@ static unsigned int blm_props_count = 7;
+  * and scales EDR in the GP, and the desktop turns them back.
+  */
+ static const u16 dcp_m4_dcal_prop_ids[] = {
+-	28, 29, 30, 31, 35, 36, 42, 47, 50, 67, 72, 73, 127, 128, 129,
++	28, 29, 30, 31, 35, 36, 42, 47, 50, 67, 72, 73, 103, 127, 128, 129,
+ 	145, 147, 150, 153, 159, 160, 161, 166, 180, 181, 182, 216, 253, 254,
+ };
+ 
+@@ -777,6 +777,8 @@ struct iomfb_m4 {
+ 	struct dcp_m4_runtime *runtime;
+ 	void *rpc;
+ 	dma_addr_t rpc_dva;
++	void *frec_buf;
++	dma_addr_t frec_dva;
+ 	u64 ready_word;
+ 	size_t allocated;
+ 	int error;
+@@ -10318,9 +10320,148 @@ static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(iomfb_m4_ioreport);
+ 
++static int iomfb_m4_frec_show(struct seq_file *m, void *unused)
++{
++	struct apple_dcp *owner = m->private;
++	struct iomfb_m4 *dcp = owner->v26_6;
++	struct dcp_m4_frec_summary *sum;
++	__le32 status_le = 0;
++	u32 status = 0;
++	void *req, *snap;
++	unsigned int i;
++	int ret;
++
++	if (!dcp || dcp->external)
++		return -ENODEV;
++
++	req = kzalloc(DCP_M4_A440_IN_SIZE, GFP_KERNEL);
++	snap = kvmalloc(DCP_M4_FREC_RING_BYTES, GFP_KERNEL);
++	sum = kzalloc_obj(*sum, GFP_KERNEL);
++	if (!req || !snap || !sum) {
++		kfree(req);
++		kvfree(snap);
++		kfree(sum);
++		return -ENOMEM;
++	}
++
++	mutex_lock(&dcp->lock);
++	if (!dcp->runtime) {
++		mutex_unlock(&dcp->lock);
++		ret = -ENODEV;
++		goto out_free;
++	}
++	if (dcp->gated || dcp->display_off || READ_ONCE(dcp->error)) {
++		mutex_unlock(&dcp->lock);
++		ret = -EAGAIN;
++		goto out_free;
++	}
++
++	if (!dcp->frec_buf) {
++		dma_addr_t dva = 0;
++		void *buf;
++
++		buf = dcp_m4_dma_alloc(dcp->dev, DCP_M4_FREC_DMA_SIZE, &dva);
++		if (IS_ERR(buf)) {
++			mutex_unlock(&dcp->lock);
++			ret = PTR_ERR(buf);
++			goto out_free;
++		}
++		if (!dcp_m4_range(1ULL << 40, 1ULL << 36, dva, DCP_M4_FREC_DMA_SIZE) ||
++		    (dva & 0x3fffULL)) {
++			mutex_unlock(&dcp->lock);
++			ret = -EIO;
++			goto out_free;
++		}
++		dcp->frec_buf = buf;
++		dcp->frec_dva = dva;
++		dcp->allocated += DCP_M4_FREC_DMA_SIZE;
++	}
++
++	ret = dcp_m4_a440_encode_frec(req, DCP_M4_A440_IN_SIZE,
++				      dcp->frec_dva, DCP_M4_FREC_DMA_SIZE);
++	if (ret) {
++		mutex_unlock(&dcp->lock);
++		goto out_free;
++	}
++
++	memset(dcp->frec_buf, 0, DCP_M4_FREC_RING_BYTES);
++	dma_wmb();
++	ret = dcp_m4_runtime_call(dcp->runtime, DCP_M4_A440_METHOD, false,
++				  req, DCP_M4_A440_IN_SIZE,
++				  &status_le, sizeof(status_le));
++	status = le32_to_cpu(status_le);
++	if (!ret && !status) {
++		dma_rmb();
++		memcpy(snap, dcp->frec_buf, DCP_M4_FREC_RING_BYTES);
++	}
++	mutex_unlock(&dcp->lock);
++
++	kfree(req);
++	req = NULL;
++
++	if (ret || status) {
++		seq_printf(m, "frec_rc=%d status=0x%x bytes=0 recs=0\n", ret, status);
++		ret = 0;
++		goto out_free;
++	}
++
++	ret = dcp_m4_frec_parse(snap, DCP_M4_FREC_RING_BYTES, sum);
++	kvfree(snap);
++	snap = NULL;
++	if (ret)
++		goto out_free;
++
++	seq_printf(m, "frec_rc=0 status=0x0 bytes=%u recs=%u newest_slot=%u min_ts=%llu max_ts=%llu\n",
++		   DCP_M4_FREC_RING_BYTES, sum->total_recs, sum->newest_slot,
++		   sum->min_ts, sum->max_ts);
++
++	seq_puts(m, "ev_hist");
++	for (i = 0; i < DCP_M4_FREC_HIST_SIZE; i++) {
++		if (sum->ev_hist[i])
++			seq_printf(m, " 0x%02x=%u", i, sum->ev_hist[i]);
++	}
++	if (sum->ev_other)
++		seq_printf(m, " other=%u", sum->ev_other);
++	seq_putc(m, '\n');
++
++	seq_printf(m, "ev37_total=%u shown=%u\n", sum->ev37_total, sum->ev37_count);
++	for (i = 0; i < sum->ev37_count; i++) {
++		const struct dcp_m4_frec_rec *r = &sum->ev37_last[i];
++
++		seq_printf(m,
++			   "ev37[%u] slot=%u ts=%llu core=%u sub=%u tid=0x%x w0=0x%x w22=0x%x b8(st1/7)=%u b7(piodma/348)=%u b6(stall1)=%u b5(abort)=%u b4(replay4)=%u w2=0x%x w3=0x%x\n",
++			   i, r->slot, r->ts, r->core, r->sub, r->tid, r->w0, r->w1,
++			   !!(r->w1 & DCP_M4_FREC_W22_ST1_OR_7),
++			   !!(r->w1 & DCP_M4_FREC_W22_PIODMA348),
++			   !!(r->w1 & DCP_M4_FREC_W22_STALL1),
++			   !!(r->w1 & DCP_M4_FREC_W22_ABORT),
++			   !!(r->w1 & DCP_M4_FREC_W22_REPLAY4),
++			   r->w2, r->w3);
++	}
++
++	seq_printf(m, "around_last_ev37 count=%u\n", sum->around_count);
++	for (i = 0; i < sum->around_count; i++) {
++		const struct dcp_m4_frec_rec *r = &sum->around_last[i];
++
++		seq_printf(m,
++			   "raw[%u] slot=%u ts=%llu ev=0x%02x core=%u sub=%u tid=0x%x w0=0x%x w1=0x%x w2=0x%x w3=0x%x\n",
++			   i, r->slot, r->ts, r->event_id, r->core, r->sub, r->tid,
++			   r->w0, r->w1, r->w2, r->w3);
++	}
++	ret = 0;
++
++out_free:
++	kfree(req);
++	kvfree(snap);
++	kfree(sum);
++	return ret;
++}
++DEFINE_SHOW_ATTRIBUTE(iomfb_m4_frec);
++
+ void iomfb_m4_debugfs_init(struct apple_dcp *owner, struct dentry *root)
+ {
+ 	debugfs_create_file("iomfb_m4", 0400, root, owner, &iomfb_m4_status_fops);
++	debugfs_create_file("iomfb_m4_frec", 0400, root, owner, &iomfb_m4_frec_fops);
+ 	debugfs_create_file("iomfb_m4_present", 0400, root, owner, &iomfb_m4_present_fops);
+ 	debugfs_create_file("iomfb_m4_recover", 0200, root, owner, &iomfb_m4_recover_fops);
+ 	debugfs_create_file("iomfb_m4_inject", 0200, root, owner, &iomfb_m4_inject_fops);

@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 14:54:26 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: add macOS idle-cache wire parity toggle
+ v2
+
+Add a boot-OFF runtime bitmask module parameter idle_macos_wire_mask
+(default 0, 0644) implementing Native macOS idle-cache wire parity for
+the T8132 internal panel without touching any display MMIO:
+
+- Pre-allocate r->idle_cpu with 1 Bpp Interchange headroom (30,280,448 B
+  on 3024x1964) so toggling bit 0 requires no runtime reallocation and
+  pdc_idle_cache programs WB compressor headroom > 1.22x raw
+  (D117 size 90,840,960 instead of 71,269,248).
+- Bit 0: encode r->idle_frame as Apple Interchange with 30,280,448 B
+  surface buf_size/plane size and bump surface_id when switching layout.
+- Bit 1: single-plane primary update mask 0x00000001, surface 0 flags
+  (+0xec) = 1, and background color (+0x154) = 0.
+- Bit 2: sync Surface->id (surface + 0x35) with header surface_id
+  (+0x9c) on intent swaps.
+- Bit 3: 24 MHz scaled architectural counter timestamps via
+  mul_u64_u32_div(cntpct, 24000000, cntfrq) (+0x00/+0x08/+0x20 = 0,
+  +0x30 = now24 on intent 8; +0x00/+0x08/+0x30 = now24 on normal
+  presents).
+- Bit 4: native 26.6.2 swap presentation flags (+0x51e presents_surface
+  and +0x570 has_completion = 1 on normal primary swaps, 0 on intent 8).
+
+Add KUnit coverage in apple-dcp-m4-frame (including 1 GHz -> 24 MHz
+scaling) and debugfs idle_wire status.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-frame-test.c |  99 +++++++++++++++++
+ drivers/gpu/drm/apple/dcp-m4-frame.h      |  99 +++++++++++++++++
+ drivers/gpu/drm/apple/iomfb_m4.c          | 125 +++++++++++++++++-----
+ 3 files changed, 299 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-frame-test.c b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+index 598934c89..92fe528bd 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-frame-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-frame-test.c
+@@ -567,6 +567,104 @@ static void frame_interchange_validation(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_m4_upper_check_on(&u, 3024, 1964), -EINVAL);
+ }
+ 
++/* Native macOS idle-cache wire parity helpers (30.28 MB Interchange, flags, sid, timestamps). */
++static void frame_idle_macos_wire(struct kunit *test)
++{
++	const struct dcp_m4_profile *old_pf = dcp_m4_pf;
++	u64 backing = 0;
++	u8 *swap;
++	u8 *surf;
++	struct dcp_m4_frame f;
++	const u64 now = 0x00000001d6d52286ULL;
++
++	dcp_m4_pf = &dcp_m4_profile_j604;
++	swap = kunit_kzalloc(test, DCP_M4_SWAP_SIZE, GFP_KERNEL);
++	if (!swap) {
++		dcp_m4_pf = old_pf;
++		KUNIT_FAIL(test, "alloc swap");
++		return;
++	}
++	surf = swap + dcp_m4_pf->swap_surface;
++
++	KUNIT_EXPECT_EQ(test, dcp_m4_idle_cache_backing_size(3024, 1964, &backing), 0);
++	KUNIT_EXPECT_EQ(test, backing, 30280448ULL);
++	KUNIT_EXPECT_EQ(test, 3ULL * (backing - 128ULL), 90840960ULL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_idle_cache_backing_size(0, 1964, &backing), -EINVAL);
++
++	f = (struct dcp_m4_frame){
++		.dva = DCP_M4_SCANOUT_BASE,
++		.backing_size = 30280448ULL,
++		.width = 3024,
++		.height = 1964,
++		.stride = 3024 * 4,
++		.format = DCP_M4_XRGB2101010,
++		.interchange = true,
++	};
++
++	/* Verify 1 GHz -> 24 MHz DCP timebase scaling and edge cases. */
++	KUNIT_EXPECT_EQ(test, dcp_m4_cntpct_to_24mhz(1000000000ULL, 1000000000U), 24000000ULL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_cntpct_to_24mhz(389170200000ULL, 1000000000U), 9340084800ULL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_cntpct_to_24mhz(24000000ULL, 24000000U), 24000000ULL);
++	KUNIT_EXPECT_EQ(test, dcp_m4_cntpct_to_24mhz(1000000000ULL, 0U), 0ULL);
++
++	/* Stock encode leaves mask=0x80000007, bg=0xff000000, sf0=0, present/completion=0. */
++	if (dcp_m4_swap_encode_on(swap, DCP_M4_SWAP_SIZE, 42, true, &f, NULL, 0,
++				  false, 0, dcp_m4_frame_check, 3024, 1964)) {
++		dcp_m4_pf = old_pf;
++		KUNIT_FAIL(test, "encode idle swap");
++		return;
++	}
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x14c), 0x80000007U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x150), 0x80000007U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x154), 0xff000000U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0xec), 0U);
++	KUNIT_EXPECT_EQ(test, swap[0x51e], 0U);
++	KUNIT_EXPECT_EQ(test, swap[0x570], 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x29), 24067072U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x35), 1U);
++
++	/* Apply all 5 macOS idle-cache wire parity helpers for intent=8, sid=2. */
++	dcp_m4_swap_set_idle_size(swap, (u32)f.backing_size);
++	dcp_m4_swap_set_macos_flags(swap);
++	dcp_m4_swap_set_macos_present(swap, DCP_M4_SWAP_INTENT_IDLE_CACHE);
++	dcp_m4_swap_set_macos_timing(swap, DCP_M4_SWAP_INTENT_IDLE_CACHE, now);
++	dcp_m4_swap_set_intent(swap, DCP_M4_SWAP_INTENT_IDLE_CACHE, 2);
++	dcp_m4_swap_set_surface_id(swap, 2);
++
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x14c), 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x150), 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x154), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0xec), 1U);
++	KUNIT_EXPECT_EQ(test, swap[0x51e], 0U);
++	KUNIT_EXPECT_EQ(test, swap[0x570], 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(swap + 0x9c), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x35), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x29), 30280448U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x6d), 30280448U);
++	KUNIT_EXPECT_EQ(test, surf[0x82], DCP_ADDR_FMT_INTERCHANGE_TILED);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surf + 0x171), DCP_COMPRESSION_INTERCHANGE);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x00), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x08), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x20), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x30), now);
++
++	/* Normal swap sets +0x51e/+0x570 = 1 and stamps +0x00/+0x08/+0x30 with 24 MHz cntpct. */
++	dcp_m4_swap_set_macos_present(swap, 0);
++	dcp_m4_swap_set_macos_timing(swap, 0, now);
++	KUNIT_EXPECT_EQ(test, swap[0x51e], 1U);
++	KUNIT_EXPECT_EQ(test, swap[0x570], 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x00), now);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x08), now);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + 0x30), now);
++
++	/* Clearing back to intent=8 clears +0x51e/+0x570 back to 0. */
++	dcp_m4_swap_set_macos_present(swap, DCP_M4_SWAP_INTENT_IDLE_CACHE);
++	KUNIT_EXPECT_EQ(test, swap[0x51e], 0U);
++	KUNIT_EXPECT_EQ(test, swap[0x570], 0U);
++
++	dcp_m4_pf = old_pf;
++}
++
+ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_drm_formats),
+ 	KUNIT_CASE(frame_format_helpers),
+@@ -583,6 +681,7 @@ static struct kunit_case m4_frame_cases[] = {
+ 	KUNIT_CASE(frame_interchange_modifiers),
+ 	KUNIT_CASE(frame_interchange_encoding),
+ 	KUNIT_CASE(frame_interchange_validation),
++	KUNIT_CASE(frame_idle_macos_wire),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-frame.h b/drivers/gpu/drm/apple/dcp-m4-frame.h
+index 9bea976a5..5fdaf4cc9 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-frame.h
++++ b/drivers/gpu/drm/apple/dcp-m4-frame.h
+@@ -7,6 +7,7 @@
+ #include <linux/limits.h>
+ #include <linux/log2.h>
+ #include <linux/math.h>
++#include <linux/math64.h>
+ #include <linux/overflow.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+@@ -161,6 +162,28 @@ static inline int dcp_m4_interchange_layout(u32 width, u32 height,
+ 	return 0;
+ }
+ 
++/*
++ * Idle-cache backing size with 1 Bpp Interchange headroom (matches Native
++ * macOS 30,280,448 B on 3024x1964 so pdc_idle_cache programs WB compressor
++ * limit 29,144,192 B > 1.22x raw and D117 size 90,840,960).
++ */
++static inline int dcp_m4_idle_cache_backing_size(u32 width, u32 height,
++						 u64 *size_out)
++{
++	struct dcp_m4_ix_layout ix;
++	u64 headroom, total;
++
++	if (dcp_m4_interchange_layout(width, height, &ix))
++		return -EINVAL;
++	headroom = (u64)ix.tiles_w * ix.tiles_h * (DCP_M4_IX_TILE_BYTES / 4U) +
++		   ix.meta_size;
++	if (check_add_overflow((u64)ix.size, headroom, &total) ||
++	    total > U32_MAX)
++		return -EINVAL;
++	*size_out = total;
++	return 0;
++}
++
+ static inline bool dcp_m4_modifier_valid(u64 modifier, bool interchange_enabled)
+ {
+ 	switch (modifier) {
+@@ -621,6 +644,82 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
+ 	put_unaligned_le32(surface_id, data + 0x9c);
+ }
+ 
++/* Patch primary surface buf_size (+0x29) and plane 0 size (+0x6d) for idle cache. */
++static inline void dcp_m4_swap_set_idle_size(void *output, u32 buf_size)
++{
++	u8 *surface = (u8 *)output + dcp_m4_pf->swap_surface;
++
++	put_unaligned_le32(buf_size, surface + 0x29);
++	put_unaligned_le32(buf_size, surface + 0x6d);
++}
++
++/* Native macOS single-plane primary swap mask (0x1/0x1), sf0 (1), and bg_color (0). */
++static inline void dcp_m4_swap_set_macos_flags(void *output)
++{
++	u8 *data = output;
++
++	put_unaligned_le32(1, data + 0xec);
++	put_unaligned_le32(1, data + 0x14c);
++	put_unaligned_le32(1, data + 0x150);
++	put_unaligned_le32(0, data + 0x154);
++}
++
++/* Keep Surface->id (surface + 0x35) in sync with header surface_id (+0x9c). */
++static inline void dcp_m4_swap_set_surface_id(void *output, u32 surface_id)
++{
++	u8 *data = output;
++
++	put_unaligned_le32(surface_id, data + dcp_m4_pf->swap_surface + 0x35);
++}
++
++#define DCP_M4_DCP_TIMEBASE_HZ	24000000U
++
++/* Scale an architectural counter reading from cntfrq Hz to DCP's 24 MHz clock. */
++static inline u64 dcp_m4_cntpct_to_24mhz(u64 cntpct, u32 cntfrq)
++{
++	if (!cntfrq)
++		return 0;
++	if (cntfrq == DCP_M4_DCP_TIMEBASE_HZ)
++		return cntpct;
++	return mul_u64_u32_div(cntpct, DCP_M4_DCP_TIMEBASE_HZ, cntfrq);
++}
++
++/*
++ * Native macOS 24 MHz architectural counter swap timestamps:
++ *  - intent == 8 (idle cache): +0x00, +0x08, +0x20 = 0; +0x30 = now.
++ *  - normal present (!intent): +0x00, +0x08, +0x30 = now.
++ */
++static inline void dcp_m4_swap_set_macos_timing(void *output, u32 intent, u64 now)
++{
++	u8 *data = output;
++
++	if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE) {
++		put_unaligned_le64(0, data + 0x00);
++		put_unaligned_le64(0, data + 0x08);
++		put_unaligned_le64(0, data + 0x20);
++		put_unaligned_le64(now, data + 0x30);
++	} else {
++		put_unaligned_le64(now, data + 0x00);
++		put_unaligned_le64(now, data + 0x08);
++		put_unaligned_le64(now, data + 0x30);
++	}
++}
++
++/*
++ * Native macOS 26.6.2 swap presentation flags (+0x51e presents_surface,
++ * +0x570 has_completion): 1 on normal primary swaps, 0 on intent swaps.
++ */
++static inline void dcp_m4_swap_set_macos_present(void *output, u32 intent)
++{
++	u8 *data = output;
++	u8 val = intent ? 0 : 1;
++
++	if (dcp_m4_pf->swap_surface <= 0x570)
++		return;
++	data[0x51e] = val;
++	data[0x570] = val;
++}
++
+ /*
+  * Set an encoded swap's presentation deadline: IOMobileFramebuffer timestamp
+  * types 1, 2 and 7 (+0x0, +0x8, +0x30), as the firmware 26 desktop path
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 6bdaeb83f..a6d9d4ba3 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -109,6 +109,18 @@ module_param_cb(idle_cache_ms, &idle_cache_ms_ops, &idle_cache_ms, 0644);
+ MODULE_PARM_DESC(idle_cache_ms,
+ 		 "J713: cache a static frame after this many ms without a flip (0: never, at most 60000; applies from the next swap)");
+ 
++#define DCP_M4_IDLE_SURFACE_ID		2
++#define DCP_M4_IDLE_WIRE_INTERCHANGE	BIT(0)
++#define DCP_M4_IDLE_WIRE_FLAGS		BIT(1)
++#define DCP_M4_IDLE_WIRE_SURFACE_ID	BIT(2)
++#define DCP_M4_IDLE_WIRE_TIMESTAMPS	BIT(3)
++#define DCP_M4_IDLE_WIRE_PRESENT	BIT(4)
++
++static unsigned int idle_macos_wire_mask;
++module_param(idle_macos_wire_mask, uint, 0644);
++MODULE_PARM_DESC(idle_macos_wire_mask,
++		 "Internal panel: macOS idle-cache wire parity mask (default: 0; bit0=30.28MB Interchange idle_frame, bit1=mask=1+sf0=1+bg=0, bit2=surface+0x35=sid, bit3=24MHz scaled cntpct timestamps, bit4=normal presents_surface+has_completion; 31=all)");
++
+ #define DCP_M4_IDLE_BLM_STEP_MS		50
+ #define DCP_M4_IDLE_BLM_SETTLE_MAX	60
+ 
+@@ -1807,8 +1819,11 @@ struct dcp_m4_runtime {
+ 	 */
+ 	void *idle_cpu;
+ 	struct dcp_m4_frame idle_frame;
++	u64 idle_backing_size;
+ 	u32 idle_state, idle_fences;
+ 	u32 idle_size, idle_flag;
++	u32 idle_surface_id;
++	bool idle_surface_ix;
+ 	bool idle_registered;	/* from its first intent swap until D580 */
+ 	bool idle_unavailable;
+ 	u64 idle_entries;
+@@ -3745,6 +3760,7 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	bool d590_missing = false;
+ 	/* A407 answered with an error status */
+ 	bool refused = false;
++	unsigned int wire_mask = ext ? 0 : READ_ONCE(idle_macos_wire_mask);
+ 	u8 *input;
+ 	u32 id;
+ 	u64 word;
+@@ -3861,6 +3877,17 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	if (!ret)
+ 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
+ 					    keep, brightness_change, nits, check, width, height);
++	if (!ret && !ext && primary && frame &&
++	    intent == DCP_M4_SWAP_INTENT_IDLE_CACHE &&
++	    (wire_mask & DCP_M4_IDLE_WIRE_INTERCHANGE) && frame->interchange &&
++	    frame->backing_size <= U32_MAX)
++		dcp_m4_swap_set_idle_size(input, (u32)frame->backing_size);
++	if (!ret && !ext && primary && frame && !upper && !keep &&
++	    (wire_mask & DCP_M4_IDLE_WIRE_FLAGS))
++		dcp_m4_swap_set_macos_flags(input);
++	if (!ret && !ext && primary && frame &&
++	    (wire_mask & DCP_M4_IDLE_WIRE_PRESENT))
++		dcp_m4_swap_set_macos_present(input, intent);
+ 	/*
+ 	 * Internal panel presents (and idle-cache intent swaps when enabled)
+ 	 * stamp the swap timing words so M3 APT does not see swap[+0x2f0] == 0
+@@ -3870,18 +3897,34 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	if (!ret && !ext && primary && frame && dcp_m4_pf->swap_timestamps &&
+ 	    READ_ONCE(swap_timestamps)) {
+ 		if (!intent) {
+-			u64 target = dcp_m4_swap_target(r);
+-
+-			dcp_m4_swap_set_timing(input);
+-			if (target)
+-				put_unaligned_le64(target, input);
+-		} else if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE &&
+-			   READ_ONCE(idle_swap_timestamps)) {
+-			dcp_m4_swap_set_timing(input);
++			if (wire_mask & DCP_M4_IDLE_WIRE_TIMESTAMPS) {
++				u64 now24 = dcp_m4_cntpct_to_24mhz(__arch_counter_get_cntpct(),
++								   arch_timer_get_cntfrq());
++
++				dcp_m4_swap_set_macos_timing(input, 0, now24);
++			} else {
++				u64 target = dcp_m4_swap_target(r);
++
++				dcp_m4_swap_set_timing(input);
++				if (target)
++					put_unaligned_le64(target, input);
++			}
++		} else if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE) {
++			if (wire_mask & DCP_M4_IDLE_WIRE_TIMESTAMPS) {
++				u64 now24 = dcp_m4_cntpct_to_24mhz(__arch_counter_get_cntpct(),
++								   arch_timer_get_cntfrq());
++
++				dcp_m4_swap_set_macos_timing(input, intent, now24);
++			} else if (READ_ONCE(idle_swap_timestamps)) {
++				dcp_m4_swap_set_timing(input);
++			}
+ 		}
+ 	}
+-	if (!ret && intent)
++	if (!ret && intent) {
+ 		dcp_m4_swap_set_intent(input, intent, surface_id);
++		if (!ext && (wire_mask & DCP_M4_IDLE_WIRE_SURFACE_ID))
++			dcp_m4_swap_set_surface_id(input, surface_id);
++	}
+ 	if (!ret && primary && frame && !intent && r->level)
+ 		dcp_m4_swap_set_level(input, r->level);
+ 	if (!ret && primary && frame && !intent && r->edr)
+@@ -4241,15 +4284,31 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
+ 	memset(r->scanout_cpu, 0, r->scanout_frame.backing_size);
+ 	dma_wmb();
+ 	/* The idle cache is optional: without its (zeroed) surface it stays off. */
+-	r->idle_cpu = apple_dart_dcp_scanout_alloc(dcp->scanout, r->scanout_frame.backing_size,
+-						   &dva);
+-	if (IS_ERR(r->idle_cpu)) {
+-		dev_warn(dcp->dev, "no idle-cache surface: %ld\n", PTR_ERR(r->idle_cpu));
+-		r->idle_cpu = NULL;
+-		r->idle_unavailable = true;
+-	} else {
+-		r->idle_frame = r->scanout_frame;
+-		r->idle_frame.dva = dva;
++	{
++		u64 idle_alloc_size = r->scanout_frame.backing_size;
++		u64 idle_ix_size;
++
++		if (!dcp_m4_idle_cache_backing_size(DCP_M4_PANEL_WIDTH,
++						    DCP_M4_PANEL_HEIGHT,
++						    &idle_ix_size) &&
++		    idle_ix_size > idle_alloc_size && idle_ix_size <= SZ_32M)
++			idle_alloc_size = idle_ix_size;
++		r->idle_cpu = apple_dart_dcp_scanout_alloc(dcp->scanout,
++							   idle_alloc_size,
++							   &dva);
++		if (IS_ERR(r->idle_cpu)) {
++			dev_warn(dcp->dev, "no idle-cache surface: %ld\n",
++				 PTR_ERR(r->idle_cpu));
++			r->idle_cpu = NULL;
++			r->idle_unavailable = true;
++		} else {
++			r->idle_frame = r->scanout_frame;
++			r->idle_frame.dva = dva;
++			r->idle_frame.backing_size = idle_alloc_size;
++			r->idle_backing_size = idle_alloc_size;
++			r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++			r->idle_surface_ix = false;
++		}
+ 	}
+ 	return dcp_m4_runtime_health(r);
+ }
+@@ -5852,9 +5911,6 @@ int iomfb_m4_health(struct apple_dcp *owner)
+ 	return ret;
+ }
+ 
+-/* Any surface ID other than the primary's 1 names a distinct surface object. */
+-#define DCP_M4_IDLE_SURFACE_ID	2
+-
+ /*
+  * Register the idle cache behind the frame on screen: IdleCachingMethod 2,
+  * then a swap with intent 8 whose sole surface is the cache surface. The
+@@ -5867,7 +5923,11 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ {
+ 	struct dcp_m4_runtime *r = dcp->runtime;
+ 	struct { __le32 id, value; } method = { cpu_to_le32(126), cpu_to_le32(2) };
++	unsigned int wire_mask = READ_ONCE(idle_macos_wire_mask);
++	struct dcp_m4_ix_layout ix;
+ 	__le32 out = 0;
++	bool use_ix;
++	u32 sid;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dcp->lock);
+@@ -5879,12 +5939,26 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ 		return 0;
+ 	/*
+ 	 * The firmware fills the cache from the frame on screen: give it the
+-	 * frame's depth, so a 10-bit desktop is not cached at 8 bits. Both
+-	 * formats are 4 bytes a pixel, so the surface size is the same.
++	 * frame's depth, so a 10-bit desktop is not cached at 8 bits.
+ 	 */
+ 	r->idle_frame.format = dcp_m4_format_opaque_of(dcp->active_frame.format);
+ 	/* ... and its primaries. */
+ 	r->idle_frame.bt2020 = dcp->active_frame.bt2020;
++	use_ix = (wire_mask & DCP_M4_IDLE_WIRE_INTERCHANGE) &&
++		 !dcp_m4_interchange_layout(r->idle_frame.width,
++					    r->idle_frame.height, &ix) &&
++		 r->idle_backing_size >= ix.size;
++	r->idle_frame.interchange = use_ix;
++	r->idle_frame.backing_size = r->idle_backing_size;
++	if (!r->idle_surface_id)
++		r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++	if (r->idle_entries && r->idle_surface_ix != use_ix) {
++		r->idle_surface_id++;
++		if (r->idle_surface_id < DCP_M4_IDLE_SURFACE_ID)
++			r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++	}
++	r->idle_surface_ix = use_ix;
++	sid = r->idle_surface_id;
+ 	ret = dcp_m4_runtime_live(r);
+ 	if (ret)
+ 		return ret;
+@@ -5902,7 +5976,7 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ 	r->idle_registered = true;
+ 	/* Like any primary present, this drops upper surfaces; none are in use yet. */
+ 	ret = dcp_m4_runtime_swap_full(r, true, &r->idle_frame, NULL, 0, false, 0,
+-				       DCP_M4_SWAP_INTENT_IDLE_CACHE, DCP_M4_IDLE_SURFACE_ID);
++				       DCP_M4_SWAP_INTENT_IDLE_CACHE, sid);
+ 	if (!ret)
+ 		r->idle_entries++;
+ 	return ret;
+@@ -10025,6 +10099,9 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   dcp->idle_blm_swaps);
+ 		seq_printf(s, "idle_d117 size=%u flag=%u\n",
+ 			   r->idle_size, r->idle_flag);
++		seq_printf(s, "idle_wire mask=%#x backing=%llu ix=%u sid=%u\n",
++			   READ_ONCE(idle_macos_wire_mask), r->idle_backing_size,
++			   r->idle_frame.interchange, r->idle_surface_id);
+ 	}
+ 	if (!dcp->external)
+ 		seq_printf(s, "rt_bw enabled=%c mailbox=%#llx calls=%u granted=%u declined=%u\n",

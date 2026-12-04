@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 3 Dec 2026 17:34:31 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: enable internal rt_bw and add
+ idle_prc_reload toggle
+
+Enable int_rt_bw by default on the internal T8132 panel so D003 grants
+the DT bw-scratch mailbox (0x382820000) at boot and APT M3 can submit
+Replay-mode bandwidth updates once idle caching enters state 4.
+
+Add an opt-in, boot-off runtime parameter idle_prc_reload (uint, 0644,
+default 0). When bumped from 0 to non-zero while the display is on,
+iomfb_m4_blm_work runs under dcp->lock to send A467(103, 0)
+(APTEnablePRC=0), A467(112, 0) (NormalModeEnable=0, M3 power-down), a
+20 ms settle delay, and A467(112, 1) (NormalModeEnable=1, reload M3 DMEM
+without DPMS blanking), logs all three RPC and applyProperty status
+values, exposes them in iomfb_m4 debugfs, and resets idle-cache
+registration so the next idle entry re-registers with the current
+idle_frame configuration.
+
+Add dcp_m4_prc_reload_should_run() and KUnit coverage in
+apple-dcp-m4-callback.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-callback-test.c |  37 ++++
+ drivers/gpu/drm/apple/dcp-m4-callback.h      |  26 +++
+ drivers/gpu/drm/apple/iomfb_m4.c             | 179 +++++++++++++------
+ 3 files changed, 192 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback-test.c b/drivers/gpu/drm/apple/dcp-m4-callback-test.c
+index 29ec262cb..4f64cd615 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-callback-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-callback-test.c
+@@ -216,12 +216,49 @@ static void callback_d003_rt_bw_reply_stats(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ext_stats.declined, 0U);
+ }
+ 
++static void callback_prc_reload_state_machine(struct kunit *test)
++{
++	u32 seen = 0, next = 99;
++
++	/* Boot default (0 -> 0) never triggers. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_prc_reload_should_run(0, seen, false, &next));
++	KUNIT_EXPECT_EQ(test, next, 0U);
++
++	/* While display is off, non-zero stays pending without advancing seen. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_prc_reload_should_run(1, seen, true, &next));
++	KUNIT_EXPECT_EQ(test, next, 0U);
++
++	/* First 0 -> 1 with display on triggers once and records seen = 1. */
++	KUNIT_EXPECT_TRUE(test, dcp_m4_prc_reload_should_run(1, seen, false, &next));
++	KUNIT_EXPECT_EQ(test, next, 1U);
++	seen = next;
++
++	/* Repeated swap with param still 1 does not re-trigger. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_prc_reload_should_run(1, seen, false, &next));
++	KUNIT_EXPECT_EQ(test, next, 1U);
++
++	/* Bumping 1 -> 2 triggers again. */
++	KUNIT_EXPECT_TRUE(test, dcp_m4_prc_reload_should_run(2, seen, false, &next));
++	KUNIT_EXPECT_EQ(test, next, 2U);
++	seen = next;
++
++	/* Resetting to 0 clears seen without running, even while display is off. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_prc_reload_should_run(0, seen, true, &next));
++	KUNIT_EXPECT_EQ(test, next, 0U);
++	seen = next;
++
++	/* Writing 1 again after reset triggers once more. */
++	KUNIT_EXPECT_TRUE(test, dcp_m4_prc_reload_should_run(1, seen, false, &next));
++	KUNIT_EXPECT_EQ(test, next, 1U);
++}
++
+ static struct kunit_case m4_callback_cases[] = {
+ 	KUNIT_CASE(callback_d411_shape),
+ 	KUNIT_CASE(callback_d411_internal_disp4),
+ 	KUNIT_CASE(callback_d411_refusal_and_missing_hook),
+ 	KUNIT_CASE(callback_d003_internal_bandwidth),
+ 	KUNIT_CASE(callback_d003_rt_bw_reply_stats),
++	KUNIT_CASE(callback_prc_reload_state_machine),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback.h b/drivers/gpu/drm/apple/dcp-m4-callback.h
+index ad2a2fd18..7ad8a29ae 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-callback.h
++++ b/drivers/gpu/drm/apple/dcp-m4-callback.h
+@@ -302,4 +302,30 @@ static inline int dcp_m4_rt_bw_reply(u64 mailbox, u32 mailbox_size,
+ 	return 0;
+ }
+ 
++#define DCP_M4_PROP_APT_ENABLE_PRC	103
++#define DCP_M4_PROP_NORMAL_MODE_ENABLE	112
++#define DCP_M4_PRC_RELOAD_DELAY_MS	20
++
++/*
++ * Decide whether a write to idle_prc_reload should trigger the flicker-free
++ * APT M3 DMEM reload sequence (A467(103, 0), A467(112, 0), 20 ms, A467(112, 1)).
++ *
++ * Writing 0 resets @next_seen to 0 without running. A new non-zero value runs
++ * once while the display is on and stays pending while display_off is true.
++ */
++static inline bool dcp_m4_prc_reload_should_run(u32 param, u32 seen,
++						bool display_off,
++						u32 *next_seen)
++{
++	*next_seen = seen;
++	if (!param) {
++		*next_seen = 0;
++		return false;
++	}
++	if (param == seen || display_off)
++		return false;
++	*next_seen = param;
++	return true;
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index da6ab00bb..e0b9b4da7 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -121,6 +121,11 @@ module_param(idle_macos_wire_mask, uint, 0644);
+ MODULE_PARM_DESC(idle_macos_wire_mask,
+ 		 "Internal panel: macOS idle-cache wire parity mask (default: 0; bit0=30.28MB Interchange idle_frame, bit1=mask=1+sf0=1+bg=0, bit2=surface+0x35=sid, bit3=24MHz scaled cntpct timestamps, bit4=normal presents_surface+has_completion; 31=all)");
+ 
++static unsigned int idle_prc_reload;
++module_param(idle_prc_reload, uint, 0644);
++MODULE_PARM_DESC(idle_prc_reload,
++		 "Internal panel: bump from 0 to non-zero to send A467(103,0) + A467(112,0) + 20ms + A467(112,1) under dcp->lock and reload APT M3 DMEM without DPMS blanking (default: 0; applies after the next swap)");
++
+ #define DCP_M4_IDLE_BLM_STEP_MS		50
+ #define DCP_M4_IDLE_BLM_SETTLE_MAX	60
+ 
+@@ -528,10 +533,10 @@ module_param(int_early_flip, bool, 0644);
+ MODULE_PARM_DESC(int_early_flip,
+ 		 "J604: with int_async_flip, send the internal-panel flip event once the firmware accepts the swap (A407) so a triple-buffered compositor can overlap the next frame's render with the firmware's tick wait, while keeping one swap in flight and retiring the previous framebuffer only on D590 (default: on; from the next frame)");
+ 
+-static bool int_rt_bw;
++static bool int_rt_bw = true;
+ module_param(int_rt_bw, bool, 0644);
+ MODULE_PARM_DESC(int_rt_bw,
+-		 "T8132 internal panel: answer D003 rt_bandwidth_setup_ap with the DT bw-scratch mailbox (default: off; boot or next D003)");
++		 "T8132 internal panel: answer D003 rt_bandwidth_setup_ap with the DT bw-scratch mailbox (default: on; boot or next D003)");
+ 
+ static unsigned int swap_target;
+ module_param(swap_target, uint, 0644);
+@@ -939,6 +944,11 @@ struct iomfb_m4 {
+ 	bool idle_rtp_applied;
+ 	u64 idle_rtp_sent, idle_rtp_ok, idle_rtp_err;
+ 	u32 idle_rtp_last_err_id, idle_rtp_last_status;
++	/* Flicker-free APT M3 PRC reload state and last RPC/status (dcp->lock) */
++	u32 idle_prc_reload_seen;
++	u64 prc_reload_runs;
++	int prc_reload_last_rc[3];
++	u32 prc_reload_last_st[3];
+ 	/* The CTM for the next A423 (Q32.32), whether one is due, whether it is not identity */
+ 	struct delayed_work ctm_work;
+ 	u64 ctm_fw[9];
+@@ -5993,8 +6003,10 @@ static void iomfb_m4_idle_cache_kick(struct iomfb_m4 *dcp)
+ 		mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache, msecs_to_jiffies(ms));
+ 	if (dcp->ctm_pending && !dcp->external && !READ_ONCE(dcp->owner->quiescing))
+ 		mod_delayed_work(dcp->runtime->wq, &dcp->ctm_work, 0);
+-	/* A new blm_ah_mode goes out from the work, outside the swap. */
+-	if (!dcp->external && atomic_read(&blm_ah_gen) != dcp->blm_gen &&
++	/* A new blm_ah_mode or idle_prc_reload goes out from the work, outside the swap. */
++	if (!dcp->external &&
++	    (atomic_read(&blm_ah_gen) != dcp->blm_gen ||
++	     READ_ONCE(idle_prc_reload) != dcp->idle_prc_reload_seen) &&
+ 	    !READ_ONCE(dcp->owner->quiescing))
+ 		mod_delayed_work(dcp->runtime->wq, &dcp->blm_work, 0);
+ }
+@@ -6233,6 +6245,56 @@ static int iomfb_m4_send_dcal_pre_power(struct iomfb_m4 *dcp)
+ 	return ret;
+ }
+ 
++static void iomfb_m4_prc_reload(struct iomfb_m4 *dcp)
++{
++	struct dcp_m4_runtime *r = dcp->runtime;
++	u32 st_103 = 0, st_off = 0, st_on = 0;
++	int rc_103, rc_off, rc_on;
++	unsigned int ms;
++
++	lockdep_assert_held(&dcp->lock);
++	if (!r || dcp->external || dcp->powered_off || dcp->display_off ||
++	    dcp->gated || READ_ONCE(dcp->owner->quiescing))
++		return;
++
++	rc_103 = iomfb_m4_blm_send(dcp, DCP_M4_PROP_APT_ENABLE_PRC, 0, &st_103);
++	if (!rc_103) {
++		rc_off = iomfb_m4_blm_send(dcp, DCP_M4_PROP_NORMAL_MODE_ENABLE,
++					   0, &st_off);
++		if (!rc_off) {
++			msleep(DCP_M4_PRC_RELOAD_DELAY_MS);
++			rc_on = iomfb_m4_blm_send(dcp, DCP_M4_PROP_NORMAL_MODE_ENABLE,
++						  1, &st_on);
++		} else {
++			rc_on = rc_off;
++		}
++	} else {
++		rc_off = rc_103;
++		rc_on = rc_103;
++	}
++
++	dcp->prc_reload_runs++;
++	dcp->prc_reload_last_rc[0] = rc_103;
++	dcp->prc_reload_last_rc[1] = rc_off;
++	dcp->prc_reload_last_rc[2] = rc_on;
++	dcp->prc_reload_last_st[0] = st_103;
++	dcp->prc_reload_last_st[1] = st_off;
++	dcp->prc_reload_last_st[2] = st_on;
++
++	if (!rc_103 && !rc_off && !rc_on) {
++		r->idle_registered = false;
++		r->idle_state = 0;
++		r->idle_fences = 0;
++		ms = READ_ONCE(idle_cache_ms);
++		if (ms && !READ_ONCE(dcp->owner->quiescing))
++			mod_delayed_work(r->wq, &dcp->idle_cache,
++					 msecs_to_jiffies(ms));
++	}
++	dev_info(dcp->dev,
++		 "idle_prc_reload #%llu: rp103=0(rc=%d,st=%#x) rp112=0(rc=%d,st=%#x) +20ms rp112=1(rc=%d,st=%#x)\n",
++		 dcp->prc_reload_runs, rc_103, st_103, rc_off, st_off, rc_on, st_on);
++}
++
+ static void iomfb_m4_blm_work(struct work_struct *work)
+ {
+ 	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, blm_work);
+@@ -6240,66 +6302,76 @@ static void iomfb_m4_blm_work(struct work_struct *work)
+ 	struct dcp_m4_blm_prop idle[DCP_M4_IDLE_PROPS_MAX];
+ 	static const u16 idle_revert_ids[] = { 92, 97, 100, 101, 110, 152, 273, 279 };
+ 	unsigned int i, n, m, k;
+-	bool idle_on;
++	bool idle_on, do_prc;
++	u32 prc_val, next_prc;
+ 	int gen, mode;
+ 
+ 	mutex_lock(&dcp->lock);
+ 	gen = atomic_read(&blm_ah_gen);
+ 	mode = READ_ONCE(blm_ah_mode);
+ 	idle_on = READ_ONCE(panel_idle_rtp);
++	prc_val = READ_ONCE(idle_prc_reload);
+ 	/* An RPC failure has already failed the session. */
+ 	/* Powered down after a blank: the power-up sets blm_gen = -1 and resends. */
+ 	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime || dcp->external ||
+-	    dcp->powered_off || dcp->gated || gen == dcp->blm_gen)
++	    dcp->powered_off || dcp->gated)
+ 		goto out;
+-	dcp->blm_gen = gen;
+-	mutex_lock(&blm_props_lock);
+-	n = blm_props_count;
+-	memcpy(props, blm_props, n * sizeof(props[0]));
+-	m = dcal_props_count;
+-	memcpy(cal, dcal_props, m * sizeof(cal[0]));
+-	k = idle_props_count;
+-	memcpy(idle, idle_props, k * sizeof(idle[0]));
+-	mutex_unlock(&blm_props_lock);
+-	if (dcp->dcal_pre_gen != gen) {
+-		if (mode >= 0) {
+-			u32 status = 0;
+-			int ret;
+-
+-			ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, &status);
+-			if (ret || status)
+-				dev_warn_ratelimited(dcp->dev,
+-						     "blm_ah_mode=%d: rpc %d status %#x\n",
+-						     mode, ret, status);
++	if (gen != dcp->blm_gen) {
++		dcp->blm_gen = gen;
++		mutex_lock(&blm_props_lock);
++		n = blm_props_count;
++		memcpy(props, blm_props, n * sizeof(props[0]));
++		m = dcal_props_count;
++		memcpy(cal, dcal_props, m * sizeof(cal[0]));
++		k = idle_props_count;
++		memcpy(idle, idle_props, k * sizeof(idle[0]));
++		mutex_unlock(&blm_props_lock);
++		if (dcp->dcal_pre_gen != gen) {
++			if (mode >= 0) {
++				u32 status = 0;
++				int ret;
++
++				ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE,
++							mode, &status);
++				if (ret || status)
++					dev_warn_ratelimited(dcp->dev,
++							     "blm_ah_mode=%d: rpc %d status %#x\n",
++							     mode, ret, status);
++			}
++			iomfb_m4_send_prop_array(dcp, props, n, "blm");
++			iomfb_m4_send_prop_array(dcp, cal, m, "dcal");
+ 		}
+-		iomfb_m4_send_prop_array(dcp, props, n, "blm");
+-		iomfb_m4_send_prop_array(dcp, cal, m, "dcal");
+-	}
+-	if (idle_on) {
+-		for (i = 0; i < k; i++) {
+-			u32 status = 0;
+-			int ret;
+-
+-			ret = iomfb_m4_blm_send(dcp, idle[i].id, idle[i].value, &status);
+-			dcp->idle_rtp_sent++;
+-			if (!ret && !status) {
+-				dcp->idle_rtp_ok++;
+-			} else {
+-				dcp->idle_rtp_err++;
+-				dcp->idle_rtp_last_err_id = idle[i].id;
+-				dcp->idle_rtp_last_status = ret ? (u32)ret : status;
+-				dev_warn_ratelimited(dcp->dev,
+-						     "idle prop %u=%u: rpc %d status %#x\n",
+-						     idle[i].id, idle[i].value, ret,
+-						     status);
++		if (idle_on) {
++			for (i = 0; i < k; i++) {
++				u32 status = 0;
++				int ret;
++
++				ret = iomfb_m4_blm_send(dcp, idle[i].id, idle[i].value, &status);
++				dcp->idle_rtp_sent++;
++				if (!ret && !status) {
++					dcp->idle_rtp_ok++;
++				} else {
++					dcp->idle_rtp_err++;
++					dcp->idle_rtp_last_err_id = idle[i].id;
++					dcp->idle_rtp_last_status = ret ? (u32)ret : status;
++					dev_warn_ratelimited(dcp->dev,
++							     "idle prop %u=%u: rpc %d status %#x\n",
++							     idle[i].id, idle[i].value, ret,
++							     status);
++				}
+ 			}
++			dcp->idle_rtp_applied = true;
++		} else if (dcp->idle_rtp_applied) {
++			for (i = 0; i < ARRAY_SIZE(idle_revert_ids); i++)
++				iomfb_m4_blm_send(dcp, idle_revert_ids[i], 0, NULL);
++			dcp->idle_rtp_applied = false;
+ 		}
+-		dcp->idle_rtp_applied = true;
+-	} else if (dcp->idle_rtp_applied) {
+-		for (i = 0; i < ARRAY_SIZE(idle_revert_ids); i++)
+-			iomfb_m4_blm_send(dcp, idle_revert_ids[i], 0, NULL);
+-		dcp->idle_rtp_applied = false;
+ 	}
++	do_prc = dcp_m4_prc_reload_should_run(prc_val, dcp->idle_prc_reload_seen,
++					      dcp->display_off, &next_prc);
++	dcp->idle_prc_reload_seen = next_prc;
++	if (do_prc)
++		iomfb_m4_prc_reload(dcp);
+ out:
+ 	mutex_unlock(&dcp->lock);
+ }
+@@ -10116,6 +10188,13 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   READ_ONCE(panel_idle_rtp) ? 'Y' : 'N', dcp->idle_rtp_applied,
+ 			   dcp->idle_rtp_sent, dcp->idle_rtp_ok, dcp->idle_rtp_err,
+ 			   dcp->idle_rtp_last_err_id, dcp->idle_rtp_last_status);
++	if (!dcp->external)
++		seq_printf(s, "idle_prc_reload param=%u seen=%u runs=%llu rp103=%d:%#x rp112_off=%d:%#x rp112_on=%d:%#x\n",
++			   READ_ONCE(idle_prc_reload), dcp->idle_prc_reload_seen,
++			   dcp->prc_reload_runs,
++			   dcp->prc_reload_last_rc[0], dcp->prc_reload_last_st[0],
++			   dcp->prc_reload_last_rc[1], dcp->prc_reload_last_st[1],
++			   dcp->prc_reload_last_rc[2], dcp->prc_reload_last_st[2]);
+ 	if (!dcp->external)
+ 		seq_printf(s, "interchange enabled=%c active=%u\n",
+ 			   READ_ONCE(panel_interchange) ? 'Y' : 'N',
