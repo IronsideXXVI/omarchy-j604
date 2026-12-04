@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1702` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-04, kernel `1.1703` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.45` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.605` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1702` (`19dab32768a1`), the carried kernel series is 1,116 patches (`0001`–`1116`, adding `1116` atop `1115` — dynamic T8132 PMC DVMR display-domain tracking for `disp0`/`dispext0`/`dispext1`).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1703` (`bd61b5e35997`, tree `51cdca018219`), the carried kernel series is 1,115 patches (`0001`–`1115`: cleanly removing the faulty `disp0` idle-replay boost-drop patch from `1.1700`–`1.1702` while preserving `disp0` BWR, `idle_replay_mcc_quota`, T8132 `disp-tvm`/`dcs-tvm`, dynamic CLPC CPG keep-alive, and dynamic T8132 PMC DVMR display-domain tracking in `1111`–`1115`).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1144 |
+| Dylan Ironside | 1143 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |
