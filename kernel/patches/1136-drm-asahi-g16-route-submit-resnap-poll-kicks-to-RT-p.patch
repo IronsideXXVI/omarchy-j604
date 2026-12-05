@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 5 Dec 2026 07:26:32 +0000
+Subject: [PATCH] drm/asahi: g16: route submit/resnap poll kicks to RT
+ poller and affine to big CPUs
+
+When g16_rt_poll is enabled, firmware RING_SERVICE IRQs wake the
+SCHED_FIFO aurora-g16-poll kthread via Shared::kick() -> rt_kick(),
+while Shared::submit() (when deferred and cflights < g16_submit_kick,
+such as compute depth 8) and HrTimerCallback::run() still called
+Shared::poll_now(), queueing POLL_WORK on the CFS system_highpri_wq
+kworker. Both pollers then raced on Shared::state.lock() on every
+submit/completion cycle.
+
+Add Shared::kick_poll() (which wakes the RT poller when g16_rt_poll is
+enabled without setting evented, falling back to poll_now()) and use it
+at the submit-kick and resnap hrtimer sites.
+
+Also initialize the big-CPU mask (glue::big_init()) before starting
+aurora-g16-poll (glue::rt_start()) and apply kthread_affine_preferred()
+with asahi_g16_big_mask() before the first wakeup. Using
+kthread_affine_preferred() keeps CONFIG_DRM_ASAHI=m modular builds
+working (EXPORT_SYMBOL_GPL) and preserves CPU hotplug and isolation
+handling while keeping boot CPU 0 in the big-CPU mask on T8132.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/asahi/g16/boot.rs | 15 ++++++++-------
+ drivers/gpu/drm/asahi/g16/glue.c  |  4 ++++
+ drivers/gpu/drm/asahi/g16/poll.rs | 13 +++++++++++--
+ 3 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16/boot.rs b/drivers/gpu/drm/asahi/g16/boot.rs
+index 0791cccc8..d9dc9f6d4 100644
+--- a/drivers/gpu/drm/asahi/g16/boot.rs
++++ b/drivers/gpu/drm/asahi/g16/boot.rs
+@@ -474,20 +474,21 @@ impl Rtkit {
+         match rtk {
+             // INVARIANT: The cookie stays leaked from here on.
+             Ok(rtk) => {
+-                // SAFETY: The cookie is a leaked `Arc<Shared>`, live until reboot.
+-                if let Err(e) = unsafe { glue::rt_start(rt_poll_run, cookie) } {
++                // g16_worker_big: the big-core queue and mask are built before rt_start()
++                // (process context) so the RT poller can affine to the big-CPU mask, and
++                // whatever the switch so it can be turned on at runtime.
++                if let Err(e) = glue::big_init() {
+                     dev_warn!(
+                         dev,
+-                        "G16: RT event poller not started ({:?}); g16_rt_poll has no effect\n",
++                        "G16: big-core poll queue not built ({:?}); g16_worker_big has no effect\n",
+                         e
+                     );
+                 }
+-                // g16_worker_big: the big-core queue is built here (process context) whatever
+-                // the switch, so it can be turned on at runtime.
+-                if let Err(e) = glue::big_init() {
++                // SAFETY: The cookie is a leaked `Arc<Shared>`, live until reboot.
++                if let Err(e) = unsafe { glue::rt_start(rt_poll_run, cookie) } {
+                     dev_warn!(
+                         dev,
+-                        "G16: big-core poll queue not built ({:?}); g16_worker_big has no effect\n",
++                        "G16: RT event poller not started ({:?}); g16_rt_poll has no effect\n",
+                         e
+                     );
+                 }
+diff --git a/drivers/gpu/drm/asahi/g16/glue.c b/drivers/gpu/drm/asahi/g16/glue.c
+index 357c41536..0448a9597 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.c
++++ b/drivers/gpu/drm/asahi/g16/glue.c
+@@ -478,6 +478,7 @@ static int asahi_g16_rt_thread(void *data)
+ 
+ int asahi_g16_rt_start(void (*fn)(void *cookie), void *cookie)
+ {
++	const struct cpumask *big_mask;
+ 	struct asahi_g16_rt *rt;
+ 	struct task_struct *t;
+ 
+@@ -494,6 +495,9 @@ int asahi_g16_rt_start(void (*fn)(void *cookie), void *cookie)
+ 		kfree(rt);
+ 		return PTR_ERR(t);
+ 	}
++	big_mask = asahi_g16_big_mask();
++	if (!cpumask_empty(big_mask))
++		kthread_affine_preferred(t, big_mask);
+ 	rt->task = t;
+ 	__module_get(THIS_MODULE);
+ 	wake_up_process(t);
+diff --git a/drivers/gpu/drm/asahi/g16/poll.rs b/drivers/gpu/drm/asahi/g16/poll.rs
+index 7198158dc..65bc525ae 100644
+--- a/drivers/gpu/drm/asahi/g16/poll.rs
++++ b/drivers/gpu/drm/asahi/g16/poll.rs
+@@ -220,7 +220,7 @@ impl HrTimerCallback for Shared {
+     /// Runs the poll now.
+     fn run(this: ArcBorrow<'_, Self>, _ctx: HrTimerCallbackContext<'_, Self>) -> HrTimerRestart {
+         let this: Arc<Self> = this.into();
+-        this.poll_now();
++        this.kick_poll();
+         HrTimerRestart::NoRestart
+     }
+ }
+@@ -693,7 +693,7 @@ impl Shared {
+         // Outside the device lock: brings the pass (or its pending backup) forward; a pass
+         // already pending absorbs this request.
+         if kick {
+-            self.poll_now();
++            self.kick_poll();
+         }
+         self.notify_wedged();
+         accepted
+@@ -786,6 +786,15 @@ impl Shared {
+         }
+     }
+ 
++    /// Wakes the RT poller when `g16_rt_poll` is enabled, or queues the poll work now
++    /// otherwise. Does not mark a firmware event (`evented`). Callable from any context.
++    pub(crate) fn kick_poll(self: &Arc<Self>) {
++        if params::rt_poll() && super::boot::glue::rt_kick() {
++            return;
++        }
++        self.poll_now();
++    }
++
+     /// Queues the poll work now, or brings a pending one forward. Callable from any context.
+     pub(crate) fn poll_now(self: &Arc<Self>) {
+         self.mod_poll(0);
+-- 
+2.55.0
+
