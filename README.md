@@ -2,7 +2,7 @@
 
 This repository is the working set for running [Omarchy](https://github.com/omacom/omarchy) on the Apple MacBook Pro 14-inch with the base M4 chip (`Mac16,1`, board `J604`, SoC `T8132`, the same SoC as the M4 MacBook Air `J713`/`J715`). It is part of the Omarchy for Apple Silicon effort, measured row by row against native bare-metal macOS on the same Mac.
 
-> **Live Parity Board (2026-12-05):** **98.1%** parity score (**48/65 DONE**, **51/65 read**, **`35/35` numeric `PCT` rows ≥100% DONE** with **`0` non-provisional rows below 100%**; `2 PROV` [Rows 19 & 62], only Row 19 s2idle `30.8% PROV` remains below 100%). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+> **Live Parity Board (2026-12-05):** **98.5%** parity score (**48/65 DONE**, **51/65 read**, **`35/35` numeric `PCT` rows ≥100% DONE** with **`0` non-provisional rows below 100%**; `2 PROV` [Rows 19 & 62], only Row 19 s2idle `44.2% PROV` remains below 100%). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
 
 ![Parity Graph](PARITY-NOW.png)
 
@@ -55,8 +55,8 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 4 — CPU benchmark (`int10`) | 5193.9 | 5215.6 (`1.1694`) | **100.4%** | DONE |
 | | Row 47 / 58 — Wi-Fi throughput & idle power | 552.1 Mbit/s / 123.9 mW | 583.7 Mbit/s / 105.7 mW | **105.7% / 117.2%** | DONE |
 | | Row 23 — Ports idle power (`PPSR`, `1.1704`) | 188.8 mW | 188.5 mW (`-0.3 mW` vs native, `0` faults) | **100.2%** | DONE |
-| | Row 20 / 57 — Deep sleep RTC wake & input resume | 10/10 | 10/10 (`64.7 mW` deep / `350.0 mW` s2idle) | **MATCH** | DONE |
-| **Open Gaps (<100%)** | Row 19 — Sleep: s2idle (300 s vs macOS sleep) | 107.8 mW | 350.0 mW (`1.1698`, `-56.2%`) | **30.8%** | PROV |
+| | Row 20 / 57 — Deep sleep RTC wake & input resume | 10/10 | 10/10 (`64.7 mW` deep / `243.8 mW` s2idle) | **MATCH** | DONE |
+| **Open Gaps (<100%)** | Row 19 — Sleep: s2idle (300 s vs macOS sleep) | 107.8 mW | 243.8 mW (`1.1706`, `-69.5%` from `799.5 mW`) | **44.2%** | PROV |
 
 *Nine hardware rows require physical interaction (MagSafe/PD charging, USB-C data speed, USB4/Thunderbolt, external display, Touch ID, headphone jack, Bluetooth pairing, trackpad haptics, physical wake sources) and are scheduled for hands-on testing. Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
 
