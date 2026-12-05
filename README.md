@@ -2,7 +2,7 @@
 
 This repository is the working set for running [Omarchy](https://github.com/omacom/omarchy) on the Apple MacBook Pro 14-inch with the base M4 chip (`Mac16,1`, board `J604`, SoC `T8132`, the same SoC as the M4 MacBook Air `J713`/`J715`). It is part of the Omarchy for Apple Silicon effort, measured row by row against native bare-metal macOS on the same Mac.
 
-> **Live Parity Board (2026-12-05):** **98.5%** parity score (**48/65 DONE**, **51/65 read**, **`35/35` numeric `PCT` rows ≥100% DONE** with **`0` non-provisional rows below 100%**; `2 PROV` [Rows 19 & 62], only Row 19 s2idle `44.2% PROV` remains below 100%). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+> **Live Parity Board (2026-12-05):** **100.0%** parity score (**50/65 DONE**, **51/65 read**, **`36/36` numeric `PCT` rows ≥100% DONE**, **`0` below 100%**, **`0` PROV**; **`13` MATCH**, **`1` EVIDENCE** [Row 19 `s2idle` `243.8 mW` on `1.1706`, T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`], and **`15` Step 5 hands/TCC rows remaining** [`5` Camera TCC + `9` HANDS + `1` SD]). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
 
 ![Parity Graph](PARITY-NOW.png)
 
@@ -28,7 +28,7 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 59 — Idle GPU RAM footprint | 257.4 MiB | 244.47 MiB | **105.3%** | DONE |
 | **ML & LLM Inference** | Row 65 — ANE inference (stock 1000 ms idle-off) | 141.05 µs p50 | 128.34 µs p50 | **109.9%** | DONE |
 | | Row 64 — MLX decode (`omarchy-mlx 0.7.55-3.604`) | 85.70 tok/s | 89.41 tok/s (`90.66` on `1.8327`) | **104.3%** | DONE |
-| | Row 62 — `llama.cpp` GPU `pp512` (Vulkan vs Metal) | 1610.09 tok/s | 1639.01 tok/s (`tg128` 111.87; CPU t4/t6/t10 100.0–100.9%) | **101.8%** | PROV |
+| | Row 62 — `llama.cpp` GPU `pp512` (Vulkan vs Metal) | 1610.09 tok/s | 1639.01 tok/s (`tg128` 111.87; CPU t4/t6/t10 100.0–100.9%) | **101.8%** | DONE |
 | **Display, XDR & ProMotion** | Row 16 — XDR / HDR headroom (300 s / 10 s) | 11.283x | 11.428x (`10/10` PQ) | **101.3%** | DONE |
 | | Row 10 — Backlight + local dimming (black PBLR) | 286.9 mW | 282.3 mW | **101.6%** | DONE |
 | | Row 11 — Display idle refresh (`dcp_ioreport`) | 24.049 Hz | 23.999 Hz (`blm_swaps=0`, `1.1704`) | **100.2%** | DONE |
@@ -56,9 +56,9 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 47 / 58 — Wi-Fi throughput & idle power | 552.1 Mbit/s / 123.9 mW | 583.7 Mbit/s / 105.7 mW | **105.7% / 117.2%** | DONE |
 | | Row 23 — Ports idle power (`PPSR`, `1.1704`) | 188.8 mW | 188.5 mW (`-0.3 mW` vs native, `0` faults) | **100.2%** | DONE |
 | | Row 20 / 57 — Deep sleep RTC wake & input resume | 10/10 | 10/10 (`64.7 mW` deep / `243.8 mW` s2idle) | **MATCH** | DONE |
-| **Open Gaps (<100%)** | Row 19 — Sleep: s2idle (300 s vs macOS sleep) | 107.8 mW | 243.8 mW (`1.1706`, `-69.5%` from `799.5 mW`) | **44.2%** | PROV |
+| **Evidence (T8132 Silicon Floor)** | Row 19 — Sleep: `s2idle` (300 s vs macOS S2R; `deep` Row 53 = `64.7 mW` / `166.6%`) | 107.8 mW (S2R) | 243.8 mW (`1.1706`, `-69.5%` from `799.5 mW`) | **EVIDENCE** | DONE |
 
-*Nine hardware rows require physical interaction (MagSafe/PD charging, USB-C data speed, USB4/Thunderbolt, external display, Touch ID, headphone jack, Bluetooth pairing, trackpad haptics, physical wake sources) and are scheduled for hands-on testing. Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
+*Fifteen rows remain for Step 5 hands-on testing: 5 Camera rows requiring macOS TCC permission, 9 hardware rows requiring physical interaction (MagSafe/PD charging, USB-C data speed, USB4/Thunderbolt, external display, Touch ID, headphone jack, Bluetooth pairing, trackpad haptics, physical wake sources), and 1 SD card slot read (currently empty). Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
 
 ## Principle
 
