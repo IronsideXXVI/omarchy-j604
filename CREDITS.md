@@ -1,14 +1,14 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-05, kernel `1.1707` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-05, kernel `1.1708` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1707` (`350ae0b59c77`, tree `c3c9bda49fe3`), the carried kernel series is 1,136 patches (`0001`–`1136`: adding USB `dwc3-apple` s2idle attached-device preservation, excluding DT-enabled `ps_aes`/`ps_spi4` from `t8132_s2idle_ps_extra`, zero-MMIO APCIe raise-fail disconnect, and G16 RT poller submit/resnap kick routing and big-CPU affinity in `1133`–`1136`).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1708` (`601ead95cc73`, tree `d5d1f84aae78`), the carried kernel series is 1,137 patches (`0001`–`1137`: adding a dedicated second V4L2 Desk View camera device `1920x1440` NV12 at 15–30 fps in `1137` atop `1.1707`'s s2idle and G16 RT poller work in `1133`–`1136`).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1166 |
+| Dylan Ironside | 1167 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
 | Ryan Murray | 25 |

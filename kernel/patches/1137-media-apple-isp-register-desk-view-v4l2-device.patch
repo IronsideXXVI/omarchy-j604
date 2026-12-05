@@ -1,0 +1,959 @@
+From 601ead95cc737b562d2711398b0ce9f45e475b86 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 5 Dec 2026 15:14:56 -0600
+Subject: [PATCH] media: apple: isp: register Desk View as a second V4L2 video
+ device
+
+On T8132 (IMX958), macOS exposes Desk View as a separate camera device
+offering 1920x1440 at 15-30 fps while keeping the main FaceTime HD
+Camera on its standard wide formats.
+
+Default the desk_view module parameter to true on T8132 (keeping the
+0444 parameter so desk_view=0 disables the secondary node cleanly) and
+register a dedicated V4L2 video device ("FaceTime HD Desk View Camera",
+distinct bus_info suffix ":desk") with its own videobuf2 queue, format,
+and frame rate:
+
+- Keep 1920x1440 NV12 (15-30 fps) exclusively on the Desk View node so
+  the main FaceTime HD Camera keeps its existing formats and 60 fps
+  modes untouched.
+- Serialize both video nodes under video_lock and mutually exclude
+  concurrent streaming with -EBUSY when the other node is active.
+- Send DESKVIEW_MODE_SET, TILE_GDC_ENABLE, and GDC strength commands
+  only for Desk View streams, and restart warm firmware when switching
+  from Desk View back to a main camera stream so firmware channel state
+  cannot leak across modes.
+- Unregister both video nodes cleanly in apple_isp_remove_video() and
+  release queues cleanly on probe unwind.
+- Add KUnit coverage for Desk View preset separation, queue/format
+  isolation, mutual exclusion, and capture command sequencing.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../media/platform/apple/isp/isp-cam-test.c   | 112 +++++++++
+ drivers/media/platform/apple/isp/isp-cam.c    |  52 ++--
+ drivers/media/platform/apple/isp/isp-drv.h    |  43 +++-
+ .../media/platform/apple/isp/isp-v4l2-test.c  |  64 +++++
+ drivers/media/platform/apple/isp/isp-v4l2.c   | 229 +++++++++++++++---
+ 5 files changed, 452 insertions(+), 48 deletions(-)
+
+diff --git a/drivers/media/platform/apple/isp/isp-cam-test.c b/drivers/media/platform/apple/isp/isp-cam-test.c
+index 7ece939f9..e6ec0ab6a 100644
+--- a/drivers/media/platform/apple/isp/isp-cam-test.c
++++ b/drivers/media/platform/apple/isp/isp-cam-test.c
+@@ -1041,6 +1041,116 @@ static void isp_test_fast_commands(struct kunit *test)
+ 	KUNIT_EXPECT_LT(test, isp_test_find(trace, 0x0167), 0);
+ }
+ 
++static void isp_test_desk_view_reset(void *unused)
++{
++	desk_view = true;
++}
++
++static void isp_test_desk_view_preset(struct kunit *test)
++{
++	struct isp_preset base = {
++		.index = 5,
++		.input_dim = { 1920, 2160 },
++		.crop_offset = { 0, 0 },
++		.crop_size = { 1920, 1080 },
++		.output_dim = { 1920, 1080 },
++	};
++	struct apple_isp *isp = isp_test_fast_alloc(test, true);
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++							isp_test_desk_view_reset,
++							NULL), 0);
++	isp->presets = &base;
++	isp->num_presets = 1;
++	desk_view = true;
++	KUNIT_ASSERT_EQ(test, apple_isp_add_wide_presets(isp), 0);
++	KUNIT_EXPECT_TRUE(test, isp->has_desk_view);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.index, 6U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.x, 240U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.y, 960U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.x, 2560U);
++	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.y, 1920U);
++	/* 1920x1440 stays off the main camera's preset list. */
++	for (int i = 0; i < isp->num_presets; i++)
++		KUNIT_EXPECT_FALSE(test,
++				   isp->presets[i].output_dim.x == 1920 &&
++				   isp->presets[i].output_dim.y == 1440);
++
++	/* Opt-out desk_view=0 registers no Desk View preset. */
++	isp->has_desk_view = false;
++	isp->presets = &base;
++	isp->num_presets = 1;
++	desk_view = false;
++	KUNIT_ASSERT_EQ(test, apple_isp_add_wide_presets(isp), 0);
++	KUNIT_EXPECT_FALSE(test, isp->has_desk_view);
++}
++
++static void isp_test_desk_view_commands(struct kunit *test)
++{
++	struct apple_isp *isp = isp_test_fast_alloc(test, true);
++	struct isp_test_nv12_trace *trace;
++	int i;
++
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++							isp_test_desk_view_reset,
++							NULL), 0);
++	desk_view = true;
++	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
++	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, trace);
++	test->priv = trace;
++
++	isp->has_desk_view = true;
++	isp->desk_preset = isp_desk_source;
++	isp->desk_preset.wide_only = true;
++	isp->desk_fmt.preset = &isp->desk_preset;
++	isp->desk_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	isp->desk_fmt.num_planes = 2;
++	isp->desk_fmt.strides[0] = 1920;
++	isp->desk_fmt.strides[1] = 1920;
++	isp->desk_fmt.plane_size[0] = 1920 * 1440;
++	isp->desk_fmt.plane_size[1] = 1920 * 1440 / 2;
++	isp->desk_fmt.total_size = 1920 * 1440 * 3 / 2;
++	isp->frame_rate = 60;
++	isp->desk_frame_rate = 25;
++
++	/* Desk View stream sends desk mode, tile GDC, and its own 25 fps rate. */
++	isp->active_vbq = &isp->desk_vbq;
++	isp_resolve_stream_preset(isp, &isp->desk_preset);
++	KUNIT_EXPECT_EQ(test, isp->stream_preset.index, 6U);
++	KUNIT_EXPECT_EQ(test, isp->stream_preset.output_dim.x, 1920U);
++	KUNIT_EXPECT_EQ(test, isp->stream_preset.output_dim.y, 1440U);
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_TRUE(test, isp->fw_desk_dirty);
++	i = isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
++	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_TILE_GDC_ENABLE), 0);
++	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_MAX_GDC_STRENGTH_GET), 0);
++	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_GDC_STRENGTH_SET), 0);
++	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 25U * 256U);
++
++	/* Main stream does not send desk view commands. */
++	memset(trace, 0, sizeof(*trace));
++	isp->active_vbq = &isp->vbq;
++	isp->fw_desk_dirty = false;
++	isp->frame_rate = 30;
++	isp->stream_preset = (struct isp_preset){
++		.index = 6,
++		.input_dim = { 3040, 5760 },
++		.crop_size = { 2688, 1512 },
++		.output_dim = { 1920, 1080 },
++	};
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_FALSE(test, isp->fw_desk_dirty);
++	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET), 0);
++}
++
+ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_call_crop),
+ 	KUNIT_CASE(isp_test_call_crop_bounds),
+@@ -1066,6 +1176,8 @@ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_fast_sizes),
+ 	KUNIT_CASE(isp_test_fast_preset),
+ 	KUNIT_CASE(isp_test_fast_commands),
++	KUNIT_CASE(isp_test_desk_view_preset),
++	KUNIT_CASE(isp_test_desk_view_commands),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-cam.c b/drivers/media/platform/apple/isp/isp-cam.c
+index fef682f3c..2a3f0a1ae 100644
+--- a/drivers/media/platform/apple/isp/isp-cam.c
++++ b/drivers/media/platform/apple/isp/isp-cam.c
+@@ -826,14 +826,15 @@ static const struct coord isp_tall_sizes[] = {
+ /*
+  * Desk View: macOS offers it as a second camera, 1920x1440, a view of the
+  * desk from the lower part of the wide field that the firmware dewarps with
+- * its tile GDC from the module's own distortion data. With desk_view, a
+- * 1920x1440 format is cut from the lower 4:3 window of config 6 and
+- * streamed with the firmware's desk mode, tile GDC and its maximum GDC
+- * strength. The values of those three are not known from macOS yet.
++ * its tile GDC from the module's own distortion data. With desk_view (on by
++ * default on T8132), a second video device exposes 1920x1440 cut from the
++ * lower 4:3 window of config 6 and streams with the firmware's desk mode,
++ * tile GDC and its maximum GDC strength.
+  */
+-static bool desk_view;
++static bool desk_view = true;
+ module_param(desk_view, bool, 0444);
+-MODULE_PARM_DESC(desk_view, "T8132: offer a 1920x1440 Desk View format (default: off)");
++MODULE_PARM_DESC(desk_view,
++		 "T8132: register a second 1920x1440 Desk View camera device (default: on)");
+ 
+ static const struct isp_preset isp_desk_source = {
+ 	.index = 6,
+@@ -863,7 +864,7 @@ int apple_isp_add_wide_presets(struct apple_isp *isp)
+ 		return 0;
+ 
+ 	presets = devm_kcalloc(isp->dev, num + ARRAY_SIZE(isp_wide_sizes) +
+-			       ARRAY_SIZE(isp_tall_sizes) + 1,
++			       ARRAY_SIZE(isp_tall_sizes),
+ 			       sizeof(*presets), GFP_KERNEL);
+ 	if (!presets)
+ 		return -ENOMEM;
+@@ -896,10 +897,11 @@ int apple_isp_add_wide_presets(struct apple_isp *isp)
+ 		n++;
+ 	}
+ 	if (READ_ONCE(desk_view) &&
+-	    isp_size_from_crop(&isp_desk_source, isp_desk_source.output_dim, &cut)) {
+-		presets[n] = cut;
+-		presets[n].wide_only = true;
+-		n++;
++	    isp_size_from_crop(&isp_desk_source, isp_desk_source.output_dim,
++			       &cut)) {
++		isp->desk_preset = cut;
++		isp->desk_preset.wide_only = true;
++		isp->has_desk_view = true;
+ 	}
+ 	isp->presets = presets;
+ 	isp->num_presets = n;
+@@ -981,6 +983,8 @@ unsigned int apple_isp_fast_rate(struct apple_isp *isp, struct coord dim)
+ static void isp_resolve_stream_preset(struct apple_isp *isp,
+ 				      const struct isp_preset *preset)
+ {
++	unsigned int *rate = isp_stream_is_desk(isp) ? &isp->desk_frame_rate :
++						       &isp->frame_rate;
+ 	struct isp_preset wide;
+ 	bool use_wide = preset->wide_only;
+ 
+@@ -1010,12 +1014,13 @@ static void isp_resolve_stream_preset(struct apple_isp *isp,
+ 	}
+ 
+ 	/* Above 30, a size that config 7 serves streams from it. */
+-	if (isp->frame_rate > ISP_FRAME_RATE_DEFAULT) {
+-		if (isp_cut_fast(isp, preset->output_dim, &wide)) {
++	if (*rate > ISP_FRAME_RATE_DEFAULT) {
++		if (!isp_stream_is_desk(isp) &&
++		    isp_cut_fast(isp, preset->output_dim, &wide)) {
+ 			isp->stream_preset = wide;
+ 			use_wide = true;
+ 		} else if (!READ_ONCE(isp->extra_frame_rate)) {
+-			isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
++			*rate = ISP_FRAME_RATE_DEFAULT;
+ 		}
+ 	}
+ 
+@@ -1635,8 +1640,9 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
+ 	u32 buf[5] = {};
+ 	int err;
+ 
+-	if (!isp_desk_size(isp->stream_preset.output_dim))
++	if (!isp_stream_is_desk(isp))
+ 		return;
++	isp->fw_desk_dirty = true;
+ 	err = isp_cmd_ch_u32_set(isp, CISP_CMD_CH_DESKVIEW_MODE_SET, ch, 1);
+ 	if (!err) {
+ 		buf[3] = 1;
+@@ -1925,7 +1931,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
+ 
+ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
+ {
+-	u32 rate = isp->frame_rate * ISP_FRAME_RATE_SCALE;
++	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
+ 	u32 min_rate = rate;
+ 	int err;
+ 
+@@ -2029,7 +2035,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
+ 
+ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
+ {
+-	struct isp_format *fmt = isp_get_format(isp, ch);
++	struct isp_format *fmt = isp_get_stream_format(isp);
+ 	int err;
+ 
+ 	err = isp_cmd_ch_buffer_pool_config_set(isp, ch, CISP_POOL_TYPE_META);
+@@ -2058,7 +2064,7 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
+ 
+ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ {
+-	struct isp_format *fmt = isp_get_format(isp, ch);
++	struct isp_format *fmt = isp_get_stream_format(isp);
+ 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
+ 	struct isp_zoom_rect crop;
+ 	u32 ae_stability, ae_to_stable;
+@@ -2331,7 +2337,7 @@ void apple_isp_fw_prewarm(struct apple_isp *isp)
+ 
+ int apple_isp_start_camera(struct apple_isp *isp)
+ {
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt = isp_get_stream_format(isp);
+ 	int err;
+ 
+ 	/*
+@@ -2346,6 +2352,12 @@ int apple_isp_start_camera(struct apple_isp *isp)
+ 			return err;
+ 		}
+ 	}
++	/* A warm firmware that ran Desk View is restarted for a main stream. */
++	if (isp->fw_warm && isp->fw_desk_dirty && !isp_stream_is_desk(isp)) {
++		cancel_delayed_work(&isp->fw_cool_work);
++		isp->fw_warm = false;
++		apple_isp_firmware_halt(isp);
++	}
+ 	/* Firmware kept running since the last stream is used as is. */
+ 	isp->fw_reused = isp->fw_warm;
+ 	if (isp->fw_warm) {
+@@ -2358,6 +2370,8 @@ int apple_isp_start_camera(struct apple_isp *isp)
+ 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
+ 		return err;
+ 	}
++	if (!isp->fw_reused)
++		isp->fw_desk_dirty = false;
+ 
+ 	isp_resolve_stream_preset(isp, fmt->preset);
+ 	if (isp->num_fw_presets &&
+diff --git a/drivers/media/platform/apple/isp/isp-drv.h b/drivers/media/platform/apple/isp/isp-drv.h
+index 20d5cb7b1..95ac79e21 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.h
++++ b/drivers/media/platform/apple/isp/isp-drv.h
+@@ -23,6 +23,7 @@
+ 
+ #define APPLE_ISP_DEVICE_NAME "apple-isp"
+ #define APPLE_ISP_CARD_NAME "FaceTime HD Camera"
++#define APPLE_ISP_DESK_CARD_NAME "FaceTime HD Desk View Camera"
+ 
+ #define ISP_MAX_CHANNELS      6
+ #define ISP_IPC_MESSAGE_SIZE  64
+@@ -438,6 +439,7 @@ struct apple_isp {
+ 	unsigned int current_ch;
+ 
+ 	struct video_device vdev;
++	struct video_device desk_vdev;
+ 	struct media_device mdev;
+ 	struct v4l2_device v4l2_dev;
+ 	struct v4l2_ctrl_handler ctrl_handler;
+@@ -450,6 +452,15 @@ struct apple_isp {
+ 	u32 frame_gain;
+ 	u32 frame_exposure_us;
+ 	struct vb2_queue vbq;
++	struct vb2_queue desk_vbq;
++	/* Active streaming queue (main or Desk View), under video_lock */
++	struct vb2_queue *active_vbq;
++	struct isp_preset desk_preset;
++	struct isp_format desk_fmt;
++	unsigned int desk_frame_rate;
++	bool has_desk_view;
++	bool desk_registered;
++	bool fw_desk_dirty;
+ 	struct mutex video_lock;
+ 	unsigned int sequence;
+ 	/* capture rate in frames per second, changes under video_lock */
+@@ -666,9 +677,39 @@ static inline bool isp_has_p010(struct apple_isp *isp)
+ 	return false;
+ }
+ 
++static inline bool isp_is_desk_queue(const struct apple_isp *isp,
++				     const struct vb2_queue *vq)
++{
++	return isp->has_desk_view && vq == &isp->desk_vbq;
++}
++
++static inline bool isp_stream_is_desk(const struct apple_isp *isp)
++{
++	return isp->has_desk_view && isp->active_vbq == &isp->desk_vbq;
++}
++
++static inline struct isp_format *isp_get_stream_format(struct apple_isp *isp)
++{
++	return isp_stream_is_desk(isp) ? &isp->desk_fmt :
++					 isp_get_current_format(isp);
++}
++
++static inline struct isp_format *isp_get_queue_format(struct apple_isp *isp,
++						      const struct vb2_queue *vq)
++{
++	return isp_is_desk_queue(isp, vq) ? &isp->desk_fmt :
++					    isp_get_current_format(isp);
++}
++
++static inline unsigned int isp_get_stream_frame_rate(const struct apple_isp *isp)
++{
++	return isp_stream_is_desk(isp) ? isp->desk_frame_rate :
++					 isp->frame_rate;
++}
++
+ static inline bool isp_is_p010(struct apple_isp *isp)
+ {
+-	return isp_get_current_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
++	return isp_get_stream_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
+ }
+ 
+ static inline unsigned int isp_num_rendered(struct apple_isp *isp)
+diff --git a/drivers/media/platform/apple/isp/isp-v4l2-test.c b/drivers/media/platform/apple/isp/isp-v4l2-test.c
+index ee38dc9ce..19b079576 100644
+--- a/drivers/media/platform/apple/isp/isp-v4l2-test.c
++++ b/drivers/media/platform/apple/isp/isp-v4l2-test.c
+@@ -424,6 +424,69 @@ static void isp_test_exposure_control_gate(struct kunit *test)
+ 	v4l2_ctrl_handler_free(&isp->ctrl_handler);
+ }
+ 
++static void isp_test_desk_view_queue(struct kunit *test)
++{
++	struct apple_isp *isp = isp_test_alloc(test);
++	struct isp_format *main_fmt = isp_get_current_format(isp);
++	struct isp_preset main_preset = { .output_dim = { 640, 480 } };
++	unsigned int sizes[VB2_MAX_PLANES] = {};
++	unsigned int nbuffers = VB2_MAX_FRAME, num_planes = 0;
++
++	isp->dev = kunit_device_register(test, "apple-isp-desk-test");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
++	isp->hw = &isp_test_t6040;
++	isp->has_desk_view = true;
++	isp->desk_preset = (struct isp_preset){
++		.index = 6,
++		.input_dim = { 3040, 5760 },
++		.crop_offset = { 240, 960 },
++		.crop_size = { 2560, 1920 },
++		.output_dim = { 1920, 1440 },
++		.wide_only = true,
++	};
++	isp->frame_rate = 60;
++	isp->desk_frame_rate = 30;
++
++	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, main_fmt, &main_preset,
++					     V4L2_PIX_FMT_NV12), 0);
++	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, &isp->desk_fmt,
++					     &isp->desk_preset,
++					     V4L2_PIX_FMT_NV12), 0);
++	KUNIT_ASSERT_EQ(test, isp_vb2_queue_init(isp), 0);
++	KUNIT_ASSERT_EQ(test, isp_vb2_init_queue(isp, &isp->desk_vbq), 0);
++
++	/* Desk queue uses its own 1920x1440 NV12 format without touching main. */
++	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->vbq), main_fmt);
++	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->desk_vbq),
++			    &isp->desk_fmt);
++	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->vbq), &isp->desk_vbq);
++	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->desk_vbq), &isp->vbq);
++
++	KUNIT_ASSERT_EQ(test, isp_vb2_queue_setup(&isp->desk_vbq, &nbuffers,
++						  &num_planes, sizes, NULL), 0);
++	KUNIT_EXPECT_EQ(test, nbuffers, ISP_MAX_BUFFERS);
++	KUNIT_EXPECT_EQ(test, num_planes, 1);
++	KUNIT_EXPECT_EQ(test, sizes[0], 1920U * 1440U * 3U / 2U);
++	KUNIT_EXPECT_EQ(test, main_fmt->total_size, (size_t)(640U * 480U * 3U / 2U));
++
++	/* Active queue selects stream format/rate and excludes the other node. */
++	isp->active_vbq = &isp->vbq;
++	KUNIT_EXPECT_FALSE(test, isp_stream_is_desk(isp));
++	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), main_fmt);
++	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 60U);
++	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->desk_vbq, 2), -EBUSY);
++
++	isp->active_vbq = &isp->desk_vbq;
++	KUNIT_EXPECT_TRUE(test, isp_stream_is_desk(isp));
++	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), &isp->desk_fmt);
++	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 30U);
++	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), -EBUSY);
++
++	isp->active_vbq = NULL;
++	vb2_queue_release(&isp->desk_vbq);
++	vb2_queue_release(&isp->vbq);
++}
++
+ static struct kunit_case isp_v4l2_test_cases[] = {
+ 	KUNIT_CASE(isp_test_meta_exposure),
+ 	KUNIT_CASE(isp_test_exposure_control_gate),
+@@ -436,6 +499,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
+ 	KUNIT_CASE(isp_test_queue_init),
+ 	KUNIT_CASE(isp_test_reqbufs_limit),
+ 	KUNIT_CASE(isp_test_create_bufs_limit),
++	KUNIT_CASE(isp_test_desk_view_queue),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-v4l2.c b/drivers/media/platform/apple/isp/isp-v4l2.c
+index 0a1de181b..81d78ca9f 100644
+--- a/drivers/media/platform/apple/isp/isp-v4l2.c
++++ b/drivers/media/platform/apple/isp/isp-v4l2.c
+@@ -292,7 +292,7 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
+ 			list_for_each_entry_safe_reverse(
+ 				buf, tmp, &isp->bufs_submitted, link) {
+ 				if (isp_is_p010(isp) ?
+-				    isp_p010_buffer_matches(isp_get_current_format(isp),
++				    isp_p010_buffer_matches(isp_get_stream_format(isp),
+ 							    buf, bufd) :
+ 				    (u32)buf->surfs[0].iova == (u32)bufd->iovas[0]) {
+ 					enum vb2_buffer_state state =
+@@ -332,7 +332,7 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
+  */
+ static int isp_submit_buffers(struct apple_isp *isp, bool pre_start)
+ {
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt = isp_get_stream_format(isp);
+ 	struct isp_channel *chan = isp->chan_bh;
+ 	struct isp_message *req = &chan->req;
+ 	struct isp_buffer *buf, *tmp;
+@@ -495,8 +495,10 @@ static int isp_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+ 			       struct device *alloc_devs[])
+ {
+ 	struct apple_isp *isp = vb2_get_drv_priv(vq);
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt = isp_get_queue_format(isp, vq);
+ 	unsigned int q_num_bufs = vb2_get_num_buffers(vq);
++	unsigned int max_bufs = isp_is_desk_queue(isp, vq) ?
++				ISP_MAX_BUFFERS : isp_num_rendered(isp);
+ 
+ 	/* This is not strictly neccessary but makes it easy to enforce that
+ 	 * at most 16 buffers are submitted at once. ISP on t6001 (FW 12.3)
+@@ -506,10 +508,9 @@ static int isp_vb2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
+ 	 * REQBUFS frees the old buffers first, CREATE_BUFS adds to them, so
+ 	 * count the buffers the queue already has.
+ 	 */
+-	if (q_num_bufs >= isp_num_rendered(isp))
++	if (q_num_bufs >= max_bufs)
+ 		return -ENOBUFS;
+-	*nbuffers = min_t(unsigned int, *nbuffers,
+-			  isp_num_rendered(isp) - q_num_bufs);
++	*nbuffers = min_t(unsigned int, *nbuffers, max_bufs - q_num_bufs);
+ 
+ 	if (*num_planes) {
+ 		if (*num_planes != 1 || sizes[0] < fmt->total_size)
+@@ -565,7 +566,7 @@ cleanup:
+ static int isp_vb2_buf_prepare(struct vb2_buffer *vb)
+ {
+ 	struct apple_isp *isp = vb2_get_drv_priv(vb->vb2_queue);
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt = isp_get_queue_format(isp, vb->vb2_queue);
+ 
+ 	if (vb2_plane_size(vb, 0) < fmt->total_size)
+ 		return -EINVAL;
+@@ -607,6 +608,7 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
+ 
+ 	/* Restart an empty IMX958 queue when its last returned lease is queued. */
+ 	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
++	    (!isp->active_vbq || isp->active_vbq == vb->vb2_queue) &&
+ 	    (isp_supports_p010(isp) || !empty)) {
+ 		if (isp_submit_buffers(isp, false) && isp_is_p010(isp)) {
+ 			/*
+@@ -619,7 +621,7 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
+ 				isp_vb2_release_buffers(isp,
+ 							VB2_BUF_STATE_ERROR);
+ 			}
+-			vb2_queue_error(&isp->vbq);
++			vb2_queue_error(vb->vb2_queue);
+ 		}
+ 	}
+ }
+@@ -698,6 +700,10 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	struct apple_isp *isp = vb2_get_drv_priv(q);
+ 	int err;
+ 
++	if (isp->active_vbq && isp->active_vbq != q)
++		return -EBUSY;
++
++	isp->active_vbq = q;
+ 	isp->sequence = 0;
+ 
+ 	/* The exposure controls are applied when the stream starts. */
+@@ -708,6 +714,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (!err)
+ 		isp_apply_zoom(isp);
+ 	if (err) {
++		isp->active_vbq = NULL;
+ 		v4l2_ctrl_grab(isp->exposure_priority, false);
+ 		v4l2_ctrl_grab(isp->power_line_frequency, false);
+ 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
+@@ -720,11 +727,15 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct apple_isp *isp = vb2_get_drv_priv(q);
+ 
++	if (isp->active_vbq && isp->active_vbq != q)
++		return;
++
+ 	/* A restart still due from a sleep has nothing left to restart. */
+ 	clear_bit(ISP_STATE_SLEEPING, &isp->state);
+ 	cancel_delayed_work(&isp->zoom_restart_work);
+ 	apple_isp_stop_streaming(isp);
+ 	isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
++	isp->active_vbq = NULL;
+ 	v4l2_ctrl_grab(isp->exposure_priority, false);
+ 	v4l2_ctrl_grab(isp->power_line_frequency, false);
+ }
+@@ -769,7 +780,7 @@ int apple_isp_video_resume(struct apple_isp *isp)
+ 				"failed to restart streaming after resume: %d\n",
+ 				err);
+ 			isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+-			vb2_queue_error(&isp->vbq);
++			vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+ 		}
+ 	}
+ 
+@@ -853,10 +864,39 @@ static struct isp_preset *isp_select_preset(struct apple_isp *isp, u32 width,
+ /*
+  * V4L2 ioctl section
+  */
++static bool isp_is_desk_file(struct file *file)
++{
++	struct apple_isp *isp = video_drvdata(file);
++
++	return isp->has_desk_view && video_devdata(file) == &isp->desk_vdev;
++}
++
++static struct vb2_queue *isp_vbq_from_file(struct file *file)
++{
++	return video_devdata(file)->queue;
++}
++
++static struct vb2_queue *isp_other_vbq(struct apple_isp *isp,
++				       const struct vb2_queue *vq)
++{
++	if (!isp->has_desk_view)
++		return NULL;
++	return vq == &isp->desk_vbq ? &isp->vbq : &isp->desk_vbq;
++}
++
+ static int isp_vidioc_querycap(struct file *file, void *priv,
+ 			       struct v4l2_capability *cap)
+ {
+-	strscpy(cap->card, APPLE_ISP_CARD_NAME, sizeof(cap->card));
++	struct apple_isp *isp = video_drvdata(file);
++
++	if (isp_is_desk_file(file)) {
++		strscpy(cap->card, APPLE_ISP_DESK_CARD_NAME, sizeof(cap->card));
++		if (isp->dev)
++			snprintf(cap->bus_info, sizeof(cap->bus_info),
++				 "platform:%s:desk", dev_name(isp->dev));
++	} else {
++		strscpy(cap->card, APPLE_ISP_CARD_NAME, sizeof(cap->card));
++	}
+ 	strscpy(cap->driver, APPLE_ISP_DEVICE_NAME, sizeof(cap->driver));
+ 
+ 	return 0;
+@@ -877,6 +917,12 @@ static int isp_enum_pixelformat(struct apple_isp *isp, struct v4l2_fmtdesc *f)
+ static int isp_vidioc_enum_format(struct file *file, void *fh,
+ 				  struct v4l2_fmtdesc *f)
+ {
++	if (isp_is_desk_file(file)) {
++		if (f->index)
++			return -EINVAL;
++		f->pixelformat = V4L2_PIX_FMT_NV12;
++		return 0;
++	}
+ 	return isp_enum_pixelformat(video_drvdata(file), f);
+ }
+ 
+@@ -887,6 +933,15 @@ static int isp_vidioc_enum_framesizes(struct file *file, void *fh,
+ 	struct isp_preset *preset = NULL;
+ 	u32 index = 0;
+ 
++	if (isp_is_desk_file(file)) {
++		if (f->pixel_format != V4L2_PIX_FMT_NV12 || f->index)
++			return -EINVAL;
++		f->discrete.width = isp->desk_preset.output_dim.x;
++		f->discrete.height = isp->desk_preset.output_dim.y;
++		f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++		return 0;
++	}
++
+ 	if (f->pixel_format != V4L2_PIX_FMT_NV12 &&
+ 	    !(f->pixel_format == V4L2_PIX_FMT_P010 && isp_has_p010(isp)))
+ 		return -EINVAL;
+@@ -917,6 +972,18 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
+ 	unsigned int extra;
+ 	int i;
+ 
++	if (isp_is_desk_file(file)) {
++		if (interval->pixel_format != V4L2_PIX_FMT_NV12 ||
++		    interval->width != isp->desk_preset.output_dim.x ||
++		    interval->height != isp->desk_preset.output_dim.y ||
++		    interval->index >= isp_num_rates(0))
++			return -EINVAL;
++		interval->type = V4L2_FRMIVAL_TYPE_DISCRETE;
++		interval->discrete.numerator = 1;
++		interval->discrete.denominator = isp_rate(0, interval->index);
++		return 0;
++	}
++
+ 	if (interval->pixel_format != V4L2_PIX_FMT_NV12 &&
+ 	    !(interval->pixel_format == V4L2_PIX_FMT_P010 && isp_has_p010(isp)))
+ 		return -EINVAL;
+@@ -989,7 +1056,8 @@ static int isp_vidioc_get_format(struct file *file, void *fh,
+ 				 struct v4l2_format *f)
+ {
+ 	struct apple_isp *isp = video_drvdata(file);
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt = isp_is_desk_file(file) ?
++				 &isp->desk_fmt : isp_get_current_format(isp);
+ 
+ 	isp_get_sp_pix_format(isp, f, fmt);
+ 
+@@ -1000,14 +1068,27 @@ static int isp_vidioc_set_format(struct file *file, void *fh,
+ 				 struct v4l2_format *f)
+ {
+ 	struct apple_isp *isp = video_drvdata(file);
+-	struct isp_format *fmt = isp_get_current_format(isp);
++	struct isp_format *fmt;
+ 	struct isp_preset *preset;
+ 	int err;
+ 
++	if (isp_is_desk_file(file)) {
++		if (vb2_is_busy(&isp->desk_vbq))
++			return -EBUSY;
++		err = isp_set_preset(isp, &isp->desk_fmt, &isp->desk_preset,
++				     V4L2_PIX_FMT_NV12);
++		if (err)
++			return err;
++		isp_get_sp_pix_format(isp, f, &isp->desk_fmt);
++		isp->desk_vbq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++		return 0;
++	}
++
+ 	/* The buffers and the queue type depend on the format. */
+ 	if (vb2_is_busy(&isp->vbq))
+ 		return -EBUSY;
+ 
++	fmt = isp_get_current_format(isp);
+ 	preset = isp_select_preset(isp, f->fmt.pix.width, f->fmt.pix.height,
+ 				   f->fmt.pix.pixelformat);
+ 	err = isp_set_preset(isp, fmt, preset, f->fmt.pix.pixelformat);
+@@ -1031,10 +1112,21 @@ static int isp_vidioc_try_format(struct file *file, void *fh,
+ 				 struct v4l2_format *f)
+ {
+ 	struct apple_isp *isp = video_drvdata(file);
+-	struct isp_format fmt = *isp_get_current_format(isp);
++	struct isp_format fmt;
+ 	struct isp_preset *preset;
+ 	int err;
+ 
++	if (isp_is_desk_file(file)) {
++		fmt = isp->desk_fmt;
++		err = isp_set_preset(isp, &fmt, &isp->desk_preset,
++				     V4L2_PIX_FMT_NV12);
++		if (err)
++			return err;
++		isp_get_sp_pix_format(isp, f, &fmt);
++		return 0;
++	}
++
++	fmt = *isp_get_current_format(isp);
+ 	preset = isp_select_preset(isp, f->fmt.pix.width, f->fmt.pix.height,
+ 				   f->fmt.pix.pixelformat);
+ 	err = isp_set_preset(isp, &fmt, preset, f->fmt.pix.pixelformat);
+@@ -1052,7 +1144,10 @@ static int isp_vidioc_enum_input(struct file *file, void *fh,
+ 	if (inp->index)
+ 		return -EINVAL;
+ 
+-	strscpy(inp->name, APPLE_ISP_DEVICE_NAME, sizeof(inp->name));
++	strscpy(inp->name,
++		isp_is_desk_file(file) ? APPLE_ISP_DESK_CARD_NAME :
++					 APPLE_ISP_DEVICE_NAME,
++		sizeof(inp->name));
+ 	inp->type = V4L2_INPUT_TYPE_CAMERA;
+ 
+ 	return 0;
+@@ -1083,7 +1178,8 @@ static int isp_vidioc_get_param(struct file *file, void *fh,
+ 
+ 	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+ 	a->parm.capture.timeperframe.numerator = 1;
+-	a->parm.capture.timeperframe.denominator = isp->frame_rate;
++	a->parm.capture.timeperframe.denominator =
++		isp_is_desk_file(file) ? isp->desk_frame_rate : isp->frame_rate;
+ 
+ 	return 0;
+ }
+@@ -1093,30 +1189,47 @@ static int isp_vidioc_set_param(struct file *file, void *fh,
+ {
+ 	struct apple_isp *isp = video_drvdata(file);
+ 	struct v4l2_fract *tpf = &a->parm.capture.timeperframe;
+-	struct coord dim = isp_get_current_format(isp)->preset->output_dim;
+-	unsigned int extra = isp_size_extra_rate(isp, dim);
++	struct vb2_queue *vq = isp_vbq_from_file(file);
++	bool desk = isp_is_desk_file(file);
++	unsigned int *rate = desk ? &isp->desk_frame_rate : &isp->frame_rate;
++	unsigned int extra = desk ? 0 :
++		isp_size_extra_rate(isp, isp_get_current_format(isp)->preset->output_dim);
+ 
+ 	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+ 		return -EINVAL;
+ 
+ 	/* The rate is configured when the stream starts. */
+-	if (vb2_is_streaming(&isp->vbq))
++	if (vb2_is_streaming(vq))
+ 		return -EBUSY;
+ 
+ 	/* A zero interval selects the nominal rate. */
+ 	if (!tpf->numerator || !tpf->denominator)
+-		isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
++		*rate = ISP_FRAME_RATE_DEFAULT;
+ 	else
+-		isp->frame_rate = isp_closest_frame_rate(tpf, extra);
++		*rate = isp_closest_frame_rate(tpf, extra);
+ 
+ 	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+ 	a->parm.capture.readbuffers = 0;
+ 	tpf->numerator = 1;
+-	tpf->denominator = isp->frame_rate;
++	tpf->denominator = *rate;
+ 
+ 	return 0;
+ }
+ 
++static int isp_vidioc_streamon(struct file *file, void *priv,
++			       enum v4l2_buf_type type)
++{
++	struct apple_isp *isp = video_drvdata(file);
++	struct vb2_queue *vq = isp_vbq_from_file(file);
++	struct vb2_queue *other = isp_other_vbq(isp, vq);
++
++	if ((isp->active_vbq && isp->active_vbq != vq) ||
++	    (other && vb2_is_streaming(other)))
++		return -EBUSY;
++
++	return vb2_ioctl_streamon(file, priv, type);
++}
++
+ static int isp_vidioc_log_status(struct file *file, void *fh)
+ {
+ 	struct apple_isp *isp = video_drvdata(file);
+@@ -1161,7 +1274,7 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
+ 	.vidioc_expbuf = vb2_ioctl_expbuf,
+ 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+ 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+-	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamon = isp_vidioc_streamon,
+ 	.vidioc_streamoff = vb2_ioctl_streamoff,
+ 
+ 	.vidioc_log_status = isp_vidioc_log_status,
+@@ -1240,10 +1353,8 @@ static void isp_vb2_set_min_buffers(struct apple_isp *isp)
+ 	vbq->min_reqbufs_allocation = vbq->min_queued_buffers + 1;
+ }
+ 
+-static int isp_vb2_queue_init(struct apple_isp *isp)
++static int isp_vb2_init_queue(struct apple_isp *isp, struct vb2_queue *vbq)
+ {
+-	struct vb2_queue *vbq = &isp->vbq;
+-
+ 	vbq->drv_priv = isp;
+ 	vbq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+ 	vbq->io_modes = VB2_MMAP;
+@@ -1258,6 +1369,11 @@ static int isp_vb2_queue_init(struct apple_isp *isp)
+ 	return vb2_queue_init(vbq);
+ }
+ 
++static int isp_vb2_queue_init(struct apple_isp *isp)
++{
++	return isp_vb2_init_queue(isp, &isp->vbq);
++}
++
+ static int isp_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct apple_isp *isp =
+@@ -1327,7 +1443,8 @@ void isp_zoom_start_crop(struct apple_isp *isp, struct isp_zoom_rect *r)
+ 
+ 	isp_zoom_view(isp, &view);
+ 	*r = view;
+-	if (isp->zoom && isp->zoom_crop && !isp->zoom_failed) {
++	if (isp->zoom && isp->zoom_crop && !isp->zoom_failed &&
++	    !isp_stream_is_desk(isp)) {
+ 		isp_zoom_target(isp, &pct, &cx, &cy);
+ 		isp_zoom_crop(&view, pct, cx, cy, isp->stream_preset.output_dim.x,
+ 			      isp->stream_preset.output_dim.y, r);
+@@ -1354,7 +1471,7 @@ static void isp_apply_zoom(struct apple_isp *isp)
+ 	int cx, cy;
+ 	int err;
+ 
+-	if (!isp->zoom || isp->zoom_failed ||
++	if (!isp->zoom || isp->zoom_failed || isp_stream_is_desk(isp) ||
+ 	    !test_bit(ISP_STATE_STREAMING, &isp->state))
+ 		return;
+ 
+@@ -1577,6 +1694,24 @@ int apple_isp_setup_video(struct apple_isp *isp)
+ 		goto v4l2_unregister;
+ 	}
+ 
++	if (isp->has_desk_view) {
++		err = isp_set_preset(isp, &isp->desk_fmt, &isp->desk_preset,
++				     V4L2_PIX_FMT_NV12);
++		if (err) {
++			dev_err(isp->dev, "failed to set desk view preset: %d\n",
++				err);
++			goto vbq_release;
++		}
++		isp->desk_frame_rate = ISP_FRAME_RATE_DEFAULT;
++
++		err = isp_vb2_init_queue(isp, &isp->desk_vbq);
++		if (err) {
++			dev_err(isp->dev, "failed to init desk view vb2 queue: %d\n",
++				err);
++			goto vbq_release;
++		}
++	}
++
+ 	vdev->queue = vbq;
+ 	vdev->fops = &isp_v4l2_fops;
+ 	vdev->ioctl_ops = &isp_v4l2_ioctl_ops;
+@@ -1593,14 +1728,48 @@ int apple_isp_setup_video(struct apple_isp *isp)
+ 	err = video_register_device(vdev, VFL_TYPE_VIDEO, 0);
+ 	if (err) {
+ 		dev_err(isp->dev, "failed to register video device: %d\n", err);
+-		goto v4l2_unregister;
++		goto desk_vbq_release;
+ 	}
+ 
+ 	/* From here on, the last v4l2_device reference frees the state. */
+ 	isp->v4l2_dev.release = apple_isp_release;
+ 
++	if (isp->has_desk_view) {
++		struct video_device *desk_vdev = &isp->desk_vdev;
++
++		desk_vdev->queue = &isp->desk_vbq;
++		desk_vdev->fops = &isp_v4l2_fops;
++		desk_vdev->ioctl_ops = &isp_v4l2_ioctl_ops;
++		desk_vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE |
++					 V4L2_CAP_STREAMING;
++		desk_vdev->v4l2_dev = &isp->v4l2_dev;
++		desk_vdev->vfl_type = VFL_TYPE_VIDEO;
++		desk_vdev->vfl_dir = VFL_DIR_RX;
++		desk_vdev->release = video_device_release_empty;
++		desk_vdev->lock = &isp->video_lock;
++		strscpy(desk_vdev->name, APPLE_ISP_DESK_CARD_NAME,
++			sizeof(desk_vdev->name));
++		video_set_drvdata(desk_vdev, isp);
++
++		err = video_register_device(desk_vdev, VFL_TYPE_VIDEO, -1);
++		if (err) {
++			dev_warn(isp->dev,
++				 "failed to register desk view video device: %d\n",
++				 err);
++			vb2_queue_release(&isp->desk_vbq);
++			isp->has_desk_view = false;
++		} else {
++			isp->desk_registered = true;
++		}
++	}
++
+ 	return 0;
+ 
++desk_vbq_release:
++	if (isp->has_desk_view)
++		vb2_queue_release(&isp->desk_vbq);
++vbq_release:
++	vb2_queue_release(&isp->vbq);
+ v4l2_unregister:
+ 	v4l2_device_unregister(&isp->v4l2_dev);
+ ctrl_free:
+@@ -1620,6 +1789,10 @@ surf_cleanup:
+  */
+ void apple_isp_remove_video(struct apple_isp *isp)
+ {
++	if (isp->desk_registered) {
++		vb2_video_unregister_device(&isp->desk_vdev);
++		isp->desk_registered = false;
++	}
+ 	vb2_video_unregister_device(&isp->vdev);
+ 	cancel_work_sync(&isp->zoom_work);
+ 	cancel_delayed_work_sync(&isp->zoom_restart_work);
+-- 
+2.55.0
+
