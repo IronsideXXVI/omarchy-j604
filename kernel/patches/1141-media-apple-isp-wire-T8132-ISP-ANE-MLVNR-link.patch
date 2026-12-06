@@ -1,0 +1,1890 @@
+From de5fcca2e6834141fc1fdda235eb091ee8ed97ac Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 5 Dec 2026 18:22:06 -0600
+Subject: [PATCH 54/54] media: apple: isp: wire T8132 ISP<->ANE MLVNR link
+
+Wire the T8132 ISP<->ANE peer endpoint for ML video noise reduction
+(MLVNR) using <linux/soc/apple/ane.h>, retiring the unused draft
+<linux/soc/apple/ane-isp.h>:
+
+- Link isp@48c000000 to <&ane> in t8132.dtsi and set T8132
+  peer_doorbell (0x48d668000 / value 0x10).
+- Assign unique SHAREDMALLOC surface IDs in isp-ipc.c, refcount surfaces
+  while mapped by the ANE across both gc and gc_released in isp-ane.c
+  and isp-iommu.c, defer freeing released surfaces on non-resident
+  firmware while ANE is attached until isp_collect_gc_surface() runs
+  after isp_ane_detach(), and send the full 0x30-byte
+  CISP_CMD_IPC_ENDPOINT_UNSET2 body via CISP_SEND_INOUT.
+- Mark isp->ipc_stale on IPC timeout whenever isp_is_p010(isp) or
+  isp->ane_attached is set (logging channel name and timeout), warn on
+  ch_stop/ch_buffer_return errors, ensure timed-out firmware is halted
+  with fw_warm cleared in apple_isp_stop_camera(), and force a hard
+  coprocessor stop (coproc_control = 0 + fabric clear) in
+  isp_firmware_shutdown_stage1() whenever the WFI poll times out.
+- Detach ANE cleanly in isp_ane_attach() if ISP IPC_ENDPOINT_SET2 fails.
+- Split teardown into two phases: isp_ane_unset() before stopping the
+  ISP coprocessor and isp_ane_detach() after the CPU halts while ISP
+  power domains remain on. Register a priority-1 PM notifier so any
+  active or warm-idling ANE-attached ISP detaches before the ANE PM
+  notifier runs at PM_SUSPEND_PREPARE.
+- Configure MLVNR (0xc11f) and sharpness (0x0a09 -> 0xc0, restored to
+  0x80 on fallback, P010, or fps > 30) per stream using
+  isp_get_stream_frame_rate() so main and Desk View streams work
+  cleanly.
+- Expose runtime 0644 module parameters: ane_mlvnr (default on),
+  mlvnr_gain_thresh (default 0), and ane_reset_failed (clears sticky
+  failure without reloading apple_isp).
+- Add KUnit coverage in isp-ane-test.c, isp-cam-test.c, isp-ipc-test.c,
+  and isp-fw-test.c.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ arch/arm64/boot/dts/apple/t8132.dtsi          |   1 +
+ drivers/media/platform/apple/isp/Kconfig      |   2 +
+ .../media/platform/apple/isp/isp-ane-test.c   | 219 +++++++++
+ drivers/media/platform/apple/isp/isp-ane.c    | 448 ++++++++++++++----
+ drivers/media/platform/apple/isp/isp-ane.h    |  20 +-
+ .../media/platform/apple/isp/isp-cam-test.c   | 105 ++++
+ drivers/media/platform/apple/isp/isp-cam.c    |  76 ++-
+ drivers/media/platform/apple/isp/isp-cmd.c    |  51 +-
+ drivers/media/platform/apple/isp/isp-cmd.h    |  62 ++-
+ drivers/media/platform/apple/isp/isp-drv.c    |  60 ++-
+ drivers/media/platform/apple/isp/isp-drv.h    |  58 ++-
+ .../media/platform/apple/isp/isp-fw-test.c    |  83 ++++
+ drivers/media/platform/apple/isp/isp-fw.c     |  35 +-
+ drivers/media/platform/apple/isp/isp-iommu.c  |   4 +
+ .../media/platform/apple/isp/isp-ipc-test.c   |  33 ++
+ drivers/media/platform/apple/isp/isp-ipc.c    |  21 +-
+ drivers/media/platform/apple/isp/isp-v4l2.c   |   6 +
+ include/linux/soc/apple/ane-isp.h             |  62 ---
+ 18 files changed, 1091 insertions(+), 255 deletions(-)
+ create mode 100644 drivers/media/platform/apple/isp/isp-ane-test.c
+ create mode 100644 drivers/media/platform/apple/isp/isp-fw-test.c
+ delete mode 100644 include/linux/soc/apple/ane-isp.h
+
+diff --git a/arch/arm64/boot/dts/apple/t8132.dtsi b/arch/arm64/boot/dts/apple/t8132.dtsi
+index 892adcd3a..e459cd1d1 100644
+--- a/arch/arm64/boot/dts/apple/t8132.dtsi
++++ b/arch/arm64/boot/dts/apple/t8132.dtsi
+@@ -1404,6 +1404,7 @@ isp: isp@48c000000 {
+ 				<&ps_isp_cvm>, <&ps_ispsens0>, <&ps_ispsens1>;
+ 		/* the DART's 0xe0000000 window above the firmware's 20 MiB */
+ 		apple,dart-vm-size = /bits/ 64 <0xdec00000>;
++		apple,ane = <&ane>;
+ 		status = "disabled";
+ 	};
+ 
+diff --git a/drivers/media/platform/apple/isp/Kconfig b/drivers/media/platform/apple/isp/Kconfig
+index 3967e51d4..6cc39d8a9 100644
+--- a/drivers/media/platform/apple/isp/Kconfig
++++ b/drivers/media/platform/apple/isp/Kconfig
+@@ -11,6 +11,8 @@ config VIDEO_APPLE_ISP
+ 	depends on PM
+ 	depends on V4L_PLATFORM_DRIVERS
+ 	depends on VIDEO_DEV
++	# MLVNR runs on the ANE: a built-in ISP cannot link against a modular ANE.
++	depends on DRM_ACCEL_ANE || !DRM_ACCEL_ANE
+ 	help
+ 	  Driver for the image signal processor that runs the built-in
+ 	  camera of Apple silicon machines. The ISP firmware is loaded by
+diff --git a/drivers/media/platform/apple/isp/isp-ane-test.c b/drivers/media/platform/apple/isp/isp-ane-test.c
+new file mode 100644
+index 000000000..f81c9f0d1
+--- /dev/null
++++ b/drivers/media/platform/apple/isp/isp-ane-test.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * KUnit tests for the ANE's view of the ISP's surfaces, fallback state, and
++ * runtime bring-up parameters, built into isp-ane.c.
++ */
++
++#include <kunit/device.h>
++#include <kunit/static_stub.h>
++#include <kunit/test.h>
++
++static struct apple_isp *isp_ane_test_alloc(struct kunit *test, struct isp_surf **surfs)
++{
++	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, isp);
++	INIT_LIST_HEAD(&isp->gc);
++	INIT_LIST_HEAD(&isp->gc_released);
++	mutex_init(&isp->gc_lock);
++	for (int i = 0; i < 2; i++) {
++		surfs[i] = kunit_kzalloc(test, sizeof(*surfs[i]), GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(test, surfs[i]);
++		surfs[i]->id = 0x3c + i;
++		surfs[i]->size = SZ_64K;
++		refcount_set(&surfs[i]->refcount, 1);
++		list_add_tail(&surfs[i]->head, &isp->gc);
++	}
++	return isp;
++}
++
++static void isp_test_ane_surface_by_id(struct kunit *test)
++{
++	struct isp_surf *surfs[2];
++	struct apple_isp *isp = isp_ane_test_alloc(test, surfs);
++	struct sg_table *sgt;
++	size_t size;
++
++	KUNIT_ASSERT_EQ(test, isp_ane_get_surface(isp, 0x3d, &sgt, &size), 0);
++	KUNIT_EXPECT_PTR_EQ(test, sgt, &surfs[1]->sgt);
++	KUNIT_EXPECT_EQ(test, size, (size_t)SZ_64K);
++	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[1]->refcount), 2);
++	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
++	KUNIT_EXPECT_EQ(test, isp_ane_get_surface(isp, 0x3e, &sgt, &size), -ENOENT);
++	KUNIT_EXPECT_EQ(test, isp_ane_get_surface(isp, 0, &sgt, &size), -ENOENT);
++	isp_ane_put_surface(isp, 0x3d);
++	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[1]->refcount), 1);
++}
++
++/*
++ * A surface moved to gc_released during rapid STREAMOFF is still found and
++ * pinned by an async ANE map, and cleanly unpinned on put_surface.
++ */
++static void isp_test_ane_surface_released(struct kunit *test)
++{
++	struct isp_surf *surfs[2];
++	struct apple_isp *isp = isp_ane_test_alloc(test, surfs);
++	struct sg_table *sgt;
++	size_t size;
++
++	list_move_tail(&surfs[0]->head, &isp->gc_released);
++	KUNIT_ASSERT_EQ(test, isp_ane_get_surface(isp, 0x3c, &sgt, &size), 0);
++	KUNIT_EXPECT_PTR_EQ(test, sgt, &surfs[0]->sgt);
++	KUNIT_EXPECT_EQ(test, size, (size_t)SZ_64K);
++	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 2);
++	isp_ane_put_surface(isp, 0x3c);
++	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
++}
++
++struct isp_ane_attach_stub_ctx {
++	int cmd_ret;
++	unsigned int detach_calls;
++};
++
++static int isp_test_ane_cmd_stub(struct apple_isp *isp, void *args,
++				 u32 insize, u32 outsize, int timeout)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct isp_ane_attach_stub_ctx *ctx = test->priv;
++
++	return ctx->cmd_ret;
++}
++
++static void isp_test_ane_detach_stub(struct apple_isp *isp)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct isp_ane_attach_stub_ctx *ctx = test->priv;
++
++	ctx->detach_calls++;
++	isp->ane_set = false;
++	WRITE_ONCE(isp->ane_attached, false);
++}
++
++/* If ISP SET2 fails after ANE attach, isp_ane_attach() detaches cleanly. */
++static void isp_test_ane_attach_set2_fail(struct kunit *test)
++{
++	struct isp_ane_attach_stub_ctx ctx = { .cmd_ret = -EIO };
++	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
++	struct isp_surf *rings[2];
++
++	KUNIT_ASSERT_NOT_NULL(test, isp);
++	isp->dev = kunit_device_register(test, "apple-isp-ane-attach");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
++	for (int i = 0; i < 2; i++) {
++		rings[i] = kunit_kzalloc(test, sizeof(*rings[i]), GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(test, rings[i]);
++		rings[i]->iova = 0x10000000ULL + i * ISP_ANE_RING_SIZE;
++		isp->ane_rings[i] = rings[i];
++	}
++	test->priv = &ctx;
++	kunit_activate_static_stub(test, isp_cmd_send, isp_test_ane_cmd_stub);
++	kunit_activate_static_stub(test, isp_ane_detach, isp_test_ane_detach_stub);
++
++	isp_ane_attach_endpoint(isp, 0x501660000ULL, 1);
++	KUNIT_EXPECT_EQ(test, ctx.detach_calls, 1U);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(isp->ane_attached));
++	KUNIT_EXPECT_FALSE(test, isp->ane_set);
++	KUNIT_EXPECT_FALSE(test, isp->ane_untested);
++
++	ctx.cmd_ret = 0;
++	isp_ane_attach_endpoint(isp, 0x501660000ULL, 1);
++	KUNIT_EXPECT_EQ(test, ctx.detach_calls, 1U);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(isp->ane_attached));
++	KUNIT_EXPECT_TRUE(test, isp->ane_set);
++	KUNIT_EXPECT_TRUE(test, isp->ane_untested);
++}
++
++/* A stream that fails with an untested endpoint turns the endpoint off for good. */
++static void isp_test_ane_fallback(struct kunit *test)
++{
++	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, isp);
++	isp->dev = kunit_device_register(test, "apple-isp-ane-test");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
++	/* No endpoint: a failed stream changes nothing. */
++	isp_ane_stream_failed(isp);
++	KUNIT_EXPECT_FALSE(test, isp_ane_is_failed(isp));
++	/* An endpoint that worked for a stream: a later failure is not its fault. */
++	isp->ane_untested = true;
++	isp_ane_stream_started(isp);
++	isp_ane_stream_failed(isp);
++	KUNIT_EXPECT_FALSE(test, isp_ane_is_failed(isp));
++	/* Set, then the stream failed (also after the firmware already stopped). */
++	isp->ane_untested = true;
++	isp->ane_set = true;
++	KUNIT_EXPECT_TRUE(test, isp_ane_mlvnr_usable(isp));
++	isp_ane_stream_failed(isp);
++	KUNIT_EXPECT_TRUE(test, isp_ane_is_failed(isp));
++	/* Firmware still running keeps the endpoint set: a retry gets no MLVNR. */
++	KUNIT_EXPECT_FALSE(test, isp_ane_mlvnr_usable(isp));
++	isp->ane_failed = false;
++	isp->ane_untested = true;
++	isp->ane_set = false;
++	isp_ane_stream_failed(isp);
++	KUNIT_EXPECT_TRUE(test, isp_ane_is_failed(isp));
++
++	/* A firmware stopped by force with the endpoint attached ends it too. */
++	isp->ane_failed = false;
++	isp_ane_firmware_failed(isp);
++	KUNIT_EXPECT_FALSE(test, isp_ane_is_failed(isp));
++	WRITE_ONCE(isp->ane_attached, true);
++	isp_ane_firmware_failed(isp);
++	KUNIT_EXPECT_TRUE(test, isp_ane_is_failed(isp));
++}
++
++/* Default-ON toggle, gain threshold default, and reset callback. */
++static void isp_test_ane_runtime_params(struct kunit *test)
++{
++	static const struct apple_isp_hw hw = {
++		.peer_doorbell = 0x48d668000,
++		.peer_doorbell_value = 0x10,
++	};
++	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, isp);
++	isp->dev = kunit_device_register(test, "apple-isp-ane-params");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
++	isp->hw = &hw;
++
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(ane_mlvnr));
++	KUNIT_EXPECT_EQ(test, isp_ane_mlvnr_gain_thresh(), 0U);
++	KUNIT_EXPECT_TRUE(test, isp_ane_warm_mismatch(isp));
++
++	/* Sticky failure clears when ane_reset_failed is written. */
++	WRITE_ONCE(isp->ane_attached, true);
++	KUNIT_EXPECT_FALSE(test, isp_ane_warm_mismatch(isp));
++	isp_ane_firmware_failed(isp);
++	KUNIT_EXPECT_TRUE(test, isp_ane_is_failed(isp));
++	KUNIT_EXPECT_EQ(test, param_set_ane_reset_failed("0", NULL), 0);
++	KUNIT_EXPECT_TRUE(test, isp_ane_is_failed(isp));
++	KUNIT_EXPECT_EQ(test, param_set_ane_reset_failed("1", NULL), 0);
++	KUNIT_EXPECT_FALSE(test, isp_ane_is_failed(isp));
++
++	/* Warm mismatch flags a warm firmware that disagrees with ane_mlvnr. */
++	WRITE_ONCE(ane_mlvnr, false);
++	KUNIT_EXPECT_TRUE(test, isp_ane_warm_mismatch(isp));
++	WRITE_ONCE(isp->ane_attached, false);
++	KUNIT_EXPECT_FALSE(test, isp_ane_warm_mismatch(isp));
++	WRITE_ONCE(ane_mlvnr, true);
++	KUNIT_EXPECT_TRUE(test, isp_ane_warm_mismatch(isp));
++	isp->ane_net_missing = true;
++	KUNIT_EXPECT_FALSE(test, isp_ane_warm_mismatch(isp));
++	WRITE_ONCE(ane_mlvnr, true);
++}
++
++static struct kunit_case isp_ane_test_cases[] = {
++	KUNIT_CASE(isp_test_ane_fallback),
++	KUNIT_CASE(isp_test_ane_surface_by_id),
++	KUNIT_CASE(isp_test_ane_surface_released),
++	KUNIT_CASE(isp_test_ane_attach_set2_fail),
++	KUNIT_CASE(isp_test_ane_runtime_params),
++	{}
++};
++
++static struct kunit_suite isp_ane_test_suite = {
++	.name = "apple-isp-ane",
++	.test_cases = isp_ane_test_cases,
++};
++
++kunit_test_suite(isp_ane_test_suite);
+diff --git a/drivers/media/platform/apple/isp/isp-ane.c b/drivers/media/platform/apple/isp/isp-ane.c
+index 908d74fad..980499c32 100644
+--- a/drivers/media/platform/apple/isp/isp-ane.c
++++ b/drivers/media/platform/apple/isp/isp-ane.c
+@@ -1,129 +1,395 @@
+-// SPDX-License-Identifier: GPL-2.0-only
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /*
+- * ML video noise reduction on the platform neural engine.
+- *
+- * On H16-family ISPs (J616s, J700) the ISP runs its low-light ML noise
+- * reduction (RawMLVNR, algorithm 0x143d) on the ANE. The ANE driver loads
+- * the network into the ANE; the two firmwares exchange work over a pair of
+- * rings this driver allocates and maps into both IOMMUs, and the ISP
+- * firmware learns about them with CISP_CMD_IPC_ENDPOINT_SET2.
+- *
+- * Enabling 0x143d without a live endpoint stalls the stream, so the
+- * algorithm is only enabled once every step here has succeeded. Without
+- * the network or an ANE, the camera works as before.
++ * The ANE peer endpoint. The ISP firmware runs MLVNR, its ML noise
++ * reduction, on the Neural Engine itself: macOS powers the ANE when the ISP
++ * firmware starts, gives the ANE firmware the ISP's two message rings and
++ * the ISP's doorbell, then gives the ISP firmware the same rings and the
++ * ANE's doorbell (CISP_CMD_IPC_ENDPOINT_SET2). The ANE firmware then asks
++ * for the ISP's surfaces by the IDs the ISP firmware got for them at
++ * SHAREDMALLOC. Without the endpoint, MLVNR is never configured.
+  */
++#include <linux/atomic.h>
++#include <linux/err.h>
++#include <linux/firmware.h>
++#include <linux/highmem.h>
++#include <linux/kstrtox.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+-#include <linux/string.h>
+-#include <linux/soc/apple/ane-isp.h>
++#include <linux/sizes.h>
++#include <linux/soc/apple/ane.h>
++#include <linux/sysfs.h>
+ 
+ #include "isp-ane.h"
+ #include "isp-cmd.h"
+-#include "isp-drv.h"
+ #include "isp-iommu.h"
+ 
+-#define ISP_ANE_RING_LEN 0x4000
+-#define ISP_ALG_RAW_MLVNR 0x143d
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
++#include <kunit/static_stub.h>
++#endif
+ 
+-int apple_isp_ane_init(struct apple_isp *isp)
++/* Each ring, as macOS allocates them. */
++#define ISP_ANE_RING_SIZE SZ_16K
++
++static bool ane_mlvnr = true;
++module_param(ane_mlvnr, bool, 0644);
++MODULE_PARM_DESC(ane_mlvnr,
++		 "Run ML video noise reduction on the ANE when available (default: on)");
++
++static unsigned int mlvnr_gain_thresh;
++module_param(mlvnr_gain_thresh, uint, 0644);
++MODULE_PARM_DESC(mlvnr_gain_thresh,
++		 "MLVNR enter total gain threshold in 1/256 units (0: always on)");
++
++static atomic_t ane_reset_gen = ATOMIC_INIT(0);
++
++static int param_set_ane_reset_failed(const char *val, const struct kernel_param *kp)
+ {
+-	const char *board, *model;
+-	struct device_node *np;
++	bool reset;
++	int err;
+ 
+-	np = of_parse_phandle(isp->dev->of_node, "apple,ane", 0);
+-	if (!np)
+-		return 0;
+-	/* the network is per board: apple,j700 -> apple/ispane-j700.afpp */
+-	if (!of_property_read_string_index(of_root, "compatible", 0, &model)) {
+-		board = strchr(model, ',');
+-		snprintf(isp->ane_afpp, sizeof(isp->ane_afpp), "apple/ispane-%s.afpp",
+-			 board ? board + 1 : model);
+-	}
+-	isp->ane = ane_isp_link_get(isp->dev, np);
+-	of_node_put(np);
+-	if (IS_ERR(isp->ane)) {
+-		int err = PTR_ERR(isp->ane);
+-
+-		isp->ane = NULL;
+-		if (err == -EPROBE_DEFER)
+-			return err;
+-		dev_info(isp->dev, "no neural engine link (%d): ML noise reduction off\n", err);
+-	}
++	err = kstrtobool(val, &reset);
++	if (err)
++		return err;
++	if (reset)
++		atomic_inc(&ane_reset_gen);
+ 	return 0;
+ }
+ 
+-void apple_isp_ane_exit(struct apple_isp *isp)
++static int param_get_ane_reset_failed(char *buf, const struct kernel_param *kp)
+ {
+-	apple_isp_ane_stop(isp);
+-	if (isp->ane)
+-		ane_isp_link_put(isp->ane);
+-	isp->ane = NULL;
++	return sysfs_emit(buf, "%d\n", atomic_read(&ane_reset_gen));
++}
++
++static const struct kernel_param_ops ane_reset_failed_ops = {
++	.set = param_set_ane_reset_failed,
++	.get = param_get_ane_reset_failed,
++};
++
++module_param_cb(ane_reset_failed, &ane_reset_failed_ops, NULL, 0644);
++MODULE_PARM_DESC(ane_reset_failed,
++		 "Write 1 to clear sticky ANE MLVNR failure state without reloading apple_isp");
++
++/*
++ * The networks the ANE firmware loads for the ISP before the endpoint. macOS
++ * keeps one file per board (/System/Library/Isp/afpp/<board>/ispane.afpp);
++ * here it is apple/ispane-<board>.afpp, with the board from the root
++ * compatible ("apple,j604"). Without it the ANE firmware asserts on the
++ * endpoint, so the ISP runs without one.
++ */
++static void isp_ane_networks_name(char *name, size_t size)
++{
++	const char *model = NULL, *board;
++
++	of_property_read_string_index(of_root, "compatible", 0, &model);
++	board = model ? strchr(model, ',') : NULL;
++	snprintf(name, size, "apple/ispane-%s.afpp", board ? board + 1 : model ?: "unknown");
++}
++
++/* A live surface the firmware has, by ID; caller holds gc_lock. */
++static struct isp_surf *isp_ane_find(struct apple_isp *isp, struct list_head *list, u32 id)
++{
++	struct isp_surf *surf;
++
++	list_for_each_entry(surf, list, head)
++		if (surf->id == id)
++			return surf;
++	return NULL;
+ }
+ 
+-/* After the firmware has started, before any stream. */
+-int apple_isp_ane_start(struct apple_isp *isp)
++/*
++ * The ANE maps the surface until put_surface: the reference keeps it from
++ * being freed with the stream's released surfaces (isp_free_released_surfaces()).
++ * Search gc_released too so an async ANE map racing with a rapid STREAMOFF
++ * still finds and pins the surface.
++ */
++static int isp_ane_get_surface(void *ctx, u32 id, struct sg_table **sgt, size_t *size)
+ {
+-	struct ane_isp_endpoint ep = { .ring_len = ISP_ANE_RING_LEN };
+-	struct isp_surf *rings;
++	struct apple_isp *isp = ctx;
++	struct isp_surf *surf;
++
++	guard(mutex)(&isp->gc_lock);
++	surf = isp_ane_find(isp, &isp->gc, id) ?: isp_ane_find(isp, &isp->gc_released, id);
++	if (!surf)
++		return -ENOENT;
++	refcount_inc(&surf->refcount);
++	*sgt = &surf->sgt;
++	*size = surf->size;
++	return 0;
++}
++
++static void isp_ane_put_surface(void *ctx, u32 id)
++{
++	struct apple_isp *isp = ctx;
++	struct isp_surf *surf;
++
++	guard(mutex)(&isp->gc_lock);
++	surf = isp_ane_find(isp, &isp->gc, id) ?: isp_ane_find(isp, &isp->gc_released, id);
++	if (!WARN_ON(!surf))
++		refcount_dec(&surf->refcount);
++}
++
++static const struct apple_ane_peer_ops isp_ane_ops = {
++	.get_surface = isp_ane_get_surface,
++	.put_surface = isp_ane_put_surface,
++};
++
++static void isp_ane_free_networks(struct apple_isp *isp)
++{
++	if (!isp->ane_net_pages)
++		return;
++	sg_free_table(&isp->ane_net_sgt);
++	for (unsigned int i = 0; i < isp->ane_net_npages; i++)
++		if (isp->ane_net_pages[i])
++			__free_page(isp->ane_net_pages[i]);
++	kvfree(isp->ane_net_pages);
++	isp->ane_net_pages = NULL;
++	isp->ane_net_npages = 0;
++}
++
++/*
++ * Read the networks once, into whole pages the ANE maps: they stay for the
++ * driver's lifetime, as macOS keeps them from boot.
++ */
++static int isp_ane_read_networks(struct apple_isp *isp)
++{
++	const struct firmware *fw;
++	char name[64];
++	unsigned int n;
+ 	int err;
+ 
+-	if (!isp->ane || isp->ane_rings)
+-		return 0;
+-	if (!isp->ane_afpp[0] || !isp->hw->ane_doorbell_known)
++	if (isp->ane_net_pages)
+ 		return 0;
++	/* Looked for at each firmware start: it may be installed later. */
++	isp_ane_networks_name(name, sizeof(name));
++	err = firmware_request_nowarn(&fw, name, isp->dev);
++	if (err) {
++		if (!isp->ane_net_missing)
++			dev_info(isp->dev, "no %s (%d): no ANE endpoint, no MLVNR\n",
++				 name, err);
++		isp->ane_net_missing = true;
++		return err;
++	}
++	isp->ane_net_missing = false;
++	n = DIV_ROUND_UP(ALIGN(fw->size, SZ_16K), PAGE_SIZE);
++	err = -ENOMEM;
++	isp->ane_net_pages = kvcalloc(n, sizeof(*isp->ane_net_pages), GFP_KERNEL);
++	if (!fw->size || !isp->ane_net_pages)
++		goto release;
++	isp->ane_net_npages = n;
++	for (unsigned int i = 0; i < n; i++) {
++		size_t off = (size_t)i * PAGE_SIZE;
+ 
+-	rings = __isp_alloc_surface(isp, 2 * ISP_ANE_RING_LEN, false);
+-	if (!rings)
+-		return -ENOMEM;
+-	err = isp_surf_vmap(isp, rings);
++		isp->ane_net_pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
++		if (!isp->ane_net_pages[i])
++			goto release;
++		if (off < fw->size)
++			memcpy_to_page(isp->ane_net_pages[i], 0, fw->data + off,
++				       min_t(size_t, PAGE_SIZE, fw->size - off));
++	}
++	err = sg_alloc_table_from_pages(&isp->ane_net_sgt, isp->ane_net_pages, n, 0,
++					(size_t)n * PAGE_SIZE, GFP_KERNEL);
+ 	if (err)
+-		goto free;
+-	memset(rings->virt, 0, 2 * ISP_ANE_RING_LEN);
++		goto release;
++	isp->ane_net_size = fw->size;
++	release_firmware(fw);
++	return 0;
++release:
++	release_firmware(fw);
++	isp_ane_free_networks(isp);
++	return err;
++}
+ 
+-	ep.rings = &rings->sgt;
+-	ep.isp_doorbell = isp->hw->ane_isp_doorbell;
+-	ep.isp_doorbell_sel = isp->hw->ane_isp_doorbell_sel;
+-	err = ane_isp_endpoint_enable(isp->ane, isp->ane_afpp, &ep);
++static void isp_ane_free_rings(struct apple_isp *isp)
++{
++	for (unsigned int i = 0; i < ARRAY_SIZE(isp->ane_rings); i++) {
++		if (isp->ane_rings[i])
++			isp_free_surface(isp, isp->ane_rings[i]);
++		isp->ane_rings[i] = NULL;
++	}
++}
++
++bool isp_ane_is_failed(struct apple_isp *isp)
++{
++	if (isp->ane_failed && isp->ane_failed_gen != atomic_read(&ane_reset_gen))
++		isp->ane_failed = false;
++	return isp->ane_failed;
++}
++
++u32 isp_ane_mlvnr_gain_thresh(void)
++{
++	return READ_ONCE(mlvnr_gain_thresh);
++}
++
++bool isp_ane_warm_mismatch(struct apple_isp *isp)
++{
++	bool want = READ_ONCE(ane_mlvnr);
++
++	if (!want)
++		return READ_ONCE(isp->ane_attached);
++	if (READ_ONCE(isp->ane_attached))
++		return false;
++	return isp->hw->peer_doorbell && !isp_ane_is_failed(isp) && !isp->ane_net_missing;
++}
++
++static void isp_ane_attach_endpoint(struct apple_isp *isp,
++				    phys_addr_t doorbell, u32 value)
++{
++	int err;
++
++	WRITE_ONCE(isp->ane_attached, true);
++	isp->ane_doorbell = doorbell;
++	isp->ane_doorbell_value = value;
++
++	err = isp_cmd_ipc_endpoint_set2(isp, true, isp->ane_rings[0]->iova,
++					isp->ane_rings[1]->iova, ISP_ANE_RING_SIZE,
++					doorbell, value);
+ 	if (err) {
+-		dev_info(isp->dev, "neural engine endpoint not enabled (%d): ML noise reduction off\n",
+-			 err);
+-		goto free;
++		dev_warn(isp->dev, "firmware refused the ANE endpoint: %d\n", err);
++		isp_ane_detach(isp);
++		return;
+ 	}
++	isp->ane_set = true;
++	isp->ane_untested = true;
++	dev_info(isp->dev, "ANE endpoint set\n");
++}
+ 
+-	err = isp_cmd_ipc_endpoint_set2(isp, rings->iova, ISP_ANE_RING_LEN,
+-					rings->iova + ISP_ANE_RING_LEN, ISP_ANE_RING_LEN,
+-					ep.ane_doorbell, ep.ane_doorbell_sel);
++/*
++ * After START, before the first channel command, as macOS does. Without the
++ * ANE (disabled via ane_mlvnr=N, not described, or not up yet) the firmware
++ * runs without MLVNR, as it always has.
++ */
++void isp_ane_attach(struct apple_isp *isp)
++{
++	struct apple_ane_peer peer;
++	phys_addr_t doorbell;
++	u32 value;
++	int err;
++
++	if (!READ_ONCE(ane_mlvnr) || !isp->hw->peer_doorbell || isp_ane_is_failed(isp))
++		return;
++	if (!isp->ane) {
++		struct apple_ane *ane = apple_ane_get(isp->dev);
++
++		if (IS_ERR_OR_NULL(ane)) {
++			if (ane)
++				dev_info(isp->dev, "ANE not up yet: no MLVNR this time\n");
++			return;
++		}
++		isp->ane = ane;
++	}
++	if (isp_ane_read_networks(isp))
++		return;
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(isp->ane_rings); i++) {
++		isp->ane_rings[i] = isp_alloc_surface(isp, ISP_ANE_RING_SIZE);
++		if (!isp->ane_rings[i]) {
++			isp_ane_free_rings(isp);
++			return;
++		}
++	}
++	peer = (struct apple_ane_peer) {
++		.ops = &isp_ane_ops,
++		.ctx = isp,
++		/* The ANE writes the ring the ISP reads. */
++		.tx = &isp->ane_rings[0]->sgt,
++		.rx = &isp->ane_rings[1]->sgt,
++		.ring_size = ISP_ANE_RING_SIZE,
++		.doorbell = isp->hw->peer_doorbell,
++		.doorbell_value = isp->hw->peer_doorbell_value,
++		.networks = &isp->ane_net_sgt,
++		.networks_size = isp->ane_net_size,
++	};
++	err = apple_ane_peer_attach(isp->ane, &peer, &doorbell, &value);
+ 	if (err) {
+-		dev_err(isp->dev, "ISP endpoint set failed: %d\n", err);
+-		ane_isp_endpoint_disable(isp->ane);
+-		goto free;
++		dev_warn(isp->dev, "ANE endpoint refused: %d, no MLVNR\n", err);
++		isp_ane_free_rings(isp);
++		return;
+ 	}
+-	isp->ane_rings = rings;
+-	dev_info(isp->dev, "ML noise reduction available\n");
+-	return 0;
++	isp_ane_attach_endpoint(isp, doorbell, value);
++}
++
++/*
++ * The camera must work without MLVNR: a stream that fails to start with the
++ * endpoint set (the firmware's ANE client asserting) stops the endpoint for
++ * every later stream, until the driver reloads or ane_reset_failed is written.
++ */
++void isp_ane_stream_failed(struct apple_isp *isp)
++{
++	/* The firmware may already have stopped, with the endpoint. */
++	if (!isp->ane_untested || isp_ane_is_failed(isp))
++		return;
++	isp->ane_failed = true;
++	isp->ane_failed_gen = atomic_read(&ane_reset_gen);
++	dev_warn(isp->dev, "stream failed with the ANE endpoint set: no ANE endpoint (MLVNR) until reload or ane_reset_failed\n");
++}
++
++void isp_ane_stream_started(struct apple_isp *isp)
++{
++	isp->ane_untested = false;
++}
+ 
+-free:
+-	isp_free_surface(isp, rings);
+-	return 0; /* the camera works without it */
++/*
++ * MLVNR runs only on a working endpoint. A failed one may still be set in
++ * firmware that keeps running between streams: no MLVNR on it.
++ */
++bool isp_ane_mlvnr_usable(struct apple_isp *isp)
++{
++	return isp->ane_set && !isp_ane_is_failed(isp);
+ }
+ 
+-/* Before the firmware stops: endpoints down before the rings go away. */
+-void apple_isp_ane_stop(struct apple_isp *isp)
++/*
++ * A firmware that had to be stopped by force with the endpoint set (its ANE
++ * client asserted mid-stream) likewise ends the endpoint until reload or reset.
++ */
++void isp_ane_firmware_failed(struct apple_isp *isp)
+ {
+-	if (!isp->ane_rings)
++	if (!READ_ONCE(isp->ane_attached) || isp_ane_is_failed(isp))
+ 		return;
+-	isp_cmd_ipc_endpoint_unset2(isp);
+-	ane_isp_endpoint_disable(isp->ane);
+-	isp_free_surface(isp, isp->ane_rings);
+-	isp->ane_rings = NULL;
++	isp->ane_failed = true;
++	isp->ane_failed_gen = atomic_read(&ane_reset_gen);
++	dev_warn(isp->dev, "firmware failed with the ANE endpoint set: no ANE endpoint (MLVNR) until reload or ane_reset_failed\n");
+ }
+ 
+-/* Per stream, before the AE start configuration. */
+-int apple_isp_ane_stream_start(struct apple_isp *isp, u32 ch)
++/* Before the firmware stops: it lets go of the endpoint first, as on macOS. */
++void isp_ane_unset(struct apple_isp *isp)
+ {
+-	if (!isp->ane_rings)
+-		return 0;
+-	if (isp->hw->mlvnr_mode_config)
+-		return isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch,
+-							      isp->hw->mlvnr_mode_config);
+-	return isp_cmd_ch_algorithm_enable(isp, ch, ISP_ALG_RAW_MLVNR, 1);
++	int err;
++
++	if (!isp->ane_set)
++		return;
++	isp->ane_set = false;
++	err = isp_cmd_ipc_endpoint_set2(isp, false, isp->ane_rings[0]->iova,
++					isp->ane_rings[1]->iova, ISP_ANE_RING_SIZE,
++					isp->ane_doorbell, isp->ane_doorbell_value);
++	if (err)
++		dev_warn(isp->dev, "firmware did not unset the ANE endpoint: %d\n", err);
+ }
++
++/*
++ * With the coprocessor stopped but still powered, before its surfaces are
++ * freed: the ANE unsets the endpoint and unmaps every surface it had, then
++ * the rings go.
++ */
++void isp_ane_detach(struct apple_isp *isp)
++{
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(isp_ane_detach, isp);
++#endif
++	isp->ane_set = false;
++	if (READ_ONCE(isp->ane_attached))
++		apple_ane_peer_detach(isp->ane);
++	WRITE_ONCE(isp->ane_attached, false);
++	isp_ane_free_rings(isp);
++}
++
++/* At remove, after the last firmware stop. */
++void isp_ane_put(struct apple_isp *isp)
++{
++	apple_ane_put(isp->ane);
++	isp->ane = NULL;
++	isp_ane_free_networks(isp);
++}
++
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
++#include "isp-ane-test.c"
++#endif
+diff --git a/drivers/media/platform/apple/isp/isp-ane.h b/drivers/media/platform/apple/isp/isp-ane.h
+index 258b3ea4a..098c260a2 100644
+--- a/drivers/media/platform/apple/isp/isp-ane.h
++++ b/drivers/media/platform/apple/isp/isp-ane.h
+@@ -1,13 +1,19 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+ #ifndef __ISP_ANE_H__
+ #define __ISP_ANE_H__
+ 
+ #include "isp-drv.h"
+ 
+-int apple_isp_ane_init(struct apple_isp *isp);
+-void apple_isp_ane_exit(struct apple_isp *isp);
+-int apple_isp_ane_start(struct apple_isp *isp);
+-void apple_isp_ane_stop(struct apple_isp *isp);
+-int apple_isp_ane_stream_start(struct apple_isp *isp, u32 ch);
++void isp_ane_attach(struct apple_isp *isp);
++void isp_ane_stream_failed(struct apple_isp *isp);
++void isp_ane_stream_started(struct apple_isp *isp);
++bool isp_ane_is_failed(struct apple_isp *isp);
++bool isp_ane_mlvnr_usable(struct apple_isp *isp);
++bool isp_ane_warm_mismatch(struct apple_isp *isp);
++u32 isp_ane_mlvnr_gain_thresh(void);
++void isp_ane_firmware_failed(struct apple_isp *isp);
++void isp_ane_unset(struct apple_isp *isp);
++void isp_ane_detach(struct apple_isp *isp);
++void isp_ane_put(struct apple_isp *isp);
+ 
+-#endif
++#endif /* __ISP_ANE_H__ */
+diff --git a/drivers/media/platform/apple/isp/isp-cam-test.c b/drivers/media/platform/apple/isp/isp-cam-test.c
+index e6ec0ab6a..8e962917a 100644
+--- a/drivers/media/platform/apple/isp/isp-cam-test.c
++++ b/drivers/media/platform/apple/isp/isp-cam-test.c
+@@ -1151,6 +1151,110 @@ static void isp_test_desk_view_commands(struct kunit *test)
+ 	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET), 0);
+ }
+ 
++struct isp_test_mlvnr_cap {
++	unsigned int mlvnr_calls;
++	unsigned int sharpness_calls;
++	struct cmd_apple_ch_mlvnr_mode_config_set last_mlvnr;
++	struct cmd_ch_sharpness_set last_sharpness;
++};
++
++static int isp_test_mlvnr_cmd_stub(struct apple_isp *isp, void *args,
++				   u32 insize, u32 outsize, int timeout)
++{
++	struct kunit *test = kunit_get_current_test();
++	struct isp_test_mlvnr_cap *cap = test->priv;
++	u64 opcode;
++
++	KUNIT_ASSERT_GE(test, insize, sizeof(opcode));
++	memcpy(&opcode, args, sizeof(opcode));
++
++	if (opcode == ((u64)CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET << 32)) {
++		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_mlvnr));
++		KUNIT_ASSERT_EQ(test, outsize, sizeof(cap->last_mlvnr));
++		memcpy(&cap->last_mlvnr, args, sizeof(cap->last_mlvnr));
++		cap->mlvnr_calls++;
++	} else if (opcode == ((u64)CISP_CMD_CH_SHARPNESS_SET << 32)) {
++		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_sharpness));
++		KUNIT_ASSERT_EQ(test, outsize, 0U);
++		memcpy(&cap->last_sharpness, args, sizeof(cap->last_sharpness));
++		cap->sharpness_calls++;
++	} else {
++		KUNIT_FAIL(test, "unexpected ISP opcode 0x%llx", opcode);
++	}
++	return 0;
++}
++
++static void isp_test_mlvnr_commands(struct kunit *test)
++{
++	struct apple_isp *isp = isp_test_capture_alloc(test);
++	struct isp_test_mlvnr_cap cap = {};
++
++	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_NV12;
++	isp->has_desk_view = true;
++	isp->desk_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	isp->frame_rate = 30;
++	isp->desk_frame_rate = 25;
++	isp->active_vbq = &isp->vbq;
++	test->priv = &cap;
++	kunit_activate_static_stub(test, isp_cmd_send, isp_test_mlvnr_cmd_stub);
++
++	/* Without ANE endpoint: neither MLVNR nor sharpness is sent. */
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 0U);
++	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 0U);
++
++	/* With ANE endpoint up on main NV12 stream: mode 2, 30 fps, sharpness 0xc0. */
++	isp->ane_set = true;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_fps, 30U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.ramp_frames, 0U);
++	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1U);
++	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength,
++			(u32)ISP_MLVNR_SHARPNESS);
++
++	/* Desk View stream passes desk_frame_rate (25 fps). */
++	isp->active_vbq = &isp->desk_vbq;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 25U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_fps, 25U);
++
++	/* High-fps (> 30) stream disables MLVNR (mode 0) and restores default sharpness. */
++	isp->active_vbq = &isp->vbq;
++	isp->frame_rate = 60;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0U);
++	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3U);
++	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength,
++			(u32)ISP_DEFAULT_SHARPNESS);
++	isp->frame_rate = 30;
++
++	/* P010 stream disables MLVNR (mode 0) and restores default sharpness. */
++	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_P010;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 4U);
++	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0U);
++	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4U);
++	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength,
++			(u32)ISP_DEFAULT_SHARPNESS);
++
++	/* After endpoint failure: skip MLVNR and restore default 0x80 sharpness. */
++	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_NV12;
++	isp->ane_untested = true;
++	isp_ane_stream_failed(isp);
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0), 0);
++	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 4U);
++	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 5U);
++	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength,
++			(u32)ISP_DEFAULT_SHARPNESS);
++}
++
+ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_call_crop),
+ 	KUNIT_CASE(isp_test_call_crop_bounds),
+@@ -1178,6 +1282,7 @@ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_fast_commands),
+ 	KUNIT_CASE(isp_test_desk_view_preset),
+ 	KUNIT_CASE(isp_test_desk_view_commands),
++	KUNIT_CASE(isp_test_mlvnr_commands),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-cam.c b/drivers/media/platform/apple/isp/isp-cam.c
+index 2a3f0a1ae..9c29c934a 100644
+--- a/drivers/media/platform/apple/isp/isp-cam.c
++++ b/drivers/media/platform/apple/isp/isp-cam.c
+@@ -2062,6 +2062,39 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
+ 							  fmt->strides[1]);
+ }
+ 
++#define ISP_MLVNR_SHARPNESS 0xc0
++#define ISP_DEFAULT_SHARPNESS 0x80
++
++/*
++ * With a working ANE endpoint, configure MLVNR in automatic mode (2) and
++ * increase edge sharpening to 0xc0 once sensor grain is removed. When the
++ * endpoint is unusable after a failure, restore default sharpening (0x80).
++ */
++static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
++{
++	u32 thresh, exit_gain, fps, ramp;
++	int err;
++
++	if (!isp_ane_mlvnr_usable(isp))
++		return isp_ane_is_failed(isp) ?
++			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
++	fps = isp_get_stream_frame_rate(isp);
++	if (isp_is_p010(isp) || fps > 30) {
++		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0, 0, 0, 0, 0);
++		if (err)
++			return err;
++		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
++	}
++	thresh = isp_ane_mlvnr_gain_thresh();
++	exit_gain = thresh >= 0x300 ? thresh - 0x300 : thresh;
++	ramp = thresh ? 30 : 0;
++	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, thresh,
++						     exit_gain, fps, ramp);
++	if (err)
++		return err;
++	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
++}
++
+ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ {
+ 	struct isp_format *fmt = isp_get_stream_format(isp);
+@@ -2185,11 +2218,6 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ 	if (err)
+ 		return err;
+ 
+-	/* ML noise reduction, only with a live neural engine endpoint */
+-	err = apple_isp_ane_stream_start(isp, ch);
+-	if (err)
+-		dev_warn(isp->dev, "ML noise reduction not enabled: %d\n", err);
+-
+ 	/* Most H17 firmware faults on this face-detection metering setup. */
+ 	if (!h17 || isp->hw->ae_fd_scene_metering) {
+ 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
+@@ -2258,6 +2286,10 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ 	if (err)
+ 		return err;
+ 
++	err = isp_ch_configure_mlvnr(isp, ch);
++	if (err)
++		return err;
++
+ 	if (h17)
+ 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
+ 
+@@ -2352,8 +2384,13 @@ int apple_isp_start_camera(struct apple_isp *isp)
+ 			return err;
+ 		}
+ 	}
+-	/* A warm firmware that ran Desk View is restarted for a main stream. */
+-	if (isp->fw_warm && isp->fw_desk_dirty && !isp_stream_is_desk(isp)) {
++	/*
++	 * Restart warm firmware if Desk View dirtied it before a main stream,
++	 * or if the runtime ane_mlvnr toggle changed since it booted.
++	 */
++	if (isp->fw_warm &&
++	    ((isp->fw_desk_dirty && !isp_stream_is_desk(isp)) ||
++	     isp_ane_warm_mismatch(isp))) {
+ 		cancel_delayed_work(&isp->fw_cool_work);
+ 		isp->fw_warm = false;
+ 		apple_isp_firmware_halt(isp);
+@@ -2400,16 +2437,25 @@ void apple_isp_stop_camera(struct apple_isp *isp)
+ 	 * late is stopped first.
+ 	 */
+ 	if (isp_ipc_resync(isp)) {
++		isp->fw_warm = false;
+ 		apple_isp_firmware_halt(isp);
+ 	} else if (READ_ONCE(fw_keep_ms) && !isp->hw->resident_fw &&
+ 		   isp->fw_state == ISP_FW_RUNNING && !isp->ipc_failed) {
+-		/* As for resident firmware: collect what the stream freed. */
++		/*
++		 * As for resident firmware: collect what the stream freed.
++		 * With an ANE peer attached, defer freeing released surfaces
++		 * until isp_collect_gc_surface() runs after isp_ane_detach(),
++		 * so async ANE peer_map requests during rapid STREAMOFF still
++		 * find them in gc_released.
++		 */
+ 		synchronize_irq(isp->irq);
+-		isp_free_released_surfaces(isp);
++		if (!READ_ONCE(isp->ane_attached))
++			isp_free_released_surfaces(isp);
+ 		isp->fw_warm = true;
+ 		schedule_delayed_work(&isp->fw_cool_work,
+ 				      msecs_to_jiffies(READ_ONCE(fw_keep_ms)));
+ 	} else {
++		isp->fw_warm = false;
+ 		apple_isp_firmware_shutdown(isp);
+ 	}
+ }
+@@ -2483,10 +2529,18 @@ int apple_isp_start_capture(struct apple_isp *isp)
+ 
+ void apple_isp_stop_capture(struct apple_isp *isp)
+ {
++	int err;
++
+ 	if (isp->ipc_failed || isp->fw_state != ISP_FW_RUNNING)
+ 		return;
+-	isp_cmd_ch_stop(isp, 0); // TODO channel mask
+-	isp_cmd_ch_buffer_return(isp, isp->current_ch);
++	err = isp_cmd_ch_stop(isp, 0); // TODO channel mask
++	if (err)
++		dev_warn(isp->dev, "ch_stop failed: %d\n", err);
++	if (!isp->ipc_failed) {
++		err = isp_cmd_ch_buffer_return(isp, isp->current_ch);
++		if (err)
++			dev_warn(isp->dev, "ch_buffer_return failed: %d\n", err);
++	}
+ 
+ 	/* ... until its buffers are back. */
+ 	apple_isp_wdt_stop(isp);
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.c b/drivers/media/platform/apple/isp/isp-cmd.c
+index e199f803f..abd2edea1 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.c
++++ b/drivers/media/platform/apple/isp/isp-cmd.c
+@@ -511,38 +511,49 @@ int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan)
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
+-int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, u64 rd, u32 rd_len, u64 wr,
+-			      u32 wr_len, u64 doorbell, u32 doorbell_sel)
++int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
++			      u64 write_ring, u32 ring_size, u64 doorbell,
++			      u32 doorbell_value)
+ {
+ 	struct cmd_ipc_endpoint_set2 args = {
+-		.opcode = CISP_OPCODE(CISP_CMD_IPC_ENDPOINT_SET2),
+-		.addr1 = rd,
+-		.size1 = rd_len,
+-		.addr2 = wr,
+-		.size2 = wr_len,
+-		.regs = doorbell,
+-		.unk2 = doorbell_sel,
++		.opcode = CISP_OPCODE(set ? CISP_CMD_IPC_ENDPOINT_SET2 :
++					    CISP_CMD_IPC_ENDPOINT_UNSET2),
++		.index = 0,
++		.read_ring = read_ring,
++		.read_size = ring_size,
++		.write_ring = write_ring,
++		.write_size = ring_size,
++		.doorbell = doorbell,
++		.doorbell_value = doorbell_value,
+ 	};
+-	return CISP_SEND_IN(isp, args);
+-}
+-
+-int isp_cmd_ipc_endpoint_unset2(struct apple_isp *isp)
+-{
+-	struct cmd_ipc_endpoint_unset2 args = {
+-		.opcode = CISP_OPCODE(CISP_CMD_IPC_ENDPOINT_UNSET2),
+-	};
+-	return CISP_SEND_IN(isp, args);
++	return CISP_SEND_INOUT(isp, args);
+ }
+ 
+ int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+-					   const u32 config[6])
++					   u32 mode, u32 enter_gain,
++					   u32 exit_gain, u32 fps,
++					   u32 ramp_frames)
+ {
+ 	struct cmd_apple_ch_mlvnr_mode_config_set args = {
+ 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET),
+ 		.chan = chan,
++		.mode = mode,
++		.enter_gain = enter_gain,
++		.exit_gain = exit_gain,
++		.enter_fps = fps,
++		.exit_fps = fps,
++		.ramp_frames = ramp_frames,
+ 	};
++	return CISP_SEND_INOUT(isp, args);
++}
+ 
+-	memcpy(args.config, config, sizeof(args.config));
++int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength)
++{
++	struct cmd_ch_sharpness_set args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_SHARPNESS_SET),
++		.chan = chan,
++		.strength = strength,
++	};
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.h b/drivers/media/platform/apple/isp/isp-cmd.h
+index bebd34491..8179290ac 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.h
++++ b/drivers/media/platform/apple/isp/isp-cmd.h
+@@ -307,24 +307,24 @@ struct cmd_fid_exit {
+ } __packed;
+ static_assert(sizeof(struct cmd_fid_exit) == 0x8);
+ 
++/*
++ * The ANE peer endpoint: the ring the ISP reads (the ANE writes it), the ring
++ * the ISP writes, both as ISP IOVAs, and the ANE's doorbell with the value
++ * that rings it. The ANE gets the same layout (IPC_ENDPOINT_SET2 0x002a).
++ * UNSET2 sends it again.
++ */
+ struct cmd_ipc_endpoint_set2 {
+ 	u64 opcode;
+-	u32 unk;
+-	u64 addr1;
+-	u32 size1;
+-	u64 addr2;
+-	u32 size2;
+-	u64 regs;
+-	u32 unk2;
++	u32 index;
++	u64 read_ring;
++	u32 read_size;
++	u64 write_ring;
++	u32 write_size;
++	u64 doorbell;
++	u32 doorbell_value;
+ } __packed;
+ static_assert(sizeof(struct cmd_ipc_endpoint_set2) == 0x30);
+ 
+-struct cmd_ipc_endpoint_unset2 {
+-	u64 opcode;
+-	u32 unk;
+-} __packed;
+-static_assert(sizeof(struct cmd_ipc_endpoint_unset2) == 0xc);
+-
+ /* Channel algorithm enable: CISP_CMD_CH_PROPERTY_WRITE with a 0x14-byte body */
+ struct cmd_ch_algorithm_enable {
+ 	u64 opcode;
+@@ -667,19 +667,45 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
+ 				 u32 height, u32 strides[3], u32 colorspace, u32 format);
+ int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
+ int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
+-int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, u64 rd, u32 rd_len, u64 wr,
+-			      u32 wr_len, u64 doorbell, u32 doorbell_sel);
+-int isp_cmd_ipc_endpoint_unset2(struct apple_isp *isp);
++int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
++			      u64 write_ring, u32 ring_size, u64 doorbell,
++			      u32 doorbell_value);
++
++/*
++ * MLVNR, the firmware's ML noise reduction on the ANE: mode 2 is automatic,
++ * entering at a total gain of enter_gain and at most enter_fps, leaving below
++ * exit_gain or above exit_fps, fading out over ramp_frames.
++ */
+ struct cmd_apple_ch_mlvnr_mode_config_set {
+ 	u64 opcode;
+ 	u32 chan;
+-	u32 config[6];
++	u32 mode;
++	u32 enter_gain;
++	u32 exit_gain;
++	u32 enter_fps;
++	u32 exit_fps;
++	u32 ramp_frames;
+ } __packed;
+ static_assert(sizeof(struct cmd_apple_ch_mlvnr_mode_config_set) == 0x24);
+ 
++/*
++ * Edge sharpening of the channel's output, 0x80 unless set. The word before
++ * the strength reads back as 0.
++ */
++struct cmd_ch_sharpness_set {
++	u64 opcode;
++	u32 chan;
++	u32 unk_0c;
++	u32 strength;
++} __packed;
++static_assert(sizeof(struct cmd_ch_sharpness_set) == 0x14);
++
+ int isp_cmd_ch_algorithm_enable(struct apple_isp *isp, u32 chan, u32 alg, u32 enable);
+ int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+-					   const u32 config[6]);
++					   u32 mode, u32 enter_gain,
++					   u32 exit_gain, u32 fps,
++					   u32 ramp_frames);
++int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength);
+ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+ 			   u32 mode, u32 enable_chroma);
+diff --git a/drivers/media/platform/apple/isp/isp-drv.c b/drivers/media/platform/apple/isp/isp-drv.c
+index a3e1b2f1e..4a110bd9c 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.c
++++ b/drivers/media/platform/apple/isp/isp-drv.c
+@@ -760,6 +760,37 @@ static void apple_isp_resume_work(struct work_struct *work)
+ 	apple_isp_video_resume(isp);
+ }
+ 
++/*
++ * Stop an active or warm-idling ISP holding an ANE peer endpoint at
++ * PM_SUSPEND_PREPARE with higher priority than the ANE PM notifier, so the
++ * ISP unsets and detaches the endpoint before the ANE powers off.
++ */
++static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
++			       void *unused)
++{
++	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
++
++	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE) {
++		cancel_work_sync(&isp->fw_prewarm_work);
++		if (READ_ONCE(isp->ane_attached)) {
++			apple_isp_video_suspend(isp);
++			cancel_delayed_work_sync(&isp->fw_cool_work);
++			apple_isp_fw_cool(isp);
++			if (READ_ONCE(isp->ane_attached)) {
++				mutex_lock(&isp->video_lock);
++				if (READ_ONCE(isp->ane_attached))
++					apple_isp_firmware_halt(isp);
++				mutex_unlock(&isp->video_lock);
++			}
++		}
++	} else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION) {
++		if (test_bit(ISP_STATE_SLEEPING, &isp->state) &&
++		    !READ_ONCE(isp->fw_sleep_stopped))
++			queue_work(system_freezable_wq, &isp->resume_work);
++	}
++	return NOTIFY_DONE;
++}
++
+ static int apple_isp_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -964,10 +995,6 @@ static int apple_isp_probe(struct platform_device *pdev)
+ 		goto detach_genpd;
+ 	}
+ 
+-	err = apple_isp_ane_init(isp);
+-	if (err)
+-		goto destroy_wq;
+-
+ 	err = apple_isp_init_iommu(isp);
+ 	if (err) {
+ 		dev_err(dev, "failed to init iommu: %d\n", err);
+@@ -1011,18 +1038,25 @@ static int apple_isp_probe(struct platform_device *pdev)
+ 		goto halt_firmware;
+ 	}
+ 
++	if (isp->hw->peer_doorbell) {
++		isp->pm_nb.notifier_call = apple_isp_pm_notify;
++		isp->pm_nb.priority = 1;
++		if (!register_pm_notifier(&isp->pm_nb))
++			isp->pm_nb_registered = true;
++	}
++
+ 	apple_isp_debugfs_init(isp);
+ 	return 0;
+ 
+ halt_firmware:
+ 	apple_isp_firmware_halt(isp);
+ free_surface:
++	isp_ane_put(isp);
+ 	pm_runtime_disable(dev);
+ 	apple_isp_free_firmware_surface(isp);
+ free_iommu:
+ 	apple_isp_free_iommu(isp);
+ destroy_wq:
+-	apple_isp_ane_exit(isp);
+ 	destroy_workqueue(isp->wq);
+ detach_genpd:
+ 	apple_isp_detach_genpd(isp);
+@@ -1038,6 +1072,8 @@ static void apple_isp_remove(struct platform_device *pdev)
+ 	struct apple_isp *isp = platform_get_drvdata(pdev);
+ 
+ 	debugfs_remove_recursive(isp->debugfs);
++	if (isp->pm_nb_registered)
++		unregister_pm_notifier(&isp->pm_nb);
+ 	cancel_work_sync(&isp->resume_work);
+ 	cancel_work_sync(&isp->fw_prewarm_work);
+ 	cancel_delayed_work_sync(&isp->fw_cool_work);
+@@ -1045,7 +1081,7 @@ static void apple_isp_remove(struct platform_device *pdev)
+ 	apple_isp_remove_video(isp);
+ 	/* Stop resident firmware before freeing what it may still use. */
+ 	apple_isp_firmware_halt(isp);
+-	apple_isp_ane_exit(isp);
++	isp_ane_put(isp);
+ 	apple_isp_free_video(isp);
+ 	pm_runtime_disable(isp->dev);
+ 	apple_isp_free_firmware_surface(isp);
+@@ -1361,18 +1397,10 @@ static const struct isp_mmio_window apple_isp_fw_mmio_t8132[] = {
+  * quiesced before the power-down, so the ISP is powered only while the
+  * camera is in use.
+  */
+-/*
+- * What macOS sends on T8132 at every stream start with the ISP<->ANE
+- * endpoint up: mode 2, two thresholds and the frame rates. In the same
+- * capture the ISP firmware rings the ANE at 0x501660000, selector 1
+- * (IPC_ENDPOINT_SET2); that is for the ANE driver to return, and how the
+- * ANE signals the ISP is not known, so ane_doorbell_known stays unset.
+- */
+-static const u32 isp_t8132_mlvnr_mode_config[6] = { 2, 0xe00, 0xb00, 30, 30, 30 };
+-
+ static const struct apple_isp_hw apple_isp_hw_t8132 = {
+ 	.gen = ISP_GEN_T6040,
+-	.mlvnr_mode_config = isp_t8132_mlvnr_mode_config,
++	.peer_doorbell = 0x48d668000,
++	.peer_doorbell_value = 0x10,
+ 	.fw_abi = ISP_FW_ABI_H17,
+ 	.pmu_base = 0x0,
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-drv.h b/drivers/media/platform/apple/isp/isp-drv.h
+index 95ac79e21..6025e68fc 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.h
++++ b/drivers/media/platform/apple/isp/isp-drv.h
+@@ -99,6 +99,8 @@ struct isp_surf {
+ 	dma_addr_t iova;
+ 	void *virt;
+ 	refcount_t refcount;
++	/* The ID the firmware got for a SHAREDMALLOC surface, 0 for none. */
++	u32 id;
+ 	bool gc;
+ 	bool submitted;
+ 	bool iova_reserved; /* @iova comes from &apple_isp.iovas */
+@@ -170,23 +172,16 @@ struct isp_preset {
+ 	u16 max_rate;
+ };
+ 
+-struct ane_isp_link;
++struct apple_ane;
+ 
+ struct apple_isp_hw {
+ 	enum isp_generation gen;
+ 	/*
+-	 * How the ANE firmware signals this ISP over the ML noise reduction
+-	 * endpoint; the endpoint stays off where it is not known.
++	 * The ISP doorbell the ANE rings for the ANE peer endpoint (see
++	 * isp-ane.c), and the value it writes; 0 without the endpoint.
+ 	 */
+-	bool ane_doorbell_known;
+-	u64 ane_isp_doorbell;
+-	u32 ane_isp_doorbell_sel;
+-	/*
+-	 * Per stream, ML noise reduction is configured with
+-	 * APPLE_CH_MLVNR_MODE_CONFIG_SET and these words rather than the
+-	 * algorithm enable.
+-	 */
+-	const u32 *mlvnr_mode_config;
++	u64 peer_doorbell;
++	u32 peer_doorbell_value;
+ 	enum isp_fw_abi fw_abi;
+ 	u64 pmu_base;
+ 
+@@ -423,10 +418,6 @@ struct apple_isp {
+ 	u32 platform_id;
+ 	u32 temporal_filter;
+ 
+-	/* ML noise reduction on the neural engine (isp-ane.c) */
+-	struct ane_isp_link *ane;
+-	struct isp_surf *ane_rings;
+-	char ane_afpp[64];
+ 	u32 cam_connections_scheme;
+ 	struct isp_preset *presets;
+ 	int num_presets;
+@@ -534,6 +525,9 @@ struct apple_isp {
+ 	bool fw_sleep_stopped;
+ 	/* restarts a stream that ran across that sleep, see apple_isp_resume() */
+ 	struct work_struct resume_work;
++	/* Detaches ANE peer before ANE PM notifier at PM_SUSPEND_PREPARE. */
++	struct notifier_block pm_nb;
++	bool pm_nb_registered;
+ 	/* fw_keep_ms: firmware left running after a stream, stopped later */
+ 	bool fw_warm;
+ 	bool fw_reused;
+@@ -578,7 +572,37 @@ struct apple_isp {
+ 	 */
+ 	struct list_head gc;
+ 	struct list_head gc_released;
+-	struct mutex gc_lock; /* protects @gc and @gc_released */
++	struct mutex gc_lock; /* protects @gc, @gc_released and @surf_id */
++	/* the last SHAREDMALLOC surface ID given to the firmware */
++	u32 surf_id;
++	/*
++	 * The ANE the firmware runs its networks on (isp-ane.c): its rings,
++	 * whether the ANE side is attached, and whether the firmware has the
++	 * endpoint.
++	 */
++	struct apple_ane *ane;
++	struct isp_surf *ane_rings[2];
++	/*
++	 * The ANE networks file (isp-ane.c), read once; no pages: not read yet.
++	 * ane_net_missing: its absence was reported.
++	 */
++	struct page **ane_net_pages;
++	unsigned int ane_net_npages;
++	struct sg_table ane_net_sgt;
++	size_t ane_net_size;
++	bool ane_net_missing;
++	phys_addr_t ane_doorbell;
++	u32 ane_doorbell_value;
++	bool ane_attached;
++	bool ane_set;
++	/*
++	 * ane_untested: the endpoint was set and no stream has started since.
++	 * ane_failed: a stream or firmware stop failed that way, so no endpoint
++	 * until reload or ane_reset_failed is written.
++	 */
++	bool ane_untested;
++	bool ane_failed;
++	int ane_failed_gen;
+ 	struct workqueue_struct *wq;
+ 
+ 	int num_ipc_chans;
+diff --git a/drivers/media/platform/apple/isp/isp-fw-test.c b/drivers/media/platform/apple/isp/isp-fw-test.c
+new file mode 100644
+index 000000000..3753031fc
+--- /dev/null
++++ b/drivers/media/platform/apple/isp/isp-fw-test.c
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for firmware shutdown safety, built into isp-fw.c.
++ */
++
++#include <kunit/device.h>
++#include <kunit/test.h>
++
++#define ISP_FW_TEST_QUIESCE	0x100
++#define ISP_FW_TEST_CONTROL	0x104
++#define ISP_FW_TEST_STATUS	0x108
++
++static void isp_test_shutdown_wfi_timeout_forces_hard_stop(struct kunit *test)
++{
++	static const struct apple_isp_hw hw = {
++		.coproc_quiesce = ISP_FW_TEST_QUIESCE,
++		.coproc_control = ISP_FW_TEST_CONTROL,
++		.coproc_status = ISP_FW_TEST_STATUS,
++		.macos_stop = true,
++	};
++	struct apple_isp *isp;
++	u8 *regs;
++	u32 *park;
++
++	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, isp);
++	isp->dev = kunit_device_register(test, "apple-isp-fw-test");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
++	isp->hw = &hw;
++
++	regs = kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, regs);
++	park = kunit_kzalloc(test, sizeof(*park), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, park);
++
++	isp->coproc = (__force void __iomem *)regs;
++	isp->core_park[0] = (__force void __iomem *)park;
++
++	/* WFI entered: macOS soft stop preserves control and fabric words. */
++	writel(0x10, isp->coproc + ISP_FW_TEST_CONTROL);
++	writel(ISP_COPROC_IN_WFI, isp->coproc + ISP_FW_TEST_STATUS);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_0_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_1_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_2_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_3_T8140);
++
++	isp_firmware_shutdown_stage1(isp);
++
++	KUNIT_EXPECT_TRUE(test, isp->macos_stopped);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_FW_TEST_CONTROL), 0x10U);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_0_T8140), 0xdeadbeefU);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_3_T8140), 0xdeadbeefU);
++
++	/* WFI timed out: force hard stop (control = 0 + fabric words zeroed). */
++	writel(0x10, isp->coproc + ISP_FW_TEST_CONTROL);
++	writel(0, isp->coproc + ISP_FW_TEST_STATUS);
++	writel(0, isp->coproc + ISP_FW_TEST_QUIESCE);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_0_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_1_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_2_T8140);
++	writel(0xdeadbeef, isp->coproc + ISP_COPROC_FABRIC_3_T8140);
++
++	isp_firmware_shutdown_stage1(isp);
++
++	KUNIT_EXPECT_FALSE(test, isp->macos_stopped);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_FW_TEST_CONTROL), 0U);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_0_T8140), 0U);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_1_T8140), 0U);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_2_T8140), 0U);
++	KUNIT_EXPECT_EQ(test, readl(isp->coproc + ISP_COPROC_FABRIC_3_T8140), 0U);
++}
++
++static struct kunit_case isp_fw_test_cases[] = {
++	KUNIT_CASE(isp_test_shutdown_wfi_timeout_forces_hard_stop),
++	{}
++};
++
++static struct kunit_suite isp_fw_test_suite = {
++	.name = "apple-isp-fw",
++	.test_cases = isp_fw_test_cases,
++};
++
++kunit_test_suite(isp_fw_test_suite);
+diff --git a/drivers/media/platform/apple/isp/isp-fw.c b/drivers/media/platform/apple/isp/isp-fw.c
+index fdda9de3c..b310eb3b2 100644
+--- a/drivers/media/platform/apple/isp/isp-fw.c
++++ b/drivers/media/platform/apple/isp/isp-fw.c
+@@ -595,12 +595,19 @@ static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
+ 	bool park;
+ 	u32 val;
+ 
+-	/* A coprocessor that powered down waits in WFI */
++	/*
++	 * A coprocessor that powered down waits in WFI. If it never enters
++	 * WFI, force a hard stop (coproc_control = 0 + fabric clear) instead
++	 * of dropping power domains under a live coprocessor.
++	 */
+ 	if (started &&
+ 	    readl_poll_timeout(isp->coproc + isp_coproc_status(isp), val,
+-			       val & ISP_COPROC_IN_WFI, 100, 200 * USEC_PER_MSEC))
+-		dev_warn(isp->dev, "coproc not in WFI before power-down (status 0x%x)\n",
++			       val & ISP_COPROC_IN_WFI, 100, 200 * USEC_PER_MSEC)) {
++		dev_warn(isp->dev,
++			 "coproc not in WFI before power-down (status 0x%x); forcing hard stop\n",
+ 			 val);
++		macos = false;
++	}
+ 
+ 	if (!macos)
+ 		isp_coproc_write32(isp, isp_coproc_control(isp), 0x0);
+@@ -1266,6 +1273,8 @@ static int isp_start_command_processor(struct apple_isp *isp)
+ 	if (err)
+ 		return err;
+ 
++	isp_ane_attach(isp);
++
+ 	/* Now we can access CISP_CMD_CH_* commands */
+ 
+ 	return 0;
+@@ -1294,6 +1303,12 @@ static void isp_collect_gc_surface(struct apple_isp *isp)
+  */
+ static void isp_firmware_stop(struct apple_isp *isp)
+ {
++	/*
++	 * The ANE lets go of the endpoint while the ISP is still powered, as
++	 * on macOS: the ANE firmware may ring the ISP's doorbell until then,
++	 * and an access to the powered-down block hangs the fabric.
++	 */
++	isp_ane_detach(isp);
+ 	isp_firmware_shutdown_stage1(isp);
+ 
+ 	isp_firmware_shutdown_stage3(isp);
+@@ -1358,12 +1373,16 @@ static void isp_firmware_shutdown(struct apple_isp *isp)
+ {
+ 	flush_workqueue(isp->wq);
+ 
++	isp_ane_unset(isp);
++
+ 	/*
+ 	 * Stop the coprocessor before releasing any memory the firmware
+ 	 * uses, also when it did not acknowledge the stop request.
+ 	 */
+-	if (isp_stop_command_processor(isp))
++	if (isp_stop_command_processor(isp)) {
+ 		dev_warn(isp->dev, "firmware did not stop, stopping the coprocessor\n");
++		isp_ane_firmware_failed(isp);
++	}
+ 	isp_disable_irq(isp);
+ 	isp_firmware_stop(isp);
+ }
+@@ -1443,9 +1462,6 @@ int apple_isp_firmware_boot(struct apple_isp *isp)
+ 
+ 	isp->fw_state = ISP_FW_RUNNING;
+ 
+-	/* Optional: ML noise reduction needs the neural engine endpoint */
+-	apple_isp_ane_start(isp);
+-
+ 	return 0;
+ }
+ 
+@@ -1477,10 +1493,13 @@ void apple_isp_firmware_halt(struct apple_isp *isp)
+ 	if (isp->fw_state != ISP_FW_RUNNING)
+ 		return;
+ 
+-	apple_isp_ane_stop(isp);
+ 	isp_firmware_shutdown(isp);
+ 	pm_runtime_put_sync(isp->dev);
+ 	isp->ipc_stale = NULL;
+ 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
+ 				ISP_FW_DEAD : ISP_FW_OFF;
+ }
++
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
++#include "isp-fw-test.c"
++#endif
+diff --git a/drivers/media/platform/apple/isp/isp-iommu.c b/drivers/media/platform/apple/isp/isp-iommu.c
+index 12dbf6d47..756eef467 100644
+--- a/drivers/media/platform/apple/isp/isp-iommu.c
++++ b/drivers/media/platform/apple/isp/isp-iommu.c
+@@ -269,6 +269,10 @@ void isp_free_released_surfaces(struct apple_isp *isp)
+ 
+ 	mutex_lock(&isp->gc_lock);
+ 	list_splice_init(&isp->gc_released, &released);
++	/* A surface the ANE still maps stays until it lets go (isp-ane.c). */
++	list_for_each_entry_safe(surf, tmp, &released, head)
++		if (refcount_read(&surf->refcount) > 1)
++			list_move_tail(&surf->head, &isp->gc_released);
+ 	mutex_unlock(&isp->gc_lock);
+ 
+ 	list_for_each_entry_safe(surf, tmp, &released, head) {
+diff --git a/drivers/media/platform/apple/isp/isp-ipc-test.c b/drivers/media/platform/apple/isp/isp-ipc-test.c
+index d7ca45605..3b5ba17e8 100644
+--- a/drivers/media/platform/apple/isp/isp-ipc-test.c
++++ b/drivers/media/platform/apple/isp/isp-ipc-test.c
+@@ -256,6 +256,38 @@ static void isp_test_timeout_no_answer(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, chan->cursor, 0);
+ }
+ 
++/* On NV12 with ANE attached, an IPC timeout must mark the channel stale. */
++static void isp_test_nv12_ane_timeout_marks_stale(struct kunit *test)
++{
++	struct isp_sm_test *t = isp_sm_test_alloc(test);
++	struct isp_message *slots = isp_test_command_ring(test, t);
++	struct isp_channel *chan = t->chan;
++
++	isp_get_current_format(t->isp)->pixelformat = V4L2_PIX_FMT_NV12;
++
++	/* Without ANE attached, NV12 timeout leaves ipc_stale untouched. */
++	WRITE_ONCE(t->isp->ane_attached, false);
++	KUNIT_EXPECT_EQ(test, ipc_chan_send(t->isp, chan, 1), -ETIME);
++	KUNIT_EXPECT_NULL(test, t->isp->ipc_stale);
++	KUNIT_EXPECT_FALSE(test, t->isp->ipc_failed);
++
++	/* With ANE attached, NV12 timeout sets ipc_stale and resyncs or fails. */
++	WRITE_ONCE(t->isp->ane_attached, true);
++	KUNIT_EXPECT_EQ(test, ipc_chan_send(t->isp, chan, 1), -ETIME);
++	KUNIT_EXPECT_PTR_EQ(test, t->isp->ipc_stale, chan);
++	slots[0].arg0 |= ISP_IPC_FLAG_ACK;
++	KUNIT_EXPECT_EQ(test, isp_ipc_resync(t->isp), 0);
++	KUNIT_EXPECT_NULL(test, t->isp->ipc_stale);
++	KUNIT_EXPECT_EQ(test, chan->cursor, 1);
++
++	/* Unanswered timeout marks ipc_failed so firmware is halted, not kept warm. */
++	KUNIT_EXPECT_EQ(test, ipc_chan_send(t->isp, chan, 1), -ETIME);
++	KUNIT_EXPECT_PTR_EQ(test, t->isp->ipc_stale, chan);
++	KUNIT_EXPECT_EQ(test, isp_ipc_resync(t->isp), -EIO);
++	KUNIT_EXPECT_TRUE(test, t->isp->ipc_failed);
++	KUNIT_EXPECT_NULL(test, t->isp->ipc_stale);
++}
++
+ static void isp_test_message_payload_copy(struct kunit *test)
+ {
+ 	struct isp_sm_test *t = isp_sm_test_alloc(test);
+@@ -276,6 +308,7 @@ static struct kunit_case isp_ipc_test_cases[] = {
+ 	KUNIT_CASE(isp_test_late_ack_keeps_cursor),
+ 	KUNIT_CASE(isp_test_timeout_late_answer),
+ 	KUNIT_CASE(isp_test_timeout_no_answer),
++	KUNIT_CASE(isp_test_nv12_ane_timeout_marks_stale),
+ 	KUNIT_CASE(isp_test_command_ring_wrap),
+ 	KUNIT_CASE(isp_test_sm_free_releases),
+ 	KUNIT_CASE(isp_test_sm_free_alias),
+diff --git a/drivers/media/platform/apple/isp/isp-ipc.c b/drivers/media/platform/apple/isp/isp-ipc.c
+index 7b4dddf89..a200206e0 100644
+--- a/drivers/media/platform/apple/isp/isp-ipc.c
++++ b/drivers/media/platform/apple/isp/isp-ipc.c
+@@ -265,12 +265,12 @@ int ipc_chan_send(struct apple_isp *isp, struct isp_channel *chan,
+ 	t = wait_event_timeout(isp->wait, chan_tx_done(isp, chan), timeout);
+ 	if (t == 0) {
+ 		/* Resolved before the next request, see isp_ipc_resync(). */
+-		if (isp_is_p010(isp))
++		if (isp_is_p010(isp) || READ_ONCE(isp->ane_attached))
+ 			isp->ipc_stale = chan;
+ 		dev_err(isp->dev,
+-			"%s: timed out on request [0x%llx, 0x%llx, 0x%llx]\n",
+-			chan->name, chan->req.arg0, chan->req.arg1,
+-			chan->req.arg2);
++			"%s: timed out after %u ms on request [0x%llx, 0x%llx, 0x%llx]\n",
++			chan->name, jiffies_to_msecs(timeout), chan->req.arg0,
++			chan->req.arg1, chan->req.arg2);
+ 		return -ETIME;
+ 	}
+ 
+@@ -357,9 +357,20 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
+ 		}
+ 		surf->type = req->arg2;
+ 
++		/*
++		 * macOS gives each surface an ID here. The firmware names
++		 * surfaces to the ANE by it (isp-ane.c), so only firmware with
++		 * an ANE endpoint gets one.
++		 */
++		if (isp->hw->peer_doorbell) {
++			mutex_lock(&isp->gc_lock);
++			surf->id = ++isp->surf_id ?: ++isp->surf_id;
++			mutex_unlock(&isp->gc_lock);
++		}
++
+ 		rsp->arg0 = surf->iova | ISP_IPC_FLAG_ACK;
+ 		rsp->arg1 = 0x0;
+-		rsp->arg2 = 0x0; /* macOS uses this to index surfaces */
++		rsp->arg2 = surf->id;
+ 
+ 		switch (surf->type) {
+ 		case 0x4c4f47: /* "LOG" */
+diff --git a/drivers/media/platform/apple/isp/isp-v4l2.c b/drivers/media/platform/apple/isp/isp-v4l2.c
+index 81d78ca9f..2bb54ca80 100644
+--- a/drivers/media/platform/apple/isp/isp-v4l2.c
++++ b/drivers/media/platform/apple/isp/isp-v4l2.c
+@@ -14,6 +14,7 @@
+ #include <media/v4l2-mc.h>
+ #include <media/videobuf2-dma-sg.h>
+ 
++#include "isp-ane.h"
+ #include "isp-cam.h"
+ #include "isp-cmd.h"
+ #include "isp-iommu.h"
+@@ -634,6 +635,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
+ 	err = apple_isp_start_camera(isp);
+ 	if (err) {
+ 		dev_err(isp->dev, "failed to start camera: %d\n", err);
++		isp_ane_stream_failed(isp);
+ 		return err;
+ 	}
+ 
+@@ -655,12 +657,14 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
+ 	err = isp_submit_buffers(isp, true);
+ 	if (err) {
+ 		dev_err(isp->dev, "failed to send initial batch: %d\n", err);
++		isp_ane_stream_failed(isp);
+ 		goto stop_camera;
+ 	}
+ 
+ 	err = apple_isp_start_capture(isp);
+ 	if (err) {
+ 		dev_err(isp->dev, "failed to start capture: %d\n", err);
++		isp_ane_stream_failed(isp);
+ 		goto stop_camera;
+ 	}
+ 
+@@ -669,12 +673,14 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
+ 		if (err) {
+ 			dev_err(isp->dev, "failed to send the capture batch: %d\n",
+ 				err);
++			isp_ane_stream_failed(isp);
+ 			apple_isp_stop_capture(isp);
+ 			goto stop_camera;
+ 		}
+ 	}
+ 
+ 	set_bit(ISP_STATE_STREAMING, &isp->state);
++	isp_ane_stream_started(isp);
+ 
+ 	return 0;
+ 
+diff --git a/include/linux/soc/apple/ane-isp.h b/include/linux/soc/apple/ane-isp.h
+deleted file mode 100644
+index ac177395a..000000000
+--- a/include/linux/soc/apple/ane-isp.h
++++ /dev/null
+@@ -1,62 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+-/*
+- * Link between the Apple ISP and the platform neural engine (ANE).
+- *
+- * The ISP runs its ML video noise reduction on the ANE. The ANE driver
+- * loads the network package (ispane.afpp) into the ANE and both firmwares
+- * talk over a pair of rings the ISP driver allocates. This header is the
+- * in-kernel interface between the two drivers.
+- */
+-#ifndef _LINUX_SOC_APPLE_ANE_ISP_H
+-#define _LINUX_SOC_APPLE_ANE_ISP_H
+-
+-#include <linux/err.h>
+-#include <linux/types.h>
+-
+-struct device;
+-struct device_node;
+-struct sg_table;
+-struct ane_isp_link;
+-
+-/**
+- * struct ane_isp_endpoint - one ISP<->ANE endpoint
+- * @rings: the read and write ring, @ring_len bytes each, read ring first.
+- *	   Allocated and mapped by the ISP driver; the ANE driver maps the
+- *	   same pages into the ANE DART.
+- * @ring_len: bytes per ring (0x4000 on H16)
+- * @isp_doorbell: in, how the ANE firmware signals the ISP firmware
+- * @isp_doorbell_sel: in, selector for @isp_doorbell
+- * @ane_doorbell: out, how the ISP firmware signals the ANE firmware
+- * @ane_doorbell_sel: out, selector for @ane_doorbell
+- */
+-struct ane_isp_endpoint {
+-	struct sg_table *rings;
+-	u32 ring_len;
+-	u64 isp_doorbell;
+-	u32 isp_doorbell_sel;
+-	u64 ane_doorbell;
+-	u32 ane_doorbell_sel;
+-};
+-
+-#if IS_REACHABLE(CONFIG_DRM_ACCEL_ANE) && IS_ENABLED(CONFIG_DRM_ACCEL_ANE_ISP_LINK)
+-struct ane_isp_link *ane_isp_link_get(struct device *isp_dev, struct device_node *ane_np);
+-void ane_isp_link_put(struct ane_isp_link *link);
+-int ane_isp_endpoint_enable(struct ane_isp_link *link, const char *afpp,
+-			    struct ane_isp_endpoint *ep);
+-void ane_isp_endpoint_disable(struct ane_isp_link *link);
+-#else
+-static inline struct ane_isp_link *ane_isp_link_get(struct device *isp_dev,
+-						    struct device_node *ane_np)
+-{
+-	return ERR_PTR(-ENODEV);
+-}
+-static inline void ane_isp_link_put(struct ane_isp_link *link) {}
+-static inline int ane_isp_endpoint_enable(struct ane_isp_link *link, const char *afpp,
+-					  struct ane_isp_endpoint *ep)
+-{
+-	return -ENODEV;
+-}
+-static inline void ane_isp_endpoint_disable(struct ane_isp_link *link) {}
+-#endif
+-
+-#endif
+-- 
+2.55.0
+

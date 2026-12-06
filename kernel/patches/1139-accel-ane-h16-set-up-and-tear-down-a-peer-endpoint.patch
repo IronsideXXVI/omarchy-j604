@@ -1,0 +1,1346 @@
+From ff527f580d468b4d2d34601693bf6b2fcb43d84d Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 5 Dec 2026 18:22:04 -0600
+Subject: [PATCH 52/54] accel/ane: h16: set up and tear down a peer endpoint
+
+Add the H16 firmware commands and session entry points needed for a peer
+coprocessor endpoint (ISP MLVNR):
+
+  MCACHE_SIZE_GET (0x0026)   query requested mcache size
+  MCACHE_DSID_SET (0x002e)   set prefetch and spill DSIDs
+  LOAD/UNLOAD_AFPP (0x205/6) load/unload peer network package
+  IPC_ENDPOINT_SET2/UNSET2   configure/release peer rings (0x2a/0x2b)
+
+Keep dynamic power gating off while a peer endpoint is active, mark
+transport->peer_active and invalidate BAR context on peer attach, detach,
+and restart so concurrent host EXECUTE requests always take the queued
+path while the peer can interleave frames, add ane_h16_session_service(),
+ane_h16_session_can_service(), and ane_h16_session_peer_irq_account() to
+drain SHAREDMALLOC surface requests, IO_T2H host and peer reports (retiring
+matching host completions cleanly without quarantining while mapping
+terminal host failures to -EIO), and TERMINAL log traffic safely outside
+host EXECUTE waits while tripping a circuit breaker after 8 consecutive
+empty level-triggered IRQs, settle SHAREDMALLOC after UNLOAD_AFPP so EXPP
+buffers are retired cleanly, and wake ane_h16_session_enter() waiters when
+ane_h16_session_park() transitions an asleep session to parked.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/accel/ane/ane_fw_protocol_test.c |   6 +
+ drivers/accel/ane/ane_h16_program.c      | 346 +++++++++++-
+ drivers/accel/ane/ane_h16_program.h      |  67 +++
+ drivers/accel/ane/ane_h16_program_test.c | 667 ++++++++++++++++++++++-
+ drivers/accel/ane/ane_h16_protocol.h     |  15 +
+ 5 files changed, 1080 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/accel/ane/ane_fw_protocol_test.c b/drivers/accel/ane/ane_fw_protocol_test.c
+index fb98428f3..688c0b9b0 100644
+--- a/drivers/accel/ane/ane_fw_protocol_test.c
++++ b/drivers/accel/ane/ane_fw_protocol_test.c
+@@ -16,6 +16,12 @@ static void ane_h16_id_table_test(struct kunit *test)
+ 		{ 0x20c, 0xca8, 0xcd8, 0x18, 7, false },
+ 		{ 0x2d, 0xc, 0xc, 1, 7, false },
+ 		{ 0x300, 0x60, 0x60, 1, 6, true },
++		{ 0x26, 0xc, 0xc, 1, 1, false },
++		{ 0x2a, 0x30, 0x30, 1, 1, false },
++		{ 0x2b, 0x30, 0x30, 1, 1, false },
++		{ 0x2e, 0x20, 0x20, 1, 1, false },
++		{ 0x205, 0x38, 0x38, 1, 1, false },
++		{ 0x206, 0x38, 0x38, 1, 1, false },
+ 	};
+ 	u8 *command = kunit_kzalloc(test, 0xcd8, GFP_KERNEL);
+ 	unsigned int i;
+diff --git a/drivers/accel/ane/ane_h16_program.c b/drivers/accel/ane/ane_h16_program.c
+index c625a7589..c6c082b6c 100644
+--- a/drivers/accel/ane/ane_h16_program.c
++++ b/drivers/accel/ane/ane_h16_program.c
+@@ -260,6 +260,84 @@ int ane_h16_gate_encode(void *command, size_t length, u32 value)
+ }
+ EXPORT_SYMBOL_GPL(ane_h16_gate_encode);
+ 
++/* MCACHE_SIZE_GET: the firmware answers with the mcache size it wants at +0x08. */
++int ane_h16_mcache_encode(void *command, size_t length)
++{
++	if (!command || length != ANE_H16_MCACHE_SIZE)
++		return -EINVAL;
++	memset(command, 0, length);
++	return ane_h16_command_prepare(command, length, ANE_H16_MCACHE_SIZE_GET, ANE_FW_IO);
++}
++EXPORT_SYMBOL_GPL(ane_h16_mcache_encode);
++
++/*
++ * LOAD_AFPP and UNLOAD_AFPP: the peer's network file as one buffer, its
++ * DVA and size, behind two words that macOS sets to 1 (a descriptor and a
++ * valid flag). UNLOAD names the same buffer.
++ */
++int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size)
++{
++	u8 *p = command;
++
++	if (!p || length != ANE_H16_AFPP_SIZE || !dva || !size)
++		return -EINVAL;
++	memset(p, 0, length);
++	put_unaligned_le32(1, p + 0x08);
++	put_unaligned_le32(1, p + 0x18);
++	put_unaligned_le64(dva, p + 0x20);
++	put_unaligned_le64(size, p + 0x28);
++	return ane_h16_command_prepare(p, length, load ? ANE_H16_LOAD_AFPP : ANE_H16_UNLOAD_AFPP,
++				       ANE_FW_IO);
++}
++EXPORT_SYMBOL_GPL(ane_h16_afpp_encode);
++
++/*
++ * MCACHE_DSID_SET: a count, then (kind, DSID) pairs, kind 3 the networks'
++ * prefetch and kind 4 their intermediate spill. macOS sends it after
++ * MCACHE_SIZE_GET with prefetch 0 and the spill DSID it granted the size to.
++ */
++int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill)
++{
++	u8 *p = command;
++
++	if (!p || length != ANE_H16_DSID_SET_SIZE)
++		return -EINVAL;
++	memset(p, 0, length);
++	put_unaligned_le32(2, p + 0x08);
++	put_unaligned_le32(3, p + 0x10);
++	put_unaligned_le32(prefetch, p + 0x14);
++	put_unaligned_le32(4, p + 0x18);
++	put_unaligned_le32(spill, p + 0x1c);
++	return ane_h16_command_prepare(p, length, ANE_H16_MCACHE_DSID_SET, ANE_FW_IO);
++}
++EXPORT_SYMBOL_GPL(ane_h16_dsid_set_encode);
++
++/*
++ * IPC_ENDPOINT_SET2 and UNSET2 carry the same packed body: the endpoint
++ * index, the ring the engine reads (the peer writes it) and the ring the
++ * engine writes (DVA, then length), and the peer's doorbell with its value.
++ * The two u64 at +0x0c and +0x24 are only 4-byte aligned.
++ */
++int ane_h16_endpoint_encode(void *command, size_t length, bool set,
++			    const struct ane_h16_endpoint *e)
++{
++	u8 *p = command;
++
++	if (!p || !e || length != ANE_H16_ENDPOINT_SIZE)
++		return -EINVAL;
++	memset(p, 0, length);
++	put_unaligned_le32(e->index, p + 0x08);
++	put_unaligned_le64(e->rx_dva, p + 0x0c);
++	put_unaligned_le32(e->rx_size, p + 0x14);
++	put_unaligned_le64(e->tx_dva, p + 0x18);
++	put_unaligned_le32(e->tx_size, p + 0x20);
++	put_unaligned_le64(e->doorbell, p + 0x24);
++	put_unaligned_le32(e->doorbell_value, p + 0x2c);
++	return ane_h16_command_prepare(p, length, set ? ANE_H16_IPC_ENDPOINT_SET2 :
++				       ANE_H16_IPC_ENDPOINT_UNSET2, ANE_FW_IO);
++}
++EXPORT_SYMBOL_GPL(ane_h16_endpoint_encode);
++
+ /*
+  * Short commands (0x002d, TERMINATE, UNLOAD) have no recorded reply body, so
+  * only the transport reply shape is a predicate: same length and command,
+@@ -540,7 +618,7 @@ static int h16_fail(struct ane_h16_session *s, int error)
+ 	if (!s->error)
+ 		s->error = error;
+ 	if (!s->quarantined) {
+-		s->quarantined = true;
++		WRITE_ONCE(s->quarantined, true);
+ 		ane_h16_pending_fail_all(&s->pending, s->error);
+ 		wake_up_all(&s->wake);
+ 		s->ops->log(s->ctx, "program quarantine", (u64)-s->error, 0);
+@@ -929,7 +1007,7 @@ static int h16_gate_release(struct ane_h16_session *s)
+ 	size_t mark = ane_fw_transport_mark(s->transport);
+ 	int ret;
+ 
+-	if (!s->gate_held)
++	if (!s->gate_held || s->peer)
+ 		return 0;
+ 	s->gate_held = false;
+ 	if (s->quarantined)
+@@ -967,6 +1045,254 @@ static void h16_gate_work(struct work_struct *work)
+ 	mutex_unlock(s->lock);
+ }
+ 
++static unsigned int h16_dump_fwlog(struct ane_h16_session *s);
++
++static void h16_pool_release(struct ane_h16_session *s, size_t mark)
++{
++	if (!s->running) {
++		int err = ane_fw_transport_release(s->transport, mark);
++
++		if (err)
++			h16_fail(s, err);
++	}
++}
++
++/*
++ * Send one command that the firmware answers in place, with a reply of the
++ * same length. As for every command, a refusal (nonzero status) fails the
++ * transport, and the session quarantines for the backend to recover.
++ */
++static int h16_call(struct ane_h16_session *s, void *command, size_t length,
++		    const u8 **reply)
++{
++	u16 id = get_unaligned_le16((u8 *)command + 4);
++	int ret = h16_send(s, ANE_FW_IO, command, length, reply);
++
++	if (!ret)
++		ret = h16_reply_header(*reply, length, length, id);
++	if (!ret)
++		return 0;
++	/* The firmware's own account, before recovery boots it again. */
++	s->ops->log(s->ctx, "command failed", id, (u64)-ret);
++	h16_dump_fwlog(s);
++	return h16_fail(s, ret);
++}
++
++/*
++ * Give the firmware a peer's endpoint, as macOS does when the camera starts:
++ * the mcache size first (returned in mcache_size), then MCACHE_DSID_SET,
++ * LOAD_AFPP, and IPC_ENDPOINT_SET2. Gating goes off and stays off until the
++ * endpoint is unset, since the peer submits work on its own. Caller holds the
++ * session lock with the engine up.
++ */
++int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
++			     u32 *mcache_size)
++{
++	size_t mark = ane_fw_transport_mark(s->transport);
++	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
++	u8 command[ANE_H16_AFPP_SIZE];
++	const u8 *reply;
++	int ret;
++
++	if (s->quarantined)
++		return s->error ?: -EIO;
++	if (s->asleep || s->parked)
++		return -EAGAIN;
++	if (s->peer)
++		return -EBUSY;
++	if (!s->gate_held) {
++		ret = h16_gate(s, 0);
++		if (ret) {
++			s->ops->log(s->ctx, "peer gate failed", (u64)-ret, 0);
++			return h16_fail(s, ret);
++		}
++		s->gate_held = true;
++	}
++	ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
++	if (!ret)
++		ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
++	if (!ret)
++		*mcache_size = get_unaligned_le32(reply + 8);
++	if (!ret)
++		s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
++	if (!ret && e->spill_dsid)
++		ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, e->spill_dsid);
++	if (!ret && e->spill_dsid)
++		ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
++	/* The networks go first: the firmware takes none once the endpoint is set. */
++	if (!ret && e->afpp_size)
++		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, true, e->afpp_dva,
++					  e->afpp_size);
++	if (!ret && e->afpp_size)
++		ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
++	if (!ret)
++		ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, true, e);
++	if (!ret)
++		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
++	if (!s->quarantined)
++		h16_pool_release(s, mark);
++	if (ret) {
++		if (!s->running && !s->gate_hold_ns)
++			h16_gate_release(s);
++		return ret;
++	}
++	s->peer = true;
++	s->peer_empty_irqs = 0;
++	s->executed = 0;
++	s->transport->peer_active = true;
++	s->transport->bar_known = false;
++	s->ops->log(s->ctx, "peer endpoint set", e->index, *mcache_size);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ane_h16_session_peer_set);
++
++/*
++ * IPC_ENDPOINT_UNSET2, then serve what the firmware sends right after (it
++ * asks to unmap the peer's surfaces). Gating goes back on when idle.
++ */
++int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e)
++{
++	size_t mark = ane_fw_transport_mark(s->transport);
++	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
++	u8 command[ANE_H16_AFPP_SIZE];
++	const u8 *reply;
++	int ret;
++
++	if (!s->peer)
++		return 0;
++	s->peer = false;
++	s->peer_empty_irqs = 0;
++	s->executed = 0;
++	s->transport->peer_active = false;
++	s->transport->bar_known = false;
++	if (s->quarantined)
++		return s->error ?: -EIO;
++	/* The firmware is suspended or off: it lost the endpoint with it. */
++	if (s->asleep || s->parked)
++		return 0;
++	ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, false, e);
++	if (!ret)
++		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
++	if (!s->quarantined)
++		h16_pool_release(s, mark);
++	if (!ret) {
++		ret = ane_fw_transport_settle(s->transport, s->settle_ns,
++					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
++		ret = ret < 0 ? h16_fail(s, ret) : 0;
++	}
++	/* The networks go after the endpoint, as macOS unloads them. */
++	if (!ret && e->afpp_size) {
++		mark = ane_fw_transport_mark(s->transport);
++		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, false, e->afpp_dva,
++					  e->afpp_size);
++		if (!ret)
++			ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
++		if (!s->quarantined)
++			h16_pool_release(s, mark);
++		/* Drain any EXPP SHAREDMALLOC FREE replies posted after UNLOAD_AFPP. */
++		if (!ret) {
++			ret = ane_fw_transport_settle(s->transport, s->settle_ns,
++						      max(s->settle_ns,
++							  ANE_H16_SETTLE_LIMIT_NS));
++			ret = ret < 0 ? h16_fail(s, ret) : 0;
++		}
++	}
++	if (!s->running && !s->gate_hold_ns && !s->quarantined)
++		h16_gate_release(s);
++	else if (s->gate_held && !s->running && s->lock)
++		mod_delayed_work(system_dfl_wq, &s->gate_work,
++				 nsecs_to_jiffies(s->gate_hold_ns));
++	s->ops->log(s->ctx, "peer endpoint unset", e->index, (u64)-ret);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ane_h16_session_peer_unset);
++
++static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
++
++/*
++ * Serve the firmware outside any request. With a peer endpoint set it asks
++ * the host to map the peer's surfaces (SHAREDMALLOC) and posts reports on
++ * IO_T2H while nothing waits; an unread report holds one of its command
++ * slots, and with all of them held it asserts ("out of command cache").
++ * Reports go to a waiting request as in h16_wait_report(); the others are
++ * taken and dropped. Caller holds the session lock.
++ */
++int ane_h16_session_service(struct ane_h16_session *s, u32 *pending_out,
++			    bool *serviced_out)
++{
++	struct ane_fw_transport *t = s->transport;
++	u8 report[ANE_H16_REPORT_MAX];
++	u64 term_before = t->terminal_messages;
++	bool serviced = false;
++	u32 pending = 0;
++	size_t size;
++	int ret;
++
++	if (pending_out)
++		*pending_out = 0;
++	if (serviced_out)
++		*serviced_out = false;
++	if (!ane_h16_session_can_service(s))
++		return 0;
++	if (t->ops->stopped && t->ops->stopped(t->ctx))
++		return h16_fail(s, ane_fw_transport_fail(t, -ESHUTDOWN));
++	ret = ane_fw_transport_irq(t, &pending);
++	if (pending_out)
++		*pending_out = pending;
++	if (pending)
++		serviced = true;
++	while (!ret) {
++		ret = ane_fw_transport_shared(t);
++		if (!ret)
++			serviced = true;
++	}
++	if (ret == -EAGAIN)
++		ret = 0;
++	while (!ret) {
++		ret = ane_fw_transport_consume(t, report, sizeof(report), &size);
++		if (ret)
++			break;
++		serviced = true;
++		ret = h16_report(s, report, size);
++		if (ret == -ENOENT || ret == -ENOMSG) {
++			s->peer_reports++;
++			ret = 0;
++		} else if (ret == ANE_H16_EVENT_COMPLETE) {
++			wake_up_all(&s->wake);
++			ret = 0;
++		} else if (ret == ANE_H16_EVENT_FAILED) {
++			ret = s->pending.error ?: -EIO;
++		}
++	}
++	if (ret == -EAGAIN)
++		ret = ane_fw_transport_terminal(t);
++	if (t->terminal_messages != term_before)
++		serviced = true;
++	if (serviced_out)
++		*serviced_out = serviced;
++	return ret ? h16_fail(s, ret) : 0;
++}
++EXPORT_SYMBOL_GPL(ane_h16_session_service);
++
++/*
++ * Account for one peer channel IRQ wakeup. Any serviced channel bit, ring
++ * entry, or mailbox message resets the streak; ANE_H16_PEER_EMPTY_IRQ_LIMIT
++ * consecutive empty IRQs quarantine the session so the backend leaves the
++ * level-triggered IRQ masked instead of live-locking. Caller holds the
++ * session lock.
++ */
++int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced)
++{
++	if (serviced) {
++		s->peer_empty_irqs = 0;
++		return 0;
++	}
++	if (++s->peer_empty_irqs < ANE_H16_PEER_EMPTY_IRQ_LIMIT)
++		return 0;
++	return h16_fail(s, -EIO);
++}
++EXPORT_SYMBOL_GPL(ane_h16_session_peer_irq_account);
++
+ /*
+  * One firmware log record: a 2-byte header, then NUL-terminated text in the
+  * rest of the 0x80 bytes. Copies the printable text (other bytes become '.')
+@@ -1281,7 +1607,7 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
+ 	 * request carries every descriptor-declared custom BAR, including both
+ 	 * mixed-descriptor mcache streams, on the queued and direct paths.
+ 	 */
+-	if (s->running > 1 || s->executed != p->generation)
++	if (s->running > 1 || s->peer || s->executed != p->generation)
+ 		call.flags = ANE_H16_EXECUTE_FLAG_QUEUED;
+ 	s->executed = p->generation;
+ 	call.bars = p->bars;
+@@ -1670,9 +1996,13 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
+ 		/* O_NONBLOCK: a clean -EAGAIN while the engine is cycled. */
+ 		if (nonblock && READ_ONCE(s->asleep))
+ 			return -EAGAIN;
+-		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep));
++		ret = wait_event_freezable(s->wake,
++					   !READ_ONCE(s->asleep) ||
++					   (READ_ONCE(s->parked) && s->ops->wake));
+ 		if (ret)
+ 			return ret;
++		if (READ_ONCE(s->parked) && s->ops->wake)
++			continue;
+ 		mutex_lock(s->lock);
+ 		if (!s->asleep)
+ 			return 0;
+@@ -1725,7 +2055,14 @@ void ane_h16_session_restart(struct ane_h16_session *s)
+ 	s->program = NULL;
+ 	/* A firmware booted again from the preload starts with gating on. */
+ 	s->gate_held = false;
++	/* And without a peer endpoint: unsetting it would assert. */
++	s->peer = false;
++	s->peer_empty_irqs = 0;
+ 	s->executed = 0;
++	if (s->transport) {
++		s->transport->peer_active = false;
++		s->transport->bar_known = false;
++	}
+ 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
+ 	s->pending.error = 0;
+ 	s->error = 0;
+@@ -1756,6 +2093,7 @@ unsigned int ane_h16_session_park(struct ane_h16_session *s)
+ 	list_for_each_entry(p, &s->programs, node)
+ 		kept++;
+ 	mutex_unlock(s->lock);
++	wake_up_all(&s->wake);
+ 	return kept;
+ }
+ EXPORT_SYMBOL_GPL(ane_h16_session_park);
+diff --git a/drivers/accel/ane/ane_h16_program.h b/drivers/accel/ane/ane_h16_program.h
+index 409d9f0b4..2e025ea22 100644
+--- a/drivers/accel/ane/ane_h16_program.h
++++ b/drivers/accel/ane/ane_h16_program.h
+@@ -28,6 +28,36 @@
+ #define ANE_H16_TERMINATE_SIZE 0x10
+ #define ANE_H16_UNLOAD_SIZE 0xc
+ #define ANE_H16_GATE_SIZE 0xc
++#define ANE_H16_MCACHE_SIZE 0xc
++#define ANE_H16_ENDPOINT_SIZE 0x30
++#define ANE_H16_AFPP_SIZE 0x38
++#define ANE_H16_DSID_SET_SIZE 0x20
++
++/*
++ * A peer coprocessor's message endpoint (IPC_ENDPOINT_SET2): the ring the
++ * engine writes and the peer reads (tx), the ring the peer writes (rx), both
++ * as engine DVAs, and the peer's doorbell with the value that rings it.
++ */
++struct ane_h16_endpoint {
++	u32 index;
++	u64 tx_dva;
++	u32 tx_size;
++	u64 rx_dva;
++	u32 rx_size;
++	u64 doorbell;
++	u32 doorbell_value;
++	/*
++	 * The peer's networks (AFPP): the firmware asserts on SET2 unless
++	 * they are loaded first. Zero size for none.
++	 */
++	u64 afpp_dva;
++	u64 afpp_size;
++	/*
++	 * The mcache DSID the firmware spills the networks' intermediates to
++	 * (it asserts on the first frame without one); 0 for none.
++	 */
++	u32 spill_dsid;
++};
+ #define ANE_H16_REPORT_MAX 0x100
+ /* First value of the firmware mcache DSID pool (custom-BAR facts, 4). */
+ #define ANE_H16_MCACHE_DSID 36
+@@ -133,6 +163,11 @@ int ane_h16_terminate_encode(void *command, size_t length, u32 program, u32 proc
+ int ane_h16_unload_encode(void *command, size_t length, u32 program);
+ int ane_h16_id_reply(const void *reply, size_t length, const void *request);
+ int ane_h16_gate_encode(void *command, size_t length, u32 value);
++int ane_h16_mcache_encode(void *command, size_t length);
++int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size);
++int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill);
++int ane_h16_endpoint_encode(void *command, size_t length, bool set,
++			    const struct ane_h16_endpoint *e);
+ 
+ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
+ 			     size_t generic_size,
+@@ -327,6 +362,15 @@ struct ane_h16_session {
+ 	 */
+ 	u64 gate_hold_ns;
+ 	bool gate_held;
++	/*
++	 * A peer endpoint is set (ane_h16_session_peer_set()): the peer hands
++	 * the firmware work of its own, so gating stays off until it is unset.
++	 */
++	bool peer;
++	/* Reports served outside any request with no request waiting for them. */
++	u64 peer_reports;
++	/* Consecutive peer channel IRQs with no channel or mailbox work. */
++	unsigned int peer_empty_irqs;
+ 	u64 gate_last_ns;
+ 	struct delayed_work gate_work;
+ 	/* Firmware phases of the last successful EXECUTE. */
+@@ -360,6 +404,29 @@ unsigned int ane_h16_session_park(struct ane_h16_session *s);
+ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
+ 			   u64 *first_ns);
+ bool ane_h16_program_lost(const struct ane_h16_session *s, const struct ane_h16_program *p);
++/*
++ * Maximum consecutive peer channel IRQs with no channel status bit, ring
++ * entry, or mailbox activity serviced before masking the IRQ and quarantining
++ * the session to prevent a level-triggered IRQ storm.
++ */
++#define ANE_H16_PEER_EMPTY_IRQ_LIMIT 8
++
++int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
++			     u32 *mcache_size);
++int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e);
++int ane_h16_session_service(struct ane_h16_session *s, u32 *pending_out,
++			    bool *serviced_out);
++int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced);
++
++/*
++ * True while the session may service channel IRQs: not quarantined, asleep, or
++ * parked. Re-arming a level-triggered IRQ once any of these is set would
++ * live-lock because ane_h16_session_service() returns without acking it.
++ */
++static inline bool ane_h16_session_can_service(const struct ane_h16_session *s)
++{
++	return !READ_ONCE(s->quarantined) && !READ_ONCE(s->asleep) && !READ_ONCE(s->parked);
++}
+ 
+ void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
+ 			  bool for_device);
+diff --git a/drivers/accel/ane/ane_h16_program_test.c b/drivers/accel/ane/ane_h16_program_test.c
+index 501d1313b..903942796 100644
+--- a/drivers/accel/ane/ane_h16_program_test.c
++++ b/drivers/accel/ane/ane_h16_program_test.c
+@@ -32,6 +32,8 @@ enum fw_mode {
+ 	FW_REPORT_LATE,
+ 	/* Reports and the clock are driven by the test under the session mutex. */
+ 	FW_REPORT_PIPELINE,
++	/* IPC_ENDPOINT_SET2 answered with a nonzero status. */
++	FW_ENDPOINT_NAK,
+ };
+ 
+ /* A synchronous fake firmware that answers on each doorbell. */
+@@ -77,6 +79,12 @@ struct prog_fw {
+ 	/* EXECUTE of a program or process this firmware never created fails. */
+ 	bool strict;
+ 	unsigned int replay_failed;
++	/* Pending channel IRQ bits for SHAREDMALLOC tests. */
++	u32 irq;
++	/* Allow fw_alloc() to serve SHAREDMALLOC requests and post post-AFPP FREE. */
++	bool shared_alloc_ok;
++	u64 afpp_free_dva;
++	unsigned int wake_calls;
+ };
+ 
+ static u64 fw_load(void *ctx, const void *p)
+@@ -95,7 +103,9 @@ static void fw_barrier(void *ctx)
+ 
+ static u32 fw_read32(void *ctx, u32 reg)
+ {
+-	return 0;
++	struct prog_fw *f = ctx;
++
++	return reg == f->soc.irq_status ? f->irq : 0;
+ }
+ 
+ static u8 *fw_slot(struct prog_fw *f, unsigned int ch)
+@@ -197,6 +207,17 @@ static u32 fw_take_id(u32 *live, u32 base)
+ 	return base + i;
+ }
+ 
++static void fw_shared_request(struct prog_fw *f, u64 w0, u64 w1, u64 w2)
++{
++	u8 *p = fw_slot(f, ANE_FW_SHAREDMALLOC);
++
++	put_unaligned_le64(w0, p);
++	put_unaligned_le64(w1, p + 8);
++	put_unaligned_le64(w2, p + 16);
++	fw_advance(f, ANE_FW_SHAREDMALLOC);
++	f->irq |= BIT(f->t.channels[ANE_FW_SHAREDMALLOC].bit);
++}
++
+ static void fw_command(struct prog_fw *f, unsigned int ch)
+ {
+ 	u8 *slot = fw_slot(f, ch), *cmd;
+@@ -239,6 +260,19 @@ static void fw_command(struct prog_fw *f, unsigned int ch)
+ 		f->exec_length = min_t(size_t, length, sizeof(f->exec));
+ 		memcpy(f->exec, cmd, f->exec_length);
+ 		break;
++	case ANE_H16_MCACHE_SIZE_GET:
++		put_unaligned_le32(0x300000, cmd + 8);
++		break;
++	case ANE_H16_IPC_ENDPOINT_SET2:
++		if (f->mode == FW_ENDPOINT_NAK)
++			put_unaligned_le16(1, cmd + 6);
++		break;
++	case ANE_H16_UNLOAD_AFPP:
++		if (f->afpp_free_dva) {
++			fw_shared_request(f, f->afpp_free_dva, 0, 0);
++			f->afpp_free_dva = 0;
++		}
++		break;
+ 	}
+ 	put_unaligned_le64(length, slot + 8);
+ 	put_unaligned_le64(0, slot + 16);
+@@ -252,6 +286,10 @@ static void fw_write32(void *ctx, u32 reg, u32 value)
+ {
+ 	struct prog_fw *f = ctx;
+ 
++	if (reg == f->soc.irq_ack) {
++		f->irq &= ~value;
++		return;
++	}
+ 	if (reg != f->soc.doorbell)
+ 		return;
+ 	/* Commands take doorbell_ns to answer; returning report slots is free. */
+@@ -284,9 +322,36 @@ static void fw_relax(void *ctx, u64 waited_ns)
+ 	}
+ }
+ 
++static void fw_kvfree(void *p)
++{
++	kvfree(p);
++}
++
++/* Tests own the memory; a MobileNet kernel region exceeds kmalloc's limit. */
++static void *fw_zalloc(struct kunit *test, size_t size)
++{
++	void *p = kvzalloc(size, GFP_KERNEL);
++
++	if (p && kunit_add_action_or_reset(test, fw_kvfree, p))
++		return NULL;
++	return p;
++}
++
+ static int fw_alloc(void *ctx, size_t size, u32 tag, struct ane_fw_surface *s)
+ {
+-	return -ENOMEM;
++	struct prog_fw *f = ctx;
++
++	if (!f->shared_alloc_ok)
++		return -ENOMEM;
++	*s = (struct ane_fw_surface) {
++		.cpu = fw_zalloc(f->test, size),
++		.dva = f->next_dva,
++		.size = size,
++	};
++	if (!s->cpu)
++		return -ENOMEM;
++	f->next_dva += size;
++	return 0;
+ }
+ 
+ static void fw_refused(void *ctx, u64 w0, u64 w1, u64 w2, int error)
+@@ -306,21 +371,6 @@ static const struct ane_fw_transport_ops fw_ops = {
+ 	.refused = fw_refused,
+ };
+ 
+-static void fw_kvfree(void *p)
+-{
+-	kvfree(p);
+-}
+-
+-/* Tests own the memory; a MobileNet kernel region exceeds kmalloc's limit. */
+-static void *fw_zalloc(struct kunit *test, size_t size)
+-{
+-	void *p = kvzalloc(size, GFP_KERNEL);
+-
+-	if (p && kunit_add_action_or_reset(test, fw_kvfree, p))
+-		return NULL;
+-	return p;
+-}
+-
+ static int fw_map(void *ctx, size_t size, bool write, struct ane_fw_surface *s)
+ {
+ 	struct prog_fw *f = ctx;
+@@ -928,6 +978,457 @@ static void program_replies_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ane_h16_gate_encode(request, 0xc, 2), -EINVAL);
+ }
+ 
++/*
++ * The ISP peer endpoint: SET2 and UNSET2 share the packed body with u64s
++ * at the 4-byte aligned +0x0c and +0x24.
++ */
++static void program_endpoint_encode_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.index = 0,
++		.tx_dva = 0x100002000000,
++		.tx_size = 0x4000,
++		.rx_dva = 0x100002004000,
++		.rx_size = 0x4000,
++		.doorbell = 0x581668000,
++		.doorbell_value = 0x10,
++	};
++	u8 command[ANE_H16_ENDPOINT_SIZE];
++
++	memset(command, 0xa5, sizeof(command));
++	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, &e), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2a);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 0U);
++	/* The ring the engine reads first, then the one it writes. */
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x0c), 0x100002004000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0x4000U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x18), 0x100002000000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x20), 0x4000U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x2c), 0x10U);
++	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), false, &e), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2b);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
++	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, 0x2c, true, &e), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, NULL),
++			-EINVAL);
++
++	memset(command, 0xa5, ANE_H16_MCACHE_SIZE);
++	KUNIT_ASSERT_EQ(test, ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x26);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 8), 0U);
++	KUNIT_EXPECT_EQ(test, ane_h16_mcache_encode(command, 0x10), -EINVAL);
++}
++
++/*
++ * The ISP peer endpoint: gating goes off, then MCACHE_SIZE_GET and SET2; it
++ * stays off while the endpoint is set, and goes back on after UNSET2.
++ */
++static void program_peer_endpoint_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
++	KUNIT_ASSERT_EQ(test, f->count, 3U);
++	KUNIT_EXPECT_EQ(test, f->ids[0], (u16)ANE_H16_POWER_GATE);
++	KUNIT_EXPECT_EQ(test, f->values[0], 0U);
++	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
++	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_IPC_ENDPOINT_SET2);
++	KUNIT_EXPECT_TRUE(test, f->s.peer);
++	KUNIT_EXPECT_TRUE(test, f->t.peer_active);
++	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
++	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EBUSY);
++	/* No idle expiry closes the gate under the peer. */
++	KUNIT_EXPECT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
++	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
++
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_ASSERT_EQ(test, f->count, 5U);
++	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
++	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_POWER_GATE);
++	KUNIT_EXPECT_EQ(test, f->values[4], 1U);
++	KUNIT_EXPECT_FALSE(test, f->s.peer);
++	KUNIT_EXPECT_FALSE(test, f->t.peer_active);
++	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
++	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++	/* A second unset sends nothing. */
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_EXPECT_EQ(test, f->count, 5U);
++}
++
++/*
++ * With the peer's networks, LOAD_AFPP goes between MCACHE_SIZE_GET and SET2,
++ * and UNLOAD_AFPP after UNSET2, both naming the same buffer.
++ */
++static void program_peer_afpp_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
++		.spill_dsid = 0xe,
++	};
++	struct prog_fw *f = fw_create(test);
++	u8 command[ANE_H16_AFPP_SIZE];
++	u32 mcache = 0;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	KUNIT_ASSERT_EQ(test, f->count, 5U);
++	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
++	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_MCACHE_DSID_SET);
++	/* The pair count, as the first word after the header. */
++	KUNIT_EXPECT_EQ(test, f->values[2], 2U);
++	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_LOAD_AFPP);
++	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_IPC_ENDPOINT_SET2);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_ASSERT_EQ(test, f->count, 8U);
++	KUNIT_EXPECT_EQ(test, f->ids[5], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
++	KUNIT_EXPECT_EQ(test, f->ids[6], (u16)ANE_H16_UNLOAD_AFPP);
++	KUNIT_EXPECT_EQ(test, f->ids[7], (u16)ANE_H16_POWER_GATE);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++
++	memset(command, 0xa5, sizeof(command));
++	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true,
++						  0x100016fc000, 0x90a980), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x205);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x10), 0ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 1U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x20), 0x100016fc000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x28), 0x90a980ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x30), 0ULL);
++	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), false,
++						  0x100016fc000, 0x90a980), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x206);
++	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true, 0, 1), -EINVAL);
++
++	/* MCACHE_DSID_SET: prefetch 0, spill 0xe. */
++	memset(command, 0xa5, sizeof(command));
++	KUNIT_ASSERT_EQ(test, ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, 0xe), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2e);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 2U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x10), 3U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 4U);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x1c), 0xeU);
++	KUNIT_EXPECT_EQ(test, ane_h16_dsid_set_encode(command, 0x1c, 0, 0xe), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, 0x30, true, 1, 1), -EINVAL);
++}
++
++/*
++ * With a peer endpoint set and no request waiting, the firmware's reports
++ * are still taken: each unread one holds a firmware command slot.
++ */
++static void program_peer_service_reports_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0;
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	for (i = 0; i < 3; i++)
++		fw_report(f, 0x1234 + i, 0x11, 0, 3);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), 0);
++	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++	/* Taken and acknowledged: nothing is left to serve. */
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), 0);
++	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
++}
++
++/*
++ * A firmware booted again (a recovery) knows no endpoint: unsetting it sends
++ * nothing to the new firmware, which would assert on it.
++ */
++static void program_peer_restart_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0;
++	unsigned int count;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	ane_h16_session_restart(&f->s);
++	KUNIT_EXPECT_FALSE(test, f->s.peer);
++	KUNIT_EXPECT_FALSE(test, f->t.peer_active);
++	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
++	count = f->count;
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_EXPECT_EQ(test, f->count, count);
++}
++
++/* A refused SET2 fails the transport like any refused command: quarantine. */
++static void program_peer_endpoint_refused_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	f->mode = FW_ENDPOINT_NAK;
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EREMOTEIO);
++	KUNIT_EXPECT_FALSE(test, f->s.peer);
++	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
++	/* Nothing more goes to a quarantined firmware, the closing gate neither. */
++	KUNIT_EXPECT_EQ(test, f->count, 3U);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_EXPECT_EQ(test, f->count, 3U);
++}
++
++/*
++ * Once a session is quarantined, asleep, or parked, ane_h16_session_service()
++ * stops acking IRQs; ane_h16_session_can_service() must return false so the
++ * backend never re-arms the level-triggered channel IRQ.
++ */
++static void program_peer_can_service_test(struct kunit *test)
++{
++	struct prog_fw *f = fw_create(test);
++	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_NOT_NULL(test, lock);
++	mutex_init(lock);
++	f->s.lock = lock;
++	KUNIT_EXPECT_TRUE(test, ane_h16_session_can_service(&f->s));
++
++	/* Asleep and parked sessions must not re-arm the peer channel IRQ. */
++	ane_h16_session_sleep(&f->s, true);
++	KUNIT_EXPECT_FALSE(test, ane_h16_session_can_service(&f->s));
++	KUNIT_EXPECT_EQ(test, ane_h16_session_park(&f->s), 0U);
++	KUNIT_EXPECT_FALSE(test, ane_h16_session_can_service(&f->s));
++	WRITE_ONCE(f->s.parked, false);
++	ane_h16_session_sleep(&f->s, false);
++	KUNIT_EXPECT_TRUE(test, ane_h16_session_can_service(&f->s));
++
++	/* A refused SHAREDMALLOC during service quarantines and blocks re-arm. */
++	fw_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), -ENOMEM);
++	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
++	KUNIT_EXPECT_FALSE(test, ane_h16_session_can_service(&f->s));
++	/* Subsequent service returns 0 without touching the transport. */
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), 0);
++}
++
++/*
++ * Empty-IRQ circuit breaker: real work (channel/report or external mailbox
++ * service) resets the counter, while ANE_H16_PEER_EMPTY_IRQ_LIMIT consecutive
++ * empty IRQs quarantine the session so the level-triggered IRQ stays masked.
++ */
++static void program_peer_empty_irq_breaker_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0, pending = 0;
++	bool serviced = false;
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	/* Return the zeroed fixture TERMINAL slots so the transport starts idle. */
++	KUNIT_ASSERT_EQ(test, ane_fw_transport_terminal(&f->t), 0);
++
++	/* Up to LIMIT - 1 empty IRQs keep the session serviceable. */
++	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
++		KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++		KUNIT_EXPECT_EQ(test, pending, 0U);
++		KUNIT_EXPECT_FALSE(test, serviced);
++		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
++		KUNIT_EXPECT_TRUE(test, ane_h16_session_can_service(&f->s));
++	}
++	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1);
++
++	/* Real peer report resets the empty-IRQ streak to zero. */
++	fw_report(f, 0x4242, 0x11, 0, 3);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++	KUNIT_EXPECT_TRUE(test, serviced);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
++	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
++	KUNIT_EXPECT_TRUE(test, ane_h16_session_can_service(&f->s));
++
++	/* External work (e.g. ASC mailbox traffic) also resets the streak. */
++	for (i = 0; i < 4; i++)
++		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, false), 0);
++	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 4U);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, true), 0);
++	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
++
++	/* LIMIT consecutive empty IRQs trip the breaker and block IRQ re-arm. */
++	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
++		KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++		KUNIT_EXPECT_FALSE(test, serviced);
++		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
++	}
++	KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++	KUNIT_EXPECT_FALSE(test, serviced);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), -EIO);
++	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT);
++	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
++	KUNIT_EXPECT_FALSE(test, ane_h16_session_can_service(&f->s));
++}
++
++/*
++ * UNLOAD_AFPP posts a SHAREDMALLOC FREE for its EXPP buffer after replying;
++ * ane_h16_session_peer_unset() must settle after UNLOAD_AFPP so the shared
++ * allocation is retired instead of leaking across non-parked cycles.
++ */
++static void program_peer_afpp_settle_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
++		.spill_dsid = 0xe,
++	};
++	struct prog_fw *f = fw_create(test);
++	u32 mcache = 0;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	f->shared_alloc_ok = true;
++	f->t.allow_free = true;
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	fw_shared_request(f, 0, SZ_64K, ANE_FW_SHARED_EXPP);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), 0);
++	KUNIT_ASSERT_EQ(test, f->t.shared_count, 1U);
++	KUNIT_EXPECT_FALSE(test, f->t.shared_retired[0]);
++	/* Fake firmware posts the EXPP FREE when UNLOAD_AFPP runs. */
++	f->afpp_free_dva = f->t.shared[0].dva;
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_EXPECT_TRUE(test, f->t.shared_retired[0]);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++}
++
++struct park_enter_thread {
++	struct prog_fw *fw;
++	struct task_struct *task;
++	struct completion started;
++	struct completion done;
++	int result;
++};
++
++static int fw_park_wake(void *ctx)
++{
++	struct prog_fw *f = ctx;
++
++	f->wake_calls++;
++	WRITE_ONCE(f->s.parked, false);
++	ane_h16_session_sleep(&f->s, false);
++	return 0;
++}
++
++static const struct ane_h16_session_ops fw_park_wake_ops = {
++	.map = fw_map,
++	.log = fw_log,
++	.busy = fw_busy,
++	.sync = fw_sync,
++	.wake = fw_park_wake,
++};
++
++static int park_enter_thread_run(void *arg)
++{
++	struct park_enter_thread *t = arg;
++	struct ane_h16_session *s = &t->fw->s;
++
++	complete(&t->started);
++	t->result = ane_h16_session_enter(s, false);
++	if (!t->result)
++		mutex_unlock(s->lock);
++	complete(&t->done);
++	set_current_state(TASK_INTERRUPTIBLE);
++	while (!kthread_should_stop()) {
++		schedule();
++		set_current_state(TASK_INTERRUPTIBLE);
++	}
++	__set_current_state(TASK_RUNNING);
++	return 0;
++}
++
++static void park_enter_thread_stop(void *arg)
++{
++	struct park_enter_thread *t = arg;
++	struct ane_h16_session *s = &t->fw->s;
++
++	WRITE_ONCE(s->asleep, false);
++	wake_up_all(&s->wake);
++	kthread_stop(t->task);
++}
++
++/*
++ * A caller that enters ane_h16_session_enter() during the asleep-but-not-yet-
++ * parked power-down window must be woken by ane_h16_session_park(), invoke
++ * ops->wake(), and enter cleanly instead of deadlocking forever.
++ */
++static void program_park_wakes_enter_test(struct kunit *test)
++{
++	struct prog_fw *f = fw_create(test);
++	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
++	struct park_enter_thread *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	KUNIT_ASSERT_NOT_NULL(test, lock);
++	KUNIT_ASSERT_NOT_NULL(test, t);
++	mutex_init(lock);
++	f->s.lock = lock;
++	f->s.ops = &fw_park_wake_ops;
++	ane_h16_session_sleep(&f->s, true);
++	KUNIT_ASSERT_TRUE(test, f->s.asleep);
++	KUNIT_ASSERT_FALSE(test, f->s.parked);
++
++	t->fw = f;
++	init_completion(&t->started);
++	init_completion(&t->done);
++	t->task = kthread_run(park_enter_thread_run, t, "ane-park-enter");
++	KUNIT_ASSERT_FALSE(test, IS_ERR(t->task));
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, park_enter_thread_stop, t), 0);
++
++	wait_for_completion(&t->started);
++	msleep(20);
++	KUNIT_EXPECT_FALSE(test, completion_done(&t->done));
++
++	KUNIT_EXPECT_EQ(test, ane_h16_session_park(&f->s), 0U);
++	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&t->done, msecs_to_jiffies(2000)), 0UL);
++	KUNIT_EXPECT_EQ(test, t->result, 0);
++	KUNIT_EXPECT_EQ(test, f->wake_calls, 1U);
++	KUNIT_EXPECT_FALSE(test, f->s.parked);
++	KUNIT_EXPECT_FALSE(test, f->s.asleep);
++}
++
+ static void program_deny_list_test(struct kunit *test)
+ {
+ 	static const u16 denied[] = { 0x27, 0x28, 0x30, 0x31, 0x34 };
+@@ -2781,6 +3282,126 @@ static void program_pipeline_sleep_test(struct kunit *test)
+ 	ane_h16_session_sleep(&f->s, false);
+ }
+ 
++/*
++ * While a peer endpoint is active, ane_h16_session_service() may drain a
++ * matching host EXECUTE completion (h16_report() == ANE_H16_EVENT_COMPLETE).
++ * It must retire the host request, return 0 without quarantining, and keep
++ * draining subsequent peer reports (-ENOENT / -ENOMSG) in the same call.
++ * Back-to-back host EXECUTEs while the peer is active must also be queued;
++ * after peer detach, the first EXECUTE is queued and the second takes the
++ * direct path again.
++ */
++static void program_peer_service_host_complete_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct ane_h16_program *a, *b;
++	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
++	struct pipeline_thread *ta, *tb;
++	const struct ane_h16_request_key *key;
++	u32 mcache = 0, pending = 0;
++	bool serviced = false;
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	mutex_lock(f->s.lock);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	KUNIT_EXPECT_TRUE(test, f->t.peer_active);
++	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
++	mutex_unlock(f->s.lock);
++
++	/* Host EXECUTE #1 retired by ane_h16_session_service() alongside peer reports. */
++	ta = pipeline_start(test, f, a);
++	KUNIT_ASSERT_NOT_NULL(test, ta);
++	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 1));
++	KUNIT_EXPECT_EQ(test, f->exec_flags[0], ANE_H16_EXECUTE_FLAG_QUEUED);
++
++	mutex_lock(f->s.lock);
++	key = &f->exec_keys[0];
++	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_SUCCESS);
++	/* Subsequent foreign-UUID (-ENOENT) and peer-destination (-ENOMSG) reports. */
++	fw_report(f, 0x9001, 0x11, 0, ANE_H16_EVENT_HW_START);
++	fw_report(f, 0x9002, 0x11, 0, ANE_H16_EVENT_SUCCESS);
++	((u8 *)f->ipc.cpu + FW_REPORTS + ((f->reports - 1) % 16) * 0x60)[0x30] = 1;
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++	KUNIT_EXPECT_TRUE(test, serviced);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 2ULL);
++	for (i = 0; i < ANE_H16_PENDING_MAX; i++)
++		KUNIT_EXPECT_PTR_EQ(test, f->s.pending.slots[i], NULL);
++	mutex_unlock(f->s.lock);
++
++	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
++	KUNIT_EXPECT_EQ(test, ta->result, 0);
++
++	/* Host EXECUTE #2 on same program while peer is active must still be queued. */
++	tb = pipeline_start(test, f, a);
++	KUNIT_ASSERT_NOT_NULL(test, tb);
++	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 2));
++	KUNIT_EXPECT_EQ(test, f->exec_flags[1], ANE_H16_EXECUTE_FLAG_QUEUED);
++	mutex_lock(f->s.lock);
++	key = &f->exec_keys[1];
++	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_SUCCESS);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, &pending, &serviced), 0);
++	mutex_unlock(f->s.lock);
++	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
++	KUNIT_EXPECT_EQ(test, tb->result, 0);
++
++	/* Detach peer: first EXECUTE installs fresh BARs, second resumes direct path. */
++	mutex_lock(f->s.lock);
++	f->mode = FW_OK;
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
++	KUNIT_EXPECT_FALSE(test, f->t.peer_active);
++	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, a), 0);
++	KUNIT_EXPECT_EQ(test, f->exec_flags[2], ANE_H16_EXECUTE_FLAG_QUEUED);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, a), 0);
++	KUNIT_EXPECT_EQ(test, f->exec_flags[3], 0U);
++	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
++	mutex_unlock(f->s.lock);
++}
++
++/*
++ * A terminal host failure report (ANE_H16_EVENT_FAILED) seen inside
++ * ane_h16_session_service() must quarantine the session with a negative errno
++ * (-EIO) rather than passing a positive event-result code to h16_fail().
++ */
++static void program_peer_service_host_failure_test(struct kunit *test)
++{
++	const struct ane_h16_endpoint e = {
++		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
++		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
++		.doorbell = 0x581668000, .doorbell_value = 0x10,
++	};
++	struct ane_h16_program *a, *b;
++	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
++	struct pipeline_thread *ta;
++	const struct ane_h16_request_key *key;
++	u32 mcache = 0;
++
++	KUNIT_ASSERT_NOT_NULL(test, f);
++	mutex_lock(f->s.lock);
++	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
++	mutex_unlock(f->s.lock);
++
++	ta = pipeline_start(test, f, a);
++	KUNIT_ASSERT_NOT_NULL(test, ta);
++	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 1));
++
++	mutex_lock(f->s.lock);
++	key = &f->exec_keys[0];
++	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_FAILURE);
++	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s, NULL, NULL), -EIO);
++	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
++	mutex_unlock(f->s.lock);
++
++	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
++	KUNIT_EXPECT_EQ(test, ta->result, -EIO);
++}
++
+ static struct kunit_case program_cases[] = {
+ 	KUNIT_CASE(program_pipeline_out_of_order_test),
+ 	KUNIT_CASE(program_pipeline_same_program_test),
+@@ -2830,6 +3451,18 @@ static struct kunit_case program_cases[] = {
+ 	KUNIT_CASE(program_h17_sections_test),
+ 	KUNIT_CASE(program_h17_mobilenet_test),
+ 	KUNIT_CASE(program_h17_switch_test),
++	KUNIT_CASE(program_endpoint_encode_test),
++	KUNIT_CASE(program_peer_endpoint_test),
++	KUNIT_CASE(program_peer_endpoint_refused_test),
++	KUNIT_CASE(program_peer_afpp_test),
++	KUNIT_CASE(program_peer_afpp_settle_test),
++	KUNIT_CASE(program_peer_service_reports_test),
++	KUNIT_CASE(program_peer_service_host_complete_test),
++	KUNIT_CASE(program_peer_service_host_failure_test),
++	KUNIT_CASE(program_peer_can_service_test),
++	KUNIT_CASE(program_peer_empty_irq_breaker_test),
++	KUNIT_CASE(program_peer_restart_test),
++	KUNIT_CASE(program_park_wakes_enter_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/accel/ane/ane_h16_protocol.h b/drivers/accel/ane/ane_h16_protocol.h
+index a3ef6a9c2..5c652bf94 100644
+--- a/drivers/accel/ane/ane_h16_protocol.h
++++ b/drivers/accel/ane/ane_h16_protocol.h
+@@ -13,6 +13,15 @@ enum ane_h16_command {
+ 	ANE_H16_EXECUTE = 0x020c,
+ 	ANE_H16_POWER_GATE = 0x002d,
+ 	ANE_H16_EVENT_REPORT = 0x0300,
++	/* The ISP peer endpoint, from an H16 macOS 27.0 camera start. */
++	ANE_H16_MCACHE_SIZE_GET = 0x0026,
++	ANE_H16_IPC_ENDPOINT_SET2 = 0x002a,
++	ANE_H16_IPC_ENDPOINT_UNSET2 = 0x002b,
++	/* The mcache DSIDs for the peer's networks (prefetch, intermediate spill). */
++	ANE_H16_MCACHE_DSID_SET = 0x002e,
++	/* The peer's networks (AFPP) the firmware needs before SET2. */
++	ANE_H16_LOAD_AFPP = 0x0205,
++	ANE_H16_UNLOAD_AFPP = 0x0206,
+ };
+ 
+ struct ane_h16_command_info {
+@@ -34,6 +43,12 @@ static inline const struct ane_h16_command_info *ane_h16_command_info(u16 id)
+ 		{ ANE_H16_EXECUTE, 0xca8, 0xcd8, 0x18, 7, false },
+ 		{ ANE_H16_POWER_GATE, 0xc, 0xc, 1, 7, false },
+ 		{ ANE_H16_EVENT_REPORT, 0x60, 0x60, 1, 6, true },
++		{ ANE_H16_MCACHE_SIZE_GET, 0xc, 0xc, 1, 1, false },
++		{ ANE_H16_IPC_ENDPOINT_SET2, 0x30, 0x30, 1, 1, false },
++		{ ANE_H16_IPC_ENDPOINT_UNSET2, 0x30, 0x30, 1, 1, false },
++		{ ANE_H16_MCACHE_DSID_SET, 0x20, 0x20, 1, 1, false },
++		{ ANE_H16_LOAD_AFPP, 0x38, 0x38, 1, 1, false },
++		{ ANE_H16_UNLOAD_AFPP, 0x38, 0x38, 1, 1, false },
+ 	};
+ 	unsigned int i;
+ 
+-- 
+2.55.0
+

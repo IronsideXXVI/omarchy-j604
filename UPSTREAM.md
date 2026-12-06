@@ -1,8 +1,8 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-05** from GitHub (`96` merged — `93` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `56` open across upstream repositories). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-06** from GitHub (`96` merged — `93` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `55` open across upstream repositories; plus upstream `aurora-silicon/aurora-installer#360` commit `71205759c028` carried in `asahi-fwextract 0.9.2-1.610`). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
-## Summary by repository (2026-12-05)
+## Summary by repository (2026-12-06)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
@@ -10,7 +10,7 @@ Last synced **2026-12-05** from GitHub (`96` merged — `93` across `aurora-sili
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 12 | 4 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
-| [aurora-silicon/asahi-audio](https://github.com/aurora-silicon/asahi-audio) | 0 | 1 | 0 |
+| [aurora-silicon/asahi-audio](https://github.com/aurora-silicon/asahi-audio) | 0 | 0 | 0 |
 | [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs) | 4 | 12 | 1 |
 | [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) | 1 | 5 | 1 |
 | [omacom/omarchy](https://github.com/omacom/omarchy) | 0 | 6 | 0 |
@@ -18,7 +18,7 @@ Last synced **2026-12-05** from GitHub (`96` merged — `93` across `aurora-sili
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **96** | **35** | **21** |
+| **Total** | **96** | **34** | **21** |
 
 ## Merged upstream (96)
 
@@ -121,7 +121,7 @@ Last synced **2026-12-05** from GitHub (`96` merged — `93` across `aurora-sili
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (56: 35 ready, 21 draft)
+## Open upstream (55: 34 ready, 21 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
@@ -146,7 +146,6 @@ Last synced **2026-12-05** from GitHub (`96` merged — `93` across `aurora-sili
 | [aurora-silicon/mesa#604](https://github.com/aurora-silicon/mesa/pull/604) | draft | 2026-11-21 | 2026-12-01 | asahi: share negative-zero operands for AGX3B uniform clamps |
 | [aurora-silicon/aura#447](https://github.com/aurora-silicon/aura/pull/447) | draft | 2026-11-22 | 2026-11-26 | sptm-virt: keep the NV2 and world per-CPU state in the heap |
 | [aurora-silicon/aura#266](https://github.com/aurora-silicon/aura/pull/266) | draft | 2026-11-15 | 2026-11-26 | nvme: start a post-M4 ANS from off once, restart soon when the NVMe session needs a reboot |
-| [aurora-silicon/asahi-audio#56](https://github.com/aurora-silicon/asahi-audio/pull/56) | ready | 2026-12-04 | 2026-12-04 | j604: calibrate microphone unity gain to avoid room-audio clipping |
 | [omacom/omarchy-mac-pkgs#259](https://github.com/omacom/omarchy-mac-pkgs/pull/259) | ready | 2026-12-04 | 2026-12-04 | omarchy-mac: add hardware True Tone daemon using DCP panel_adaptation |
 | [omacom/omarchy-mac-pkgs#251](https://github.com/omacom/omarchy-mac-pkgs/pull/251) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: tune Apple ANS2 Btrfs async discard and boot-time fstrim |
 | [omacom/omarchy-mac-pkgs#246](https://github.com/omacom/omarchy-mac-pkgs/pull/246) | ready | 2026-12-03 | 2026-12-04 | omarchy-mac-boot, omarchy-mac: persist LUKS2 allow-discards and enable fstrim.timer |

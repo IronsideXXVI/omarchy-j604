@@ -1,0 +1,973 @@
+From 1a964693498d625088777ac2f692febc59811f01 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 5 Dec 2026 18:22:05 -0600
+Subject: [PATCH 53/54] accel/ane: h16: add DRM_MM program window and T8132 ISP
+ peer link
+
+Add <linux/soc/apple/ane.h> and the H16 peer endpoint provider for the
+camera ISP (MLVNR) on T8132 and T604x:
+
+- Replace the monotonic program window bump pointer with a drm_mm
+  allocator over the 1 GiB program window so peer rings, the AFPP
+  network buffer, and per-stream SHAREDMALLOC ISP surfaces map and
+  unmap cleanly across camera sessions without exhausting DVA space.
+- Export apple_ane_get(), apple_ane_put(), apple_ane_peer_attach(), and
+  apple_ane_peer_detach() from ane_h16_backend.c, creating a stateless
+  device link for system sleep ordering.
+- Integrate with the H16 idle/parked power lifecycle: synchronously
+  cancel pending or in-flight idle parks via cancel_delayed_work_sync()
+  before acquiring session.lock, wake a parked ANE via
+  ane_h16_session_enter(), pin the engine awake while peer_on is set,
+  synchronize the channel IRQ and cancel peer_work before power-down or
+  detach, halt the ANE CPU and keep the IRQ disabled if peer unset fails
+  or the session is quarantined, and re-arm idle power-off on clean
+  detach. Refuse system sleep in ane_h16_sleep_prepare() while a peer is
+  attached.
+- Run ane_h16_peer_work on system_unbound_wq from the channel IRQ to
+  service ASC mailbox RX/TX, check DART faults, and drain
+  SHAREDMALLOC/IO_T2H/TERMINAL outside host waits, guarding IRQ re-arm
+  with ane_h16_session_can_service() and an 8-consecutive-empty-IRQ
+  circuit breaker that masks the IRQ, dumps faults and fwlog, and
+  quarantines the peer session instead of live-locking CPU 0.
+- Configure T8132 and T604x peer_doorbell (0x1660000), value (0x1), and
+  peer_spill_dsid (0xe), and select DRM_ACCEL_ANE_ISP_LINK when
+  DRM_ACCEL_ANE is enabled.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/accel/ane/Kconfig           |  11 +-
+ drivers/accel/ane/ane_fw_platform.c |   6 +
+ drivers/accel/ane/ane_fw_platform.h |   9 +
+ drivers/accel/ane/ane_h16_backend.c | 509 ++++++++++++++++++++++++++--
+ include/linux/soc/apple/ane.h       |  76 +++++
+ 5 files changed, 574 insertions(+), 37 deletions(-)
+ create mode 100644 include/linux/soc/apple/ane.h
+
+diff --git a/drivers/accel/ane/Kconfig b/drivers/accel/ane/Kconfig
+index 8746b9f02..fe0099b0c 100644
+--- a/drivers/accel/ane/Kconfig
++++ b/drivers/accel/ane/Kconfig
+@@ -12,6 +12,7 @@ config DRM_ACCEL_ANE
+ 	select PM_OPP
+ 	select CRYPTO_LIB_SHA256
+ 	select DRM_ACCEL_ANE_H16_VALIDATION
++	select DRM_ACCEL_ANE_ISP_LINK
+ 	help
+ 	  Choose this option if you have an Apple SoC with a Neural Engine:
+ 	  M1 (T8103), M1 Pro, Max and Ultra (T6000, T6001, T6002), M2
+@@ -36,13 +37,11 @@ config DRM_ACCEL_ANE
+ config DRM_ACCEL_ANE_ISP_LINK
+ 	bool "Apple Neural Engine link for the camera ISP"
+ 	depends on DRM_ACCEL_ANE
+-	default n
++	default y
+ 	help
+-	  The camera ISP runs some of its algorithms on the Neural Engine
+-	  and needs the ANE driver to set up an endpoint for it
+-	  (include/linux/soc/apple/ane-isp.h). Say Y only once the ANE
+-	  driver provides that interface; until then the ISP driver uses
+-	  the stubs and works without the Neural Engine.
++	  The camera ISP runs ML video noise reduction (MLVNR) on the Neural
++	  Engine and uses the in-kernel peer endpoint interface provided by
++	  the ANE driver (include/linux/soc/apple/ane.h).
+ 
+ config DRM_ACCEL_ANE_KUNIT_TEST
+ 	tristate "KUnit tests for the Apple Neural Engine driver" if !KUNIT_ALL_TESTS
+diff --git a/drivers/accel/ane/ane_fw_platform.c b/drivers/accel/ane/ane_fw_platform.c
+index 606b5daf3..4fa668cc0 100644
+--- a/drivers/accel/ane/ane_fw_platform.c
++++ b/drivers/accel/ane/ane_fw_platform.c
+@@ -57,6 +57,9 @@ const struct ane_fw_platform ane_h16_platform = {
+ 	.mailbox = 0x1608000,
+ 	.scratch = 0x1880020,
+ 	.doorbell = 0x1884000,
++	.peer_doorbell = 0x1660000,
++	.peer_doorbell_value = 0x1,
++	.peer_spill_dsid = 0xe,
+ 	.irq_status = 0x188c000,
+ 	.irq_ack = 0x1890000,
+ 	.power_words = ane_h16_power_words,
+@@ -123,6 +126,9 @@ const struct ane_fw_platform ane_h16_t8132_platform = {
+ 	.mailbox = 0x1608000,
+ 	.scratch = 0x1880020,
+ 	.doorbell = 0x1884000,
++	.peer_doorbell = 0x1660000,
++	.peer_doorbell_value = 0x1,
++	.peer_spill_dsid = 0xe,
+ 	.irq_status = 0x188c000,
+ 	.irq_ack = 0x1890000,
+ 	.power_words = ane_h16_t8132_power_words,
+diff --git a/drivers/accel/ane/ane_fw_platform.h b/drivers/accel/ane/ane_fw_platform.h
+index 1b9b8aa40..71dbe4281 100644
+--- a/drivers/accel/ane/ane_fw_platform.h
++++ b/drivers/accel/ane/ane_fw_platform.h
+@@ -52,6 +52,15 @@ struct ane_fw_platform {
+ 	u32 mailbox;
+ 	u32 scratch;
+ 	u32 doorbell;
++	/*
++	 * The doorbell a peer coprocessor's firmware rings (the ISP, see
++	 * <linux/soc/apple/ane.h>), in the engine window, and the value it
++	 * writes there. Zero without a peer endpoint.
++	 */
++	u32 peer_doorbell;
++	u32 peer_doorbell_value;
++	/* The mcache DSID for the peer networks' intermediate spill; 0 for none. */
++	u32 peer_spill_dsid;
+ 	u32 irq_status;
+ 	u32 irq_ack;
+ 	const u32 *power_words;
+diff --git a/drivers/accel/ane/ane_h16_backend.c b/drivers/accel/ane/ane_h16_backend.c
+index 264a32ce1..6b3889c49 100644
+--- a/drivers/accel/ane/ane_h16_backend.c
++++ b/drivers/accel/ane/ane_h16_backend.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /* Staged H16 backend, using the accepted H16 cold-boot facts, round 5. */
++#include <drm/drm_mm.h>
+ #include <linux/debugfs.h>
++#include <linux/soc/apple/ane.h>
+ #include <linux/soc/apple/boot-crumb.h>
+ #include <linux/delay.h>
+ #include <linux/dma-map-ops.h>
+@@ -46,10 +48,24 @@ struct ane_h16_mapping {
+ 	struct page **pages;
+ 	u32 blocks;
+ 	void *cpu;
++	struct drm_mm_node range;
++	bool has_range;
++};
++
++/* A peer's ring or surface mapped into the firmware domain (apple_ane_peer_attach()). */
++struct ane_h16_peer_map {
++	struct list_head node;
++	/* The peer's surface ID; 0 for its rings and networks, which firmware never frees. */
++	u32 id;
++	u64 dva;
++	size_t size;
++	struct drm_mm_node range;
+ };
+ 
+ struct ane_h16_device {
+ 	struct ane_h16_boot boot;
++	/* In ane_h16_devices, for apple_ane_get(); under ane_h16_lock. */
++	struct list_head node;
+ 	struct device *dev;
+ 	void __iomem *window[ANE_H16_WINDOWS];
+ 	struct device *power[5];
+@@ -96,8 +112,9 @@ struct ane_h16_device {
+ 	u32 tx_write;
+ 	bool rtk_failed;
+ 	u64 shared_next;
+-	u64 program_next;
+-	u64 program_end;
++	struct drm_mm program_window;
++	struct mutex window_lock; /* protects @program_window and @peer_maps */
++	u64 program_start;
+ 	struct dentry *debugfs;
+ 	bool acquired;
+ 	bool refused;
+@@ -135,9 +152,21 @@ struct ane_h16_device {
+ 	bool resume_cold;
+ 	struct ane_h16_session session;
+ 	struct work_struct start;
++	/*
++	 * The ISP's endpoint while it is attached: peer, peer_ep and peer_on
++	 * change under the session lock (peer_on is read by the IRQ handler);
++	 * peer_maps is under window_lock. peer_work serves SHAREDMALLOC and
++	 * IO_T2H on the channel IRQ while no host request waits.
++	 */
++	struct apple_ane_peer peer;
++	struct ane_h16_endpoint peer_ep;
++	struct list_head peer_maps;
++	struct work_struct peer_work;
++	bool peer_on;
+ };
+ 
+ static DEFINE_MUTEX(ane_h16_lock);
++static LIST_HEAD(ane_h16_devices);
+ static bool ane_h16_released;
+ /* <debugfs>/ane-h16, shared by bound devices; protected by ane_h16_lock. */
+ static struct dentry *ane_h16_debugfs;
+@@ -615,6 +644,9 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
+ 	/* Already powered off while idle: nothing to suspend. */
+ 	if (h->parked)
+ 		return 0;
++	/* Never cut power while a peer coprocessor holds an active endpoint. */
++	if (READ_ONCE(h->peer_on))
++		return -EBUSY;
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(h->genpd); i++) {
+ 		h->genpd[i].offs = 0;
+ 		h->genpd[i].ons = 0;
+@@ -624,6 +656,10 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
+ 	if (!h->program_ready || h->boot.quarantined)
+ 		return -EBUSY;
+ 	ane_h16_session_sleep(&h->session, true);
++	if (READ_ONCE(h->peer_on) || h->session.peer) {
++		ane_h16_session_sleep(&h->session, false);
++		return -EBUSY;
++	}
+ 	if (!h->boot.soc->sleep_warm) {
+ 		/* Cold cycle: nothing in flight, then power off under the firmware. */
+ 		for (unsigned int ch = 0; ch < ANE_FW_CHANNELS; ch++) {
+@@ -632,6 +668,8 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
+ 				return -EBUSY;
+ 			}
+ 		}
++		ane_h16_irq_wait_set(h, false);
++		cancel_work_sync(&h->peer_work);
+ 		ane_h16_power_down(h, "system sleep");
+ 		WRITE_ONCE(h->slept, true);
+ 		return 0;
+@@ -640,11 +678,13 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
+ 	if (ret) {
+ 		/* Powered, maybe suspended: keep everything, refuse, close. */
+ 		ane_h16_quarantine(h, ret);
+-		h->boot.quarantined = true;
+-		h->session.quarantined = true;
++		WRITE_ONCE(h->boot.quarantined, true);
++		WRITE_ONCE(h->session.quarantined, true);
+ 		ane_h16_session_sleep(&h->session, false);
+ 		return ret;
+ 	}
++	ane_h16_irq_wait_set(h, false);
++	cancel_work_sync(&h->peer_work);
+ 	ane_h16_power_down(h, "system sleep");
+ 	WRITE_ONCE(h->slept, true);
+ 	return 0;
+@@ -750,8 +790,8 @@ static void __ane_h16_idle_work(struct work_struct *work)
+ 	if (!READ_ONCE(h16_idle_off_ms) || !h->program_ready || h->slept || h->parked ||
+ 	    h->boot.quarantined || s->quarantined)
+ 		return;
+-	/* A request runs: look again later. */
+-	if (READ_ONCE(s->active)) {
++	/* A request or peer endpoint is active: look again later. */
++	if (READ_ONCE(s->active) || READ_ONCE(h->peer_on)) {
+ 		ane_h16_idle_arm(h);
+ 		return;
+ 	}
+@@ -773,8 +813,8 @@ static void __ane_h16_idle_work(struct work_struct *work)
+ 	/* Closed to new requests and drained, then checked again. */
+ 	ane_h16_session_sleep(s, true);
+ 	mutex_lock(s->lock);
+-	/* A request, or a first program, came in meanwhile. */
+-	loaded = s->active || (!held && !list_empty(&s->programs));
++	/* A request, a peer endpoint, or a first program came in meanwhile. */
++	loaded = s->active || h->peer_on || s->peer || (!held && !list_empty(&s->programs));
+ 	mutex_unlock(s->lock);
+ 	for (unsigned int ch = 0; !loaded && ch < ANE_FW_CHANNELS; ch++)
+ 		loaded = h->boot.transport.pending[ch].active;
+@@ -783,6 +823,8 @@ static void __ane_h16_idle_work(struct work_struct *work)
+ 		ane_h16_idle_arm(h);
+ 		return;
+ 	}
++	ane_h16_irq_wait_set(h, false);
++	cancel_work_sync(&h->peer_work);
+ 	ane_h16_power_down(h, held ? "idle, programs kept for replay" : "idle, no program loaded");
+ 	WRITE_ONCE(h->slept, true);
+ 	h->parked = true;
+@@ -814,8 +856,8 @@ static int ane_h16_wake(void *ctx)
+ 	WRITE_ONCE(h->idle_since, ktime_get_ns());
+ 	if (ret) {
+ 		ane_h16_quarantine(h, ret);
+-		h->boot.quarantined = true;
+-		h->session.quarantined = true;
++		WRITE_ONCE(h->boot.quarantined, true);
++		WRITE_ONCE(h->session.quarantined, true);
+ 	}
+ 	ane_h16_session_sleep(&h->session, false);
+ 	dev_info(h->dev, "H16 ANE: powered up for a request %s in %llu ms, %u programs replayed\n",
+@@ -927,11 +969,10 @@ static int ane_h16_mailbox_send(void *ctx, u64 word0, u64 word1)
+ 	return 0;
+ }
+ 
+-static void ane_h16_mailbox(void *ctx)
++static unsigned int ane_h16_mailbox_drain(struct ane_h16_device *h)
+ {
+-	struct ane_h16_device *h = ctx;
+ 	void __iomem *mb = h->window[ANE_H16_ENGINE] + h->boot.soc->mailbox;
+-	unsigned int i;
++	unsigned int i, handled = 0;
+ 
+ 	for (i = 0; i < 16; i++) {
+ 		u64 word0, word1;
+@@ -942,6 +983,7 @@ static void ane_h16_mailbox(void *ctx)
+ 		/* Two 64-bit accesses. Reading the second word pops the entry. */
+ 		word0 = readq(mb + 0x830);
+ 		word1 = readq(mb + 0x838);
++		handled++;
+ 		dev_info(h->dev, "H16 ASC RX %016llx %016llx\n", word0, word1);
+ 		if (h->rtk_failed)
+ 			continue;
+@@ -966,7 +1008,14 @@ static void ane_h16_mailbox(void *ctx)
+ 		dev_info(h->dev, "H16 ASC TX %016llx %016llx\n",
+ 			 h->tx[index].word0, h->tx[index].word1);
+ 		h->tx_read++;
++		handled++;
+ 	}
++	return handled;
++}
++
++static void ane_h16_mailbox(void *ctx)
++{
++	ane_h16_mailbox_drain(ctx);
+ }
+ 
+ static int ane_h16_map_range(struct ane_h16_device *h, u64 dva, u64 pa,
+@@ -1068,7 +1117,7 @@ static int ane_h16_map(void *ctx)
+ 	}
+ 	if (h->domain->geometry.aperture_end < b->build->shared_dva + ANE_FW_SHARED_TOTAL)
+ 		return -ERANGE;
+-	if (h->domain->geometry.aperture_end < h->program_end - 1)
++	if (h->domain->geometry.aperture_end < h->program_start + ANE_H16_PROGRAM_WINDOW - 1)
+ 		return -ERANGE;
+ 	ret = iommu_attach_device(h->domain, h->dev);
+ 	if (ret)
+@@ -1112,12 +1161,26 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
+ 		dev_err(h->dev, "H16 private surfaces require a coherent client\n");
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (!size || !IS_ALIGNED(size, SZ_16K) || !IS_ALIGNED(dva, SZ_16K) ||
++	if (!size || !IS_ALIGNED(size, SZ_16K) || (dva && !IS_ALIGNED(dva, SZ_16K)) ||
+ 	    PAGE_SIZE > SZ_16K)
+ 		return -EINVAL;
+ 	m = kzalloc_obj(*m);
+ 	if (!m)
+ 		return -ENOMEM;
++	if (!dva) {
++		mutex_lock(&h->window_lock);
++		ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size, SZ_16K, 0, 0,
++						  ANE_H16_PROGRAM_WINDOW, DRM_MM_INSERT_LOW);
++		if (!ret) {
++			m->has_range = true;
++			dva = h->program_start + m->range.start;
++		}
++		mutex_unlock(&h->window_lock);
++		if (ret) {
++			kfree(m);
++			return ret;
++		}
++	}
+ 	m->size = size;
+ 	m->dva = dva;
+ 	list_add_tail(&m->node, &h->mappings);
+@@ -1159,17 +1222,14 @@ static int ane_h16_alloc_at(void *ctx, u64 dva, size_t size, struct ane_fw_surfa
+ static int ane_h16_program_map(void *ctx, size_t size, bool write, struct ane_fw_surface *out)
+ {
+ 	struct ane_h16_device *h = ctx;
+-	u64 dva = h->program_next;
+ 	int ret;
+ 
+-	if (!size || size > h->program_end - dva)
+-		return -ENOSPC;
+-	/* A failed mapping keeps its range; DVAs are never reused before reset. */
+-	h->program_next += size;
+-	ret = ane_h16_alloc_prot(h, dva, size,
++	if (!size || !IS_ALIGNED(size, SZ_16K))
++		return -EINVAL;
++	ret = ane_h16_alloc_prot(h, 0, size,
+ 				 IOMMU_READ | IOMMU_CACHE | (write ? IOMMU_WRITE : 0), out);
+ 	if (!ret)
+-		dev_info(h->dev, "H16 program mapping %llx bytes %zx%s\n", dva, size,
++		dev_info(h->dev, "H16 program mapping %llx bytes %zx%s\n", out->dva, size,
+ 			 write ? " writable" : "");
+ 	return ret;
+ }
+@@ -1269,15 +1329,24 @@ static void ane_h16_pause(void *ctx, u64 waited_ns)
+ 		ane_fw_poll_pause(waited_ns);
+ }
+ 
+-static void ane_h16_service(void *ctx)
++static int ane_h16_service_check(struct ane_h16_device *h,
++				 unsigned int *mbox_handled)
+ {
+-	struct ane_h16_device *h = ctx;
++	unsigned int handled;
+ 	int ret;
+ 
+-	ane_h16_mailbox(h);
++	handled = ane_h16_mailbox_drain(h);
++	if (mbox_handled)
++		*mbox_handled = handled;
+ 	ret = ane_h16_faults(&h->boot, false);
+ 	if (ret)
+ 		ane_fw_transport_fail(&h->boot.transport, ret);
++	return ret;
++}
++
++static void ane_h16_service(void *ctx)
++{
++	ane_h16_service_check(ctx, NULL);
+ }
+ 
+ static void ane_h16_relax(void *ctx, u64 waited_ns)
+@@ -1412,6 +1481,361 @@ static const struct ane_h16_session_ops ane_h16_session_ops = {
+ 	.wake = ane_h16_wake,
+ };
+ 
++/*
++ * The ISP peer (<linux/soc/apple/ane.h>). The engine wakes on attach via
++ * ane_h16_session_enter(), stays unparked while attached, and gives the
++ * firmware the ISP's rings, networks (AFPP), and doorbell. The firmware asks
++ * for the ISP's surfaces by ID on SHAREDMALLOC; they are mapped from the
++ * program window and unmapped when the firmware frees them or the peer
++ * detaches.
++ */
++static int ane_h16_peer_map_pages(struct ane_h16_device *h, u32 id, struct sg_table *sgt,
++				  size_t size, u64 *dva)
++{
++	struct ane_h16_peer_map *m;
++	ssize_t mapped;
++	int ret;
++
++	if (!size || !IS_ALIGNED(size, SZ_16K))
++		return -EINVAL;
++	m = kzalloc_obj(*m);
++	if (!m)
++		return -ENOMEM;
++	m->id = id;
++	m->size = size;
++	mutex_lock(&h->window_lock);
++	ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size, SZ_16K, 0, 0,
++					  ANE_H16_PROGRAM_WINDOW, DRM_MM_INSERT_LOW);
++	if (!ret) {
++		m->dva = h->program_start + m->range.start;
++		list_add_tail(&m->node, &h->peer_maps);
++	}
++	mutex_unlock(&h->window_lock);
++	if (ret) {
++		kfree(m);
++		return ret;
++	}
++	/* A failed call has already unmapped what it mapped. */
++	mapped = iommu_map_sgtable(h->domain, m->dva, sgt,
++				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
++	if (mapped != (ssize_t)size) {
++		if (mapped > 0)
++			iommu_unmap(h->domain, m->dva, mapped);
++		mutex_lock(&h->window_lock);
++		list_del(&m->node);
++		drm_mm_remove_node(&m->range);
++		mutex_unlock(&h->window_lock);
++		kfree(m);
++		return mapped < 0 ? mapped : -EIO;
++	}
++	*dva = m->dva;
++	return 0;
++}
++
++/* iommu_unmap() ends with the TLB invalidation: the engine can't reach it after. */
++static void ane_h16_peer_unmap_one(struct ane_h16_device *h, struct ane_h16_peer_map *m)
++{
++	iommu_unmap(h->domain, m->dva, m->size);
++	mutex_lock(&h->window_lock);
++	list_del(&m->node);
++	drm_mm_remove_node(&m->range);
++	mutex_unlock(&h->window_lock);
++	if (m->id && h->peer.ops->put_surface)
++		h->peer.ops->put_surface(h->peer.ctx, m->id);
++	kfree(m);
++}
++
++/* SHAREDMALLOC asks for the peer's surface id: under the session lock. */
++static int ane_h16_peer_map(void *ctx, u32 id, u64 *dva, u64 *size)
++{
++	struct ane_h16_device *h = ctx;
++	struct sg_table *sgt;
++	size_t bytes;
++	int ret;
++
++	if (!h->peer_on || !id)
++		return -ENODEV;
++	ret = h->peer.ops->get_surface(h->peer.ctx, id, &sgt, &bytes);
++	if (ret)
++		return ret;
++	ret = ane_h16_peer_map_pages(h, id, sgt, bytes, dva);
++	if (ret) {
++		if (h->peer.ops->put_surface)
++			h->peer.ops->put_surface(h->peer.ctx, id);
++		return ret;
++	}
++	*size = bytes;
++	dev_dbg(h->dev, "H16 peer surface %#x mapped at %#llx, %zx bytes\n", id, *dva, bytes);
++	return 0;
++}
++
++static int ane_h16_peer_unmap(void *ctx, u64 dva)
++{
++	struct ane_h16_device *h = ctx;
++	struct ane_h16_peer_map *m, *found = NULL;
++
++	mutex_lock(&h->window_lock);
++	list_for_each_entry(m, &h->peer_maps, node) {
++		if (m->id && m->dva == dva) {
++			found = m;
++			break;
++		}
++	}
++	mutex_unlock(&h->window_lock);
++	if (!found)
++		return -ENOENT;
++	dev_dbg(h->dev, "H16 peer surface %#x unmapped\n", found->id);
++	ane_h16_peer_unmap_one(h, found);
++	return 0;
++}
++
++static void ane_h16_peer_unmap_all(struct ane_h16_device *h)
++{
++	struct ane_h16_peer_map *m, *next;
++
++	list_for_each_entry_safe(m, next, &h->peer_maps, node)
++		ane_h16_peer_unmap_one(h, m);
++}
++
++/* With a peer attached the channel IRQ stays enabled between waits. */
++static void ane_h16_peer_arm(struct ane_h16_device *h)
++{
++	scoped_guard(spinlock_irqsave, &h->irq_lock) {
++		if (READ_ONCE(h->peer_on) && h->irq_wait && !h->irq_armed &&
++		    !READ_ONCE(h->boot.quarantined) &&
++		    ane_h16_session_can_service(&h->session)) {
++			h->irq_armed = true;
++			enable_irq(h->irq);
++		}
++	}
++}
++
++static void ane_h16_peer_work(struct work_struct *work)
++{
++	struct ane_h16_device *h = container_of(work, struct ane_h16_device, peer_work);
++	bool rearm = false, serviced = false, storm = false;
++	unsigned int mbox = 0;
++	u32 pending = 0;
++	int ret = 0;
++
++	mutex_lock(h->session.lock);
++	if (h->peer_on && !READ_ONCE(h->boot.quarantined) &&
++	    ane_h16_session_can_service(&h->session)) {
++		ane_h16_service_check(h, &mbox);
++		ret = ane_h16_session_service(&h->session, &pending, &serviced);
++		if (!ret) {
++			ret = ane_h16_session_peer_irq_account(&h->session,
++							       serviced || mbox > 0);
++			storm = !!ret;
++		}
++		if (ret) {
++			ane_fw_transport_fail(&h->boot.transport, ret);
++			if (storm)
++				dev_err(h->dev,
++					"H16 peer IRQ storm (%u empty IRQs, irq_status %#x); masking IRQ\n",
++					h->session.peer_empty_irqs, pending);
++			ane_h16_faults(&h->boot, true);
++			ane_h16_session_dump_fwlog(&h->session);
++			WRITE_ONCE(h->boot.quarantined, true);
++			WRITE_ONCE(h->session.quarantined, true);
++		}
++		rearm = !ret && h->peer_on && !READ_ONCE(h->boot.quarantined) &&
++			ane_h16_session_can_service(&h->session);
++	}
++	mutex_unlock(h->session.lock);
++	if (ret) {
++		ane_h16_irq_wait_set(h, false);
++		if (!storm)
++			dev_err_ratelimited(h->dev, "H16 peer service failed, error %d\n", ret);
++	} else if (rearm) {
++		ane_h16_peer_arm(h);
++	}
++}
++
++/* A peer's hold on the engine: the device and, for system sleep order, a link. */
++struct apple_ane {
++	struct ane_h16_device *h;
++	struct device_link *link;
++};
++
++struct apple_ane *apple_ane_get(struct device *dev)
++{
++	struct device_node *np = of_parse_phandle(dev->of_node, "apple,ane", 0);
++	struct ane_h16_device *h, *found = NULL;
++	struct apple_ane *ane;
++
++	if (!np)
++		return NULL;
++	if (!of_device_is_available(np)) {
++		of_node_put(np);
++		return NULL;
++	}
++	scoped_guard(mutex, &ane_h16_lock) {
++		list_for_each_entry(h, &ane_h16_devices, node) {
++			if (h->dev->of_node == np && READ_ONCE(h->program_ready) &&
++			    h->session.lock) {
++				found = h;
++				get_device(h->dev);
++				break;
++			}
++		}
++	}
++	of_node_put(np);
++	if (!found)
++		return ERR_PTR(-EAGAIN);
++	ane = kzalloc_obj(*ane);
++	if (!ane) {
++		put_device(found->dev);
++		return ERR_PTR(-ENOMEM);
++	}
++	ane->h = found;
++	/* System sleep: the peer suspends first and resumes last. */
++	ane->link = device_link_add(dev, found->dev, DL_FLAG_STATELESS);
++	if (!ane->link)
++		dev_warn(dev, "no device link to %s\n", dev_name(found->dev));
++	return ane;
++}
++EXPORT_SYMBOL_GPL(apple_ane_get);
++
++void apple_ane_put(struct apple_ane *ane)
++{
++	if (IS_ERR_OR_NULL(ane))
++		return;
++	if (ane->link)
++		device_link_del(ane->link);
++	put_device(ane->h->dev);
++	kfree(ane);
++}
++EXPORT_SYMBOL_GPL(apple_ane_put);
++
++int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *peer,
++			  phys_addr_t *doorbell, u32 *doorbell_value)
++{
++	struct ane_h16_device *h = ane->h;
++	const struct ane_fw_platform *soc = h->boot.soc;
++	struct resource *res;
++	u64 tx, rx, afpp = 0;
++	u32 mcache = 0;
++	int ret;
++
++	if (!peer || !peer->ops || !peer->ops->get_surface || !peer->tx || !peer->rx ||
++	    !peer->ring_size || peer->ring_size > U32_MAX || !peer->doorbell)
++		return -EINVAL;
++	res = platform_get_resource_byname(to_platform_device(h->dev), IORESOURCE_MEM,
++					   "engine");
++	if (!soc->peer_doorbell || !res)
++		return -EOPNOTSUPP;
++	/* Cancel any pending or in-flight idle park before entering the session. */
++	cancel_delayed_work_sync(&h->idle);
++	/* Wake from idle-parked if needed and enter with session.lock held. */
++	ret = ane_h16_session_enter(&h->session, false);
++	if (ret)
++		return ret;
++	if (h->peer_on) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	h->peer = *peer;
++	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
++	if (!ret)
++		ret = ane_h16_peer_map_pages(h, 0, peer->rx, peer->ring_size, &rx);
++	if (!ret && peer->networks)
++		ret = ane_h16_peer_map_pages(h, 0, peer->networks,
++					     ALIGN(peer->networks_size, SZ_16K), &afpp);
++	if (ret)
++		goto unmap;
++	h->peer_ep = (struct ane_h16_endpoint) {
++		.index = 0,
++		.tx_dva = tx,
++		.tx_size = peer->ring_size,
++		.rx_dva = rx,
++		.rx_size = peer->ring_size,
++		.doorbell = peer->doorbell,
++		.doorbell_value = peer->doorbell_value,
++		.afpp_dva = afpp,
++		.afpp_size = peer->networks ? peer->networks_size : 0,
++		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
++	};
++	/* Map requests may follow SET2 at once. */
++	h->session.peer_empty_irqs = 0;
++	WRITE_ONCE(h->peer_on, true);
++	ret = ane_h16_session_peer_set(&h->session, &h->peer_ep, &mcache);
++	if (ret) {
++		WRITE_ONCE(h->peer_on, false);
++		goto unmap;
++	}
++	mutex_unlock(h->session.lock);
++	/* Cancel any idle timer armed by ane_h16_wake() during cold wake. */
++	cancel_delayed_work_sync(&h->idle);
++	ane_h16_peer_arm(h);
++	*doorbell = res->start + soc->peer_doorbell;
++	*doorbell_value = soc->peer_doorbell_value;
++	dev_info(h->dev, "H16 peer endpoint set: rings %#llx/%#llx, networks %#llx/%#zx, mcache %#x\n",
++		 tx, rx, afpp, peer->networks ? peer->networks_size : 0, mcache);
++	return 0;
++unmap:
++	ane_h16_peer_unmap_all(h);
++unlock:
++	mutex_unlock(h->session.lock);
++	WRITE_ONCE(h->idle_since, ktime_get_ns());
++	ane_h16_idle_arm(h);
++	dev_err(h->dev, "H16 peer endpoint refused, error %d\n", ret);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(apple_ane_peer_attach);
++
++void apple_ane_peer_detach(struct apple_ane *ane)
++{
++	struct ane_h16_device *h = ane->h;
++	int ret;
++
++	mutex_lock(h->session.lock);
++	if (!h->peer_on) {
++		mutex_unlock(h->session.lock);
++		return;
++	}
++	/* The firmware asks to unmap the peer's surfaces while this settles. */
++	ret = ane_h16_session_peer_unset(&h->session, &h->peer_ep);
++	WRITE_ONCE(h->peer_on, false);
++	if (ret) {
++		/*
++		 * UNSET2 failed or the session was already quarantined: halt
++		 * the ANE CPU and keep the channel IRQ disabled before
++		 * returning to the peer, so the ANE cannot ring the peer's
++		 * doorbell after the peer's power domains drop.
++		 */
++		ane_h16_irq_wait_set(h, false);
++		if (h->engine_on && h->boot.build) {
++			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
++					     h->boot.build->cpu_control, 0);
++			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
++						  h->boot.build->cpu_control);
++			h->boot.transport_ops->write_barrier(h->boot.ctx);
++			usleep_range(50, 100);
++		}
++		WRITE_ONCE(h->boot.quarantined, true);
++		WRITE_ONCE(h->session.quarantined, true);
++	}
++	/*
++	 * What is left (the rings, and everything after a failed UNSET2) goes
++	 * too: a firmware still using it faults in the DART instead of
++	 * reaching memory the peer frees next.
++	 */
++	ane_h16_peer_unmap_all(h);
++	mutex_unlock(h->session.lock);
++	if (h->irq >= 0)
++		synchronize_irq(h->irq);
++	cancel_work_sync(&h->peer_work);
++	WRITE_ONCE(h->idle_since, ktime_get_ns());
++	if (!ret)
++		ane_h16_idle_arm(h);
++	if (ret)
++		dev_err(h->dev, "H16 peer endpoint unset failed, error %d; ANE CPU halted\n", ret);
++	else
++		dev_info(h->dev, "H16 peer endpoint unset\n");
++}
++EXPORT_SYMBOL_GPL(apple_ane_peer_detach);
++
+ static const struct ane_fw_transport_ops ane_h16_transport_ops = {
+ 	.load64 = ane_h16_load64,
+ 	.store64 = ane_h16_store64,
+@@ -1427,6 +1851,8 @@ static const struct ane_fw_transport_ops ane_h16_transport_ops = {
+ 	.refused = ane_h16_refused,
+ 	.shared_note = ane_h16_shared_note,
+ 	.stopped = ane_h16_cpu_stopped,
++	.peer_map = ane_h16_peer_map,
++	.peer_unmap = ane_h16_peer_unmap,
+ };
+ 
+ /* Pre-RUN rollback of everything a stage acquired. h itself stays. */
+@@ -1440,6 +1866,11 @@ static void ane_h16_release(struct ane_h16_device *h)
+ 	list_for_each_entry_safe_reverse(m, next, &h->mappings, node) {
+ 		if (m->mapped)
+ 			iommu_unmap(h->domain, m->dva, m->mapped);
++		if (m->has_range) {
++			mutex_lock(&h->window_lock);
++			drm_mm_remove_node(&m->range);
++			mutex_unlock(&h->window_lock);
++		}
+ 		if (m->cpu)
+ 			vunmap(m->cpu);
+ 		for (i = 0; i < m->blocks; i++)
+@@ -1511,6 +1942,9 @@ static irqreturn_t ane_h16_irq(int irq, void *data)
+ 		WRITE_ONCE(h->irq_seq, h->irq_seq + 1);
+ 	}
+ 	wake_up(&h->irq_wq);
++	if (READ_ONCE(h->peer_on) && !READ_ONCE(h->boot.quarantined) &&
++	    ane_h16_session_can_service(&h->session))
++		queue_work(system_unbound_wq, &h->peer_work);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -1555,7 +1989,10 @@ static void ane_h16_busy(void *ctx, bool busy)
+ 		ane_h16_release_floors(h);
+ 		/* Idle from the end of the last request on. */
+ 		WRITE_ONCE(h->idle_since, ktime_get_ns());
+-		ane_h16_idle_arm(h);
++		if (READ_ONCE(h->peer_on))
++			ane_h16_peer_arm(h);
++		else
++			ane_h16_idle_arm(h);
+ 		return;
+ 	}
+ 	apple_clpc_ane_set_active(h->clpc, true);
+@@ -1817,8 +2254,7 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
+ 		b->max_restarts = ANE_H16_STARTUP_RESTARTS;
+ 	}
+ 	h->shared_next = b->build->shared_dva;
+-	h->program_next = b->build->shared_dva + ANE_FW_SHARED_TOTAL;
+-	h->program_end = h->program_next + ANE_H16_PROGRAM_WINDOW;
++	h->program_start = b->build->shared_dva + ANE_FW_SHARED_TOTAL;
+ 	dev_info(h->dev, "H16 preload identity %s accepted\n", identity);
+ out:
+ 	vfree(second);
+@@ -1854,14 +2290,15 @@ static int ane_h16_program_stage(struct ane_h16_device *h)
+ 			ret);
+ 		return ret;
+ 	}
+-	h->program_ready = true;
++	WRITE_ONCE(h->program_ready, true);
+ 	ane_h16_irq_wait_set(h, true);
+ 	ane_h16_idle_arm(h);
+ 	if (READ_ONCE(h16_idle_off_ms) && h->boot.soc->sleep_cold && !h->boot.soc->sleep_warm)
+ 		dev_info(h->dev, "H16 ANE: powers off after %u ms idle with no program loaded\n",
+ 			 READ_ONCE(h16_idle_off_ms));
+-	dev_info(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_next,
+-		 h->program_end - 1, h->clpc ? ", CLPC input attached" : "");
++	dev_info(h->dev, "H16 stage 5 program window %llx..%llx%s\n", h->program_start,
++		 h->program_start + ANE_H16_PROGRAM_WINDOW - 1,
++		 h->clpc ? ", CLPC input attached" : "");
+ 	return 0;
+ }
+ 
+@@ -2073,7 +2510,12 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
+ 	h->irq = -1;
+ 	spin_lock_init(&h->irq_lock);
+ 	init_waitqueue_head(&h->irq_wq);
++	mutex_init(&h->window_lock);
+ 	INIT_LIST_HEAD(&h->mappings);
++	INIT_LIST_HEAD(&h->peer_maps);
++	INIT_WORK(&h->peer_work, ane_h16_peer_work);
++	/* Offsets from program_start, which the preload's build decides. */
++	drm_mm_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
+ 	h->boot.soc = soc;
+ 	/* The build, and with it the DVA layout, is chosen from the preload. */
+ 	h->boot.build = NULL;
+@@ -2105,6 +2547,7 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
+ 	debugfs_create_u64("irq_wakeups", 0400, h->debugfs, &h->irq_wakeups);
+ 	debugfs_create_u64("irq_timeouts", 0400, h->debugfs, &h->irq_timeouts);
+ 	platform_set_drvdata(pdev, h);
++	list_add_tail(&h->node, &ane_h16_devices);
+ 	/*
+ 	 * The IOMMU core left one runtime-PM vote on each DART for this device
+ 	 * (DL_FLAG_RPM_ACTIVE links), held until the device first suspends. The
+@@ -2121,6 +2564,7 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
+ 	goto unlock;
+ free:
+ 	dev_err(h->dev, "H16 DT description refused, error %d\n", ret);
++	drm_mm_takedown(&h->program_window);
+ 	kfree(h);
+ unlock:
+ 	mutex_unlock(&ane_h16_lock);
+@@ -2135,6 +2579,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
+ 		return;
+ 	/* Waits for the boot bring-up and any stage write in progress. */
+ 	cancel_work_sync(&h->start);
++	cancel_work_sync(&h->peer_work);
+ 	cancel_delayed_work_sync(&h->idle);
+ 	if (h->program_ready)
+ 		cancel_delayed_work_sync(&h->session.gate_work);
+@@ -2144,11 +2589,13 @@ void ane_h16_backend_remove(struct platform_device *pdev)
+ 		debugfs_remove_recursive(ane_h16_debugfs);
+ 		ane_h16_debugfs = NULL;
+ 	}
++	list_del_init(&h->node);
+ 	if (h->boot.ran || h->pinned) {
+ 		/* The module reference taken before RUN makes this unreachable by rmmod. */
+ 		dev_warn(h->dev, "H16 remove held; reboot reclaims firmware DMA\n");
+ 	} else {
+ 		ane_h16_release(h);
++		drm_mm_takedown(&h->program_window);
+ 		kfree(h);
+ 	}
+ 	mutex_unlock(&ane_h16_lock);
+diff --git a/include/linux/soc/apple/ane.h b/include/linux/soc/apple/ane.h
+new file mode 100644
+index 000000000..96fe1af85
+--- /dev/null
++++ b/include/linux/soc/apple/ane.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++#ifndef _LINUX_SOC_APPLE_ANE_H
++#define _LINUX_SOC_APPLE_ANE_H
++
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/scatterlist.h>
++#include <linux/types.h>
++
++/*
++ * A coprocessor whose firmware runs networks on the Neural Engine itself
++ * (the ISP's MLVNR). Both firmwares exchange messages on two rings the peer
++ * owns: the engine writes tx and the peer reads it, the peer writes rx. Each
++ * side rings the other's doorbell. The engine's firmware names the peer's
++ * surfaces by the IDs the peer's firmware got for them; get_surface returns
++ * the pages, which stay valid until put_surface or detach.
++ */
++struct apple_ane_peer_ops {
++	int (*get_surface)(void *ctx, u32 id, struct sg_table **sgt, size_t *size);
++	void (*put_surface)(void *ctx, u32 id);
++};
++
++struct apple_ane_peer {
++	const struct apple_ane_peer_ops *ops;
++	void *ctx;
++	struct sg_table *tx;
++	struct sg_table *rx;
++	size_t ring_size;
++	/* The peer's doorbell (physical) and the value that rings it. */
++	phys_addr_t doorbell;
++	u32 doorbell_value;
++	/*
++	 * The peer's networks file (the ISP's AFPP), loaded into the engine's
++	 * firmware before the endpoint: networks_size bytes at the start of
++	 * networks, which covers whole 16 KiB pages. NULL for none.
++	 */
++	struct sg_table *networks;
++	size_t networks_size;
++};
++
++struct apple_ane;
++
++#if IS_REACHABLE(CONFIG_DRM_ACCEL_ANE) && IS_ENABLED(CONFIG_DRM_ACCEL_ANE_ISP_LINK)
++/*
++ * The Neural Engine of the "apple,ane" phandle of dev, once its firmware
++ * serves requests: NULL without the phandle or with the engine disabled,
++ * -EAGAIN while it is not up yet.
++ */
++struct apple_ane *apple_ane_get(struct device *dev);
++void apple_ane_put(struct apple_ane *ane);
++/*
++ * Keep the engine up and give its firmware the peer's endpoint. Returns the
++ * engine's doorbell and value for the peer's firmware.
++ */
++int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *peer,
++			  phys_addr_t *doorbell, u32 *doorbell_value);
++/* Unset the endpoint, unmap every peer surface and let the engine idle. */
++void apple_ane_peer_detach(struct apple_ane *ane);
++#else
++static inline struct apple_ane *apple_ane_get(struct device *dev)
++{
++	return NULL;
++}
++
++static inline void apple_ane_put(struct apple_ane *ane) {}
++
++static inline int apple_ane_peer_attach(struct apple_ane *ane,
++					const struct apple_ane_peer *peer,
++					phys_addr_t *doorbell, u32 *doorbell_value)
++{
++	return -ENODEV;
++}
++
++static inline void apple_ane_peer_detach(struct apple_ane *ane) {}
++#endif
++#endif
+-- 
+2.55.0
+

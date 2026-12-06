@@ -1,17 +1,17 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-05, kernel `1.1708` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-06, kernel `1.1713` + `asahi-fwextract 0.9.2-1.610` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1708` (`601ead95cc73`, tree `d5d1f84aae78`), the carried kernel series is 1,137 patches (`0001`–`1137`: adding a dedicated second V4L2 Desk View camera device `1920x1440` NV12 at 15–30 fps in `1137` atop `1.1707`'s s2idle and G16 RT poller work in `1133`–`1136`).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1713` (`de5fcca2e683`, tree `d69500122698`), the carried kernel series is 1,141 patches (`0001`–`1141`: adding T8132 ISP<->ANE peer-coprocessor MLVNR support in `1138`–`1141` atop `1.1708`'s Desk View V4L2 camera device in `1137`).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1167 |
+| Dylan Ironside | 1171 |
 | Bartosz Nitka | 33 |
 | Erik Bourget | 27 |
-| Ryan Murray | 25 |
+| Ryan Murray | 26 |
 | RJ Skerry-Ryan | 8 |
 | Sean Dolbec | 6 |
 | Diljit Singh | 6 |
@@ -39,3 +39,4 @@ Additional credits:
 - `packages/aurora-audio/` uses the upstream J314/J504 speaker FIRs from `aurora-silicon/asahi-audio` (The Asahi Linux Contributors / Aurora Silicon); J604 speakers/protection also landed in official `omacom/omarchy-pkgs#4281` (Marcelo Alcantara, merged 2026-12-02).
 - `packages/mesa-aurora/` carries upstream Mesa (`aurora-silicon/mesa aurora-wip`), including `aurora-silicon/mesa#1470` (Ryan Murray) in `0014` alongside J604 G16G fragment, compute, memory, and Apple Interchange scanout patches.
 - `packages/pipewire/` patches upstream PipeWire (`1.6.11`, Wim Taymans and PipeWire contributors).
+- `asahi-fwextract/` carries upstream `aurora-silicon/aurora-installer` commits (`a88e1d1` H17 camera tuning, `34f90a5` BCM4388-C2 Wi-Fi, and `71205759c028` by Ryan Murray for local `ispane-<board>.afpp` extraction from the user's own macOS volume).
