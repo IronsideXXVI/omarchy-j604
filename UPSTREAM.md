@@ -1,29 +1,32 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-06** from GitHub (`96` merged — `93` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `55` open across upstream repositories; plus upstream `aurora-silicon/aurora-installer#360` commit `71205759c028` carried in `asahi-fwextract 0.9.2-1.610`). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-06** from GitHub (`99` merged — `96` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `58` open across upstream repositories; plus upstream `aurora-silicon/aurora-installer#360` commit `71205759c028` carried in `asahi-fwextract 0.9.2-1.610`). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-06)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 70 | 5 | 6 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 72 | 6 | 7 |
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 12 | 4 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
+| [aurora-silicon/avd-fw](https://github.com/aurora-silicon/avd-fw) | 1 | 0 | 0 |
 | [aurora-silicon/aurora-bless](https://github.com/aurora-silicon/aurora-bless) | 1 | 0 | 0 |
 | [aurora-silicon/asahi-audio](https://github.com/aurora-silicon/asahi-audio) | 0 | 0 | 0 |
 | [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs) | 4 | 12 | 1 |
-| [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) | 1 | 5 | 1 |
+| [omacom/omarchy-pkgs](https://github.com/omacom/omarchy-pkgs) | 1 | 7 | 0 |
 | [omacom/omarchy](https://github.com/omacom/omarchy) | 0 | 6 | 0 |
 | [omacom/omarchy-mac-installer](https://github.com/omacom/omarchy-mac-installer) | 1 | 0 | 0 |
-| [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 2 | 7 |
+| [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 8 | 1 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **96** | **34** | **21** |
+| **Total** | **99** | **43** | **15** |
 
-## Merged upstream (96)
+## Merged upstream (99)
 
 | Pull Request | Opened | Updated | Title |
 | --- | --- | --- | --- |
+| [aurora-silicon/linux#4776](https://github.com/aurora-silicon/linux/pull/4776) | 2026-12-06 | 2026-12-06 | soc: apple: sleep: step down T8132 AMCC1 planes and DCS channels |
+| [aurora-silicon/linux#4766](https://github.com/aurora-silicon/linux/pull/4766) | 2026-12-06 | 2026-12-06 | pmdomain: apple: gfx-tvm: enable T8132 SoC TVM domain |
 | [aurora-silicon/linux#4396](https://github.com/aurora-silicon/linux/pull/4396) | 2026-12-05 | 2026-12-05 | nvme: apple: power off T8132 ANS and APCIe during suspend-to-idle |
 | [aurora-silicon/linux#4395](https://github.com/aurora-silicon/linux/pull/4395) | 2026-12-05 | 2026-12-05 | soc: apple: sleep: clear T8132 post-deep PMGR domain leak and gate extra s2idle words |
 | [aurora-silicon/linux#4394](https://github.com/aurora-silicon/linux/pull/4394) | 2026-12-05 | 2026-12-05 | usb: dwc3: apple: stop idle USB controllers during suspend-to-idle |
@@ -110,6 +113,7 @@ Last synced **2026-12-06** from GitHub (`96` merged — `93` across `aurora-sili
 | [aurora-silicon/aura#405](https://github.com/aurora-silicon/aura/pull/405) | 2026-11-20 | 2026-11-21 | pcie: set up each root port's DBI at its own device |
 | [aurora-silicon/aura#271](https://github.com/aurora-silicon/aura/pull/271) | 2026-11-16 | 2026-11-27 | usb: dwc3: never handle events inside event handling |
 | [aurora-silicon/aura#269](https://github.com/aurora-silicon/aura/pull/269) | 2026-11-15 | 2026-11-29 | memory: report the firmware RO range on every chip that sets CTRR_C |
+| [aurora-silicon/avd-fw#12](https://github.com/aurora-silicon/avd-fw/pull/12) | 2026-12-06 | 2026-12-06 | queue: v5 tier 1 (T8132) SRAM aperture is +0x94000 |
 | [aurora-silicon/aurora-bless#6](https://github.com/aurora-silicon/aurora-bless/pull/6) | 2026-11-14 | 2026-11-17 | apple-nvram: reject v1/v2 input shorter than its headers |
 | [omacom/omarchy-mac-pkgs#250](https://github.com/omacom/omarchy-mac-pkgs/pull/250) | 2026-12-03 | 2026-12-03 | omarchy-mac: tune Apple ANS2 NVMe writeback and mq-deadline queue |
 | [omacom/omarchy-mac-pkgs#227](https://github.com/omacom/omarchy-mac-pkgs/pull/227) | 2026-12-01 | 2026-12-02 | omarchy-mac: switch mpv default to gpu-next over OpenGL and sync untouched defaults on upgrade |
@@ -121,31 +125,33 @@ Last synced **2026-12-06** from GitHub (`96` merged — `93` across `aurora-sili
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (55: 34 ready, 21 draft)
+## Open upstream (58: 43 ready, 15 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
-| [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | ready | 2026-12-03 | 2026-12-05 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
+| [aurora-silicon/linux#4778](https://github.com/aurora-silicon/linux/pull/4778) | ready | 2026-12-06 | 2026-12-06 | media: apple: isp: register Desk View as a second V4L2 video device |
+| [aurora-silicon/linux#4718](https://github.com/aurora-silicon/linux/pull/4718) | draft | 2026-12-06 | 2026-12-06 | media: apple: isp / accel/ane: enable MLVNR on T8132 (J604) and fix H16 peer races |
+| [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | ready | 2026-12-03 | 2026-12-06 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
 | [aurora-silicon/linux#4063](https://github.com/aurora-silicon/linux/pull/4063) | ready | 2026-12-03 | 2026-12-05 | sched/fair: raise misfit rotation interval to 16x base slice |
-| [aurora-silicon/linux#3988](https://github.com/aurora-silicon/linux/pull/3988) | ready | 2026-12-02 | 2026-12-05 | soc: apple: clpc: add DT-driven all-core window, slow-cluster cap, and J604 sustained power limit |
-| [aurora-silicon/linux#3880](https://github.com/aurora-silicon/linux/pull/3880) | ready | 2026-12-02 | 2026-12-05 | drm/apple: m4: settle BLM before entering idle cache on static transitions |
-| [aurora-silicon/linux#3420](https://github.com/aurora-silicon/linux/pull/3420) | draft | 2026-11-27 | 2026-12-02 | pmdomain: apple: pmc: hold the T8132 DCS and SoC floors while ProRes runs |
-| [aurora-silicon/linux#2696](https://github.com/aurora-silicon/linux/pull/2696) | draft | 2026-11-21 | 2026-12-05 | media: apple: avd: Program the T8132 AXI2AF bridge at power-up |
+| [aurora-silicon/linux#3988](https://github.com/aurora-silicon/linux/pull/3988) | ready | 2026-12-02 | 2026-12-06 | soc: apple: clpc: add DT-driven all-core window, slow-cluster cap, and J604 sustained power limit |
+| [aurora-silicon/linux#3880](https://github.com/aurora-silicon/linux/pull/3880) | ready | 2026-12-02 | 2026-12-06 | drm/apple: m4: settle BLM before entering idle cache on static transitions |
+| [aurora-silicon/linux#3420](https://github.com/aurora-silicon/linux/pull/3420) | draft | 2026-11-27 | 2026-12-06 | pmdomain: apple: pmc: hold the T8132 DCS and SoC floors while ProRes runs |
+| [aurora-silicon/linux#2696](https://github.com/aurora-silicon/linux/pull/2696) | draft | 2026-11-21 | 2026-12-06 | media: apple: avd: Program the T8132 AXI2AF bridge at power-up |
 | [aurora-silicon/linux#2020](https://github.com/aurora-silicon/linux/pull/2020) | draft | 2026-11-15 | 2026-11-26 | sched/fair: Treat a task that runs without sleeping on a smaller CPU as misfit |
-| [aurora-silicon/linux#1998](https://github.com/aurora-silicon/linux/pull/1998) | ready | 2026-11-15 | 2026-12-05 | PCI: apple: power the J604's empty SD card reader down, as macOS does |
-| [aurora-silicon/linux#1995](https://github.com/aurora-silicon/linux/pull/1995) | draft | 2026-11-15 | 2026-11-26 | media: apple: avd: decode 10-bit HEVC into P030 (new V4L2 format) |
-| [aurora-silicon/linux#1962](https://github.com/aurora-silicon/linux/pull/1962) | draft | 2026-11-15 | 2026-12-05 | PCI: apple: radio: take the radio SIDs from apple,managed-sids and admit port 2 |
+| [aurora-silicon/linux#1998](https://github.com/aurora-silicon/linux/pull/1998) | ready | 2026-11-15 | 2026-12-06 | PCI: apple: power the J604's empty SD card reader down, as macOS does |
+| [aurora-silicon/linux#1995](https://github.com/aurora-silicon/linux/pull/1995) | draft | 2026-11-15 | 2026-12-06 | media: apple: avd: decode 10-bit HEVC into P030 (new V4L2 format) |
+| [aurora-silicon/linux#1962](https://github.com/aurora-silicon/linux/pull/1962) | draft | 2026-11-15 | 2026-12-06 | PCI: apple: radio: take the radio SIDs from apple,managed-sids and admit port 2 |
 | [aurora-silicon/linux#1894](https://github.com/aurora-silicon/linux/pull/1894) | draft | 2026-11-14 | 2026-11-26 | ASoC: tas2764: J604 amplifier shutdown as macOS does it |
-| [aurora-silicon/mesa#1597](https://github.com/aurora-silicon/mesa/pull/1597) | ready | 2026-12-03 | 2026-12-05 | gallium/asahi: keep graphics contexts direct (unwrapped) on G16G |
-| [aurora-silicon/mesa#1596](https://github.com/aurora-silicon/mesa/pull/1596) | ready | 2026-12-03 | 2026-12-05 | asahi: keep agx_chip_gen9_extended_compression scoped to G17P |
-| [aurora-silicon/mesa#1560](https://github.com/aurora-silicon/mesa/pull/1560) | ready | 2026-12-02 | 2026-12-05 | agx: interleave provably disjoint shared-memory stores before workgroup barriers |
-| [aurora-silicon/mesa#1498](https://github.com/aurora-silicon/mesa/pull/1498) | ready | 2026-12-01 | 2026-12-05 | hk: specialize aligned uniform-stride multi-row compute loops on G16G |
-| [aurora-silicon/mesa#607](https://github.com/aurora-silicon/mesa/pull/607) | draft | 2026-11-21 | 2026-12-02 | asahi: compile border-free twins on G15G/S/C and G16G (gen-9 descriptors) |
-| [aurora-silicon/mesa#606](https://github.com/aurora-silicon/mesa/pull/606) | draft | 2026-11-21 | 2026-12-02 | asahi: evaluate uniform-only G16G fragment arithmetic per draw |
+| [aurora-silicon/mesa#1597](https://github.com/aurora-silicon/mesa/pull/1597) | ready | 2026-12-03 | 2026-12-06 | gallium/asahi: keep graphics contexts direct (unwrapped) on G16G |
+| [aurora-silicon/mesa#1596](https://github.com/aurora-silicon/mesa/pull/1596) | ready | 2026-12-03 | 2026-12-06 | asahi: keep agx_chip_gen9_extended_compression scoped to G17P |
+| [aurora-silicon/mesa#1560](https://github.com/aurora-silicon/mesa/pull/1560) | ready | 2026-12-02 | 2026-12-06 | agx: interleave provably disjoint shared-memory stores before workgroup barriers |
+| [aurora-silicon/mesa#1498](https://github.com/aurora-silicon/mesa/pull/1498) | ready | 2026-12-01 | 2026-12-06 | borealis: specialize aligned uniform-stride multi-row compute loops |
+| [aurora-silicon/mesa#607](https://github.com/aurora-silicon/mesa/pull/607) | draft | 2026-11-21 | 2026-12-06 | asahi: compile border-free twins on G15G/S/C and G16G (gen-9 descriptors) |
+| [aurora-silicon/mesa#606](https://github.com/aurora-silicon/mesa/pull/606) | draft | 2026-11-21 | 2026-12-06 | asahi: evaluate uniform-only G16G fragment arithmetic per draw |
 | [aurora-silicon/mesa#605](https://github.com/aurora-silicon/mesa/pull/605) | draft | 2026-11-21 | 2026-12-01 | asahi: G16G blend destination term first, uniform-only arithmetic before the pixel wait |
 | [aurora-silicon/mesa#604](https://github.com/aurora-silicon/mesa/pull/604) | draft | 2026-11-21 | 2026-12-01 | asahi: share negative-zero operands for AGX3B uniform clamps |
 | [aurora-silicon/aura#447](https://github.com/aurora-silicon/aura/pull/447) | draft | 2026-11-22 | 2026-11-26 | sptm-virt: keep the NV2 and world per-CPU state in the heap |
-| [aurora-silicon/aura#266](https://github.com/aurora-silicon/aura/pull/266) | draft | 2026-11-15 | 2026-11-26 | nvme: start a post-M4 ANS from off once, restart soon when the NVMe session needs a reboot |
+| [aurora-silicon/aura#266](https://github.com/aurora-silicon/aura/pull/266) | draft | 2026-11-15 | 2026-12-05 | nvme: start a post-M4 ANS from off once, restart soon when the NVMe session needs a reboot |
 | [omacom/omarchy-mac-pkgs#259](https://github.com/omacom/omarchy-mac-pkgs/pull/259) | ready | 2026-12-04 | 2026-12-04 | omarchy-mac: add hardware True Tone daemon using DCP panel_adaptation |
 | [omacom/omarchy-mac-pkgs#251](https://github.com/omacom/omarchy-mac-pkgs/pull/251) | ready | 2026-12-03 | 2026-12-03 | omarchy-mac: tune Apple ANS2 Btrfs async discard and boot-time fstrim |
 | [omacom/omarchy-mac-pkgs#246](https://github.com/omacom/omarchy-mac-pkgs/pull/246) | ready | 2026-12-03 | 2026-12-04 | omarchy-mac-boot, omarchy-mac: persist LUKS2 allow-discards and enable fstrim.timer |
@@ -158,25 +164,26 @@ Last synced **2026-12-06** from GitHub (`96` merged — `93` across `aurora-sili
 | [omacom/omarchy-mac-pkgs#143](https://github.com/omacom/omarchy-mac-pkgs/pull/143) | ready | 2026-11-15 | 2026-12-01 | omarchy-mac: give Apple Silicon power profiles the CPU frequency floor |
 | [omacom/omarchy-mac-pkgs#142](https://github.com/omacom/omarchy-mac-pkgs/pull/142) | ready | 2026-11-14 | 2026-11-21 | Follow the room light with the keyboard backlight |
 | [omacom/omarchy-mac-pkgs#134](https://github.com/omacom/omarchy-mac-pkgs/pull/134) | draft | 2026-11-12 | 2026-12-03 | Name the 14-inch MacBook Pro M4 panel: 10-bit, Display P3 |
-| [omacom/omarchy-mac-pkgs#133](https://github.com/omacom/omarchy-mac-pkgs/pull/133) | ready | 2026-11-12 | 2026-11-30 | Wait only for the replayed input events before the passphrase prompt |
-| [omacom/omarchy-pkgs#4266](https://github.com/omacom/omarchy-pkgs/pull/4266) | ready | 2026-12-01 | 2026-12-03 | omarchy-mlx 0.7.55-1: bump to v0.7.55 and gate private ICD to M1/M2 GPUs |
+| [omacom/omarchy-mac-pkgs#133](https://github.com/omacom/omarchy-mac-pkgs/pull/133) | ready | 2026-11-12 | 2026-12-06 | Wait only for the replayed input events before the passphrase prompt |
+| [omacom/omarchy-pkgs#4931](https://github.com/omacom/omarchy-pkgs/pull/4931) | ready | 2026-12-06 | 2026-12-06 | triforce-lv2: backport upstream steering vector phase fix (0.3.2-3) |
+| [omacom/omarchy-pkgs#4266](https://github.com/omacom/omarchy-pkgs/pull/4266) | ready | 2026-12-01 | 2026-12-06 | omarchy-mlx 0.7.55-1: bump to v0.7.55 and gate private ICD to M1/M2 GPUs |
 | [omacom/omarchy-pkgs#3340](https://github.com/omacom/omarchy-pkgs/pull/3340) | ready | 2026-11-23 | 2026-12-02 | hyprland 0.57.2-13: allocate the blur stencil as a stencil-only texture |
 | [omacom/omarchy-pkgs#3259](https://github.com/omacom/omarchy-pkgs/pull/3259) | ready | 2026-11-22 | 2026-12-02 | hyprland 0.57.2-13: render the groupbar gradient textures one pixel wide |
 | [omacom/omarchy-pkgs#3180](https://github.com/omacom/omarchy-pkgs/pull/3180) | ready | 2026-11-21 | 2026-12-02 | hyprland: keep wl-output-global-grace.patch from crashing the unit tests |
-| [omacom/omarchy-pkgs#3141](https://github.com/omacom/omarchy-pkgs/pull/3141) | ready | 2026-11-20 | 2026-11-20 | aurora-fwextract: keep the M4-family Wi-Fi firmware and camera tuning |
-| [omacom/omarchy-pkgs#2758](https://github.com/omacom/omarchy-pkgs/pull/2758) | draft | 2026-11-14 | 2026-12-03 | omarchy-power-profiles-daemon: Apple Silicon CPU profiles as macOS runs them |
-| [omacom/omarchy#19590](https://github.com/omacom/omarchy/pull/19590) | ready | 2026-11-20 | 2026-11-22 | Let the balanced CPU floor follow the smallest core |
+| [omacom/omarchy-pkgs#3141](https://github.com/omacom/omarchy-pkgs/pull/3141) | ready | 2026-11-20 | 2026-12-06 | aurora-fwextract: keep M4-family Wi-Fi firmware, camera tuning, and camera ANE networks |
+| [omacom/omarchy-pkgs#2758](https://github.com/omacom/omarchy-pkgs/pull/2758) | ready | 2026-11-14 | 2026-12-06 | omarchy-power-profiles-daemon: Apple Silicon CPU profiles as macOS runs them |
+| [omacom/omarchy#19590](https://github.com/omacom/omarchy/pull/19590) | ready | 2026-11-20 | 2026-12-06 | Let the balanced CPU floor follow the smallest core |
 | [omacom/omarchy#18583](https://github.com/omacom/omarchy/pull/18583) | ready | 2026-11-12 | 2026-11-24 | Keep the keyboard backlight's restore level across a reboot |
 | [omacom/omarchy#18582](https://github.com/omacom/omarchy/pull/18582) | ready | 2026-11-12 | 2026-11-17 | Give a built-in panel the monitor settings its platform package names |
 | [omacom/omarchy#18228](https://github.com/omacom/omarchy/pull/18228) | ready | 2026-11-09 | 2026-12-03 | Retry the kyber write while a sibling disk switches scheduler |
 | [omacom/omarchy#18177](https://github.com/omacom/omarchy/pull/18177) | ready | 2026-11-08 | 2026-12-02 | Let a platform leave keys its keyboards lack out of the keybindings menu |
 | [omacom/omarchy#18176](https://github.com/omacom/omarchy/pull/18176) | ready | 2026-11-08 | 2026-11-22 | Blur the Glassy bar from the cached wallpaper blur |
-| [omacom/libva-v4l2_request#124](https://github.com/omacom/libva-v4l2_request/pull/124) | draft | 2026-11-22 | 2026-11-22 | tests: do not read the interrupt fixture's pid file half written |
-| [omacom/libva-v4l2_request#123](https://github.com/omacom/libva-v4l2_request/pull/123) | draft | 2026-11-22 | 2026-11-22 | tests: let resource-campaign accept heap growth the allocator accounts for |
-| [omacom/libva-v4l2_request#122](https://github.com/omacom/libva-v4l2_request/pull/122) | draft | 2026-11-22 | 2026-11-22 | ci: lower vm.mmap_rnd_bits for the 20.04 sanitizer job |
-| [omacom/libva-v4l2_request#121](https://github.com/omacom/libva-v4l2_request/pull/121) | draft | 2026-11-22 | 2026-11-22 | ci: strip the project prefix from meson test --list |
-| [omacom/libva-v4l2_request#120](https://github.com/omacom/libva-v4l2_request/pull/120) | draft | 2026-11-22 | 2026-11-22 | ci: give cppcheck libva's va_version.h |
-| [omacom/libva-v4l2_request#118](https://github.com/omacom/libva-v4l2_request/pull/118) | draft | 2026-11-22 | 2026-11-22 | context: when every rebind spare is busy, wait for the first to free |
-| [omacom/libva-v4l2_request#117](https://github.com/omacom/libva-v4l2_request/pull/117) | ready | 2026-11-22 | 2026-11-22 | context: decode into an idle CAPTURE buffer instead of waiting on a busy surface |
-| [omacom/libva-v4l2_request#116](https://github.com/omacom/libva-v4l2_request/pull/116) | ready | 2026-11-21 | 2026-11-24 | ci: pin the x86_64 jobs to ubuntu-24.04 |
-| [omacom/libva-v4l2_request#115](https://github.com/omacom/libva-v4l2_request/pull/115) | draft | 2026-11-16 | 2026-11-24 | encode: H.264/HEVC on V4L2 stateful encoders, packed sequence header for H.264 only |
+| [omacom/libva-v4l2_request#124](https://github.com/omacom/libva-v4l2_request/pull/124) | ready | 2026-11-22 | 2026-12-06 | tests: do not read the interrupt fixture's pid file half written |
+| [omacom/libva-v4l2_request#123](https://github.com/omacom/libva-v4l2_request/pull/123) | ready | 2026-11-22 | 2026-12-06 | tests: let resource-campaign accept heap growth the allocator accounts for |
+| [omacom/libva-v4l2_request#122](https://github.com/omacom/libva-v4l2_request/pull/122) | ready | 2026-11-22 | 2026-12-06 | ci: lower vm.mmap_rnd_bits for the 20.04 sanitizer job |
+| [omacom/libva-v4l2_request#121](https://github.com/omacom/libva-v4l2_request/pull/121) | ready | 2026-11-22 | 2026-12-06 | ci: strip the project prefix from meson test --list |
+| [omacom/libva-v4l2_request#120](https://github.com/omacom/libva-v4l2_request/pull/120) | ready | 2026-11-22 | 2026-12-06 | ci: give cppcheck libva's va_version.h |
+| [omacom/libva-v4l2_request#118](https://github.com/omacom/libva-v4l2_request/pull/118) | ready | 2026-11-22 | 2026-12-06 | context: when every rebind spare is busy, wait for the first to free |
+| [omacom/libva-v4l2_request#117](https://github.com/omacom/libva-v4l2_request/pull/117) | ready | 2026-11-22 | 2026-12-06 | context: decode into an idle CAPTURE buffer instead of waiting on a busy surface |
+| [omacom/libva-v4l2_request#116](https://github.com/omacom/libva-v4l2_request/pull/116) | ready | 2026-11-21 | 2026-12-06 | ci: pin the x86_64 jobs to ubuntu-24.04 |
+| [omacom/libva-v4l2_request#115](https://github.com/omacom/libva-v4l2_request/pull/115) | draft | 2026-11-16 | 2026-12-06 | encode: H.264/HEVC on V4L2 stateful encoders, packed sequence header for H.264 only |
