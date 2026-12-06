@@ -2,6 +2,16 @@
 
 **Current release status (2026-12-06):** `linux-aurora` `1.1713` (primary slot, `de5fcca2e683`, tree `d69500122698`, `k1713stage c86fbb9a/9e40f343`, 1,141 patches over `aurora-silicon/linux da8e1acf3656`) is the live GOOD kernel (with rollback `linux-aurora-next` alternate slot preserved at `1.1707` `350ae0b59c77`), paired with `asahi-fwextract` `0.9.2-1.610`, `mesa-aurora` / `vulkan-aurora` `1.8327` (`aurora-silicon/mesa 4f2853ac8250`), `pipewire` `1:1.6.11-2.604`, `omarchy-mac` `0.2.7-2.46`, `omarchy-mlx` / `omarchy-mlx-vulkan` `0.7.55-3.604`, `aurora-audio` `4.1.aurora3-6.606`, `omarchy-power-profiles-daemon` `0.30-11.604`, and `hyprland` `0.57.2-21.607` (installed package set `885e24bc961268f9`, 956 packages, `boot 996f110a`). Live bare-metal parity against native macOS on the same J604 stands at **100.0%** overall parity score (**55/65 DONE [84.6%]**, **56/65 read**, **`39/39` numeric `PCT` rows ≥100% DONE**, **`0` below 100%**, **`0` PROV**, **`0` NO-READ**, **`0` open issues**; **`15` MATCH**, **`1` EVIDENCE** [Row 19 `s2idle` `243.8 mW` T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`], **all `55/55` no-hands rows closed** including **5/5 Camera rows**, leaving only `9` Step 5 `HANDS` + `1` SD card reader [`Row 50`, `NO-MATCH`, slot empty]; see [`PARITY-NOW.md`](PARITY-NOW.md) and [`PARITY-NOW.png`](PARITY-NOW.png)).
 
+**2026-12-06 22:10 UTC: Upstream PR sweep synced — `103` merged (`+4` since `11:00 UTC`, reaching `100` across `aurora-silicon/*` + `omacom/*`) and `54` open (`40` ready, `14` draft; see [`UPSTREAM.md`](UPSTREAM.md)).**
+- **4 newly merged upstream PRs (`2026-12-06`):**
+  - `aurora-silicon/linux#4778`: `media: apple: isp: register Desk View as a second V4L2 video device` (merged `12:59 UTC`).
+  - `omacom/omarchy-mac-pkgs#229`: `omarchy-mac: restore 5-second audio suspend timeout on J604` (merged `20:25 UTC`).
+  - `omacom/omarchy-mac-pkgs#235`: `omarchy-mac: reduce steady-state idle timer wakeups` (merged `20:25 UTC`).
+  - `omacom/omarchy-mac-pkgs#133`: `Wait only for the replayed input events before the passphrase prompt` (merged `20:41 UTC`).
+- **Promoted Draft → Ready:** `aurora-silicon/linux#4718` rebased onto merged `#4445` `main` (`6443719ff2f8`, 4 commits), retitled `media: apple: isp / accel/ane: enable MLVNR on T8132 (J604) and bound empty peer IRQs`, and promoted to **ready**.
+- **Updated open PRs (`2026-12-06`):** `omacom/omarchy#18176`, `#18177`, `#18228`, `#18583`, `#19590`; `omacom/omarchy-mac-pkgs#134`, `#142`, `#230`; `aurora-silicon/linux#3988`.
+- **Live totals across upstream repositories:** `103` merged (`100` across `aurora-silicon/*` + `omacom/*`, `2` in `joshuaswarren/omarchy-mlx`, `1` in `chadmed/triforce`) and `54` open (`40` ready, `14` draft).
+
 **2026-12-06 11:00 UTC: Upstream PR sweep synced — `99` merged (`+3` today) and `58` open (`43` ready, `15` draft; see [`UPSTREAM.md`](UPSTREAM.md)).**
 - **3 newly merged upstream PRs (`2026-12-06`):**
   - `aurora-silicon/avd-fw#12`: `queue: v5 tier 1 (T8132) SRAM aperture is +0x94000` (completing all 15/15 `avd-fw` patches upstream).
