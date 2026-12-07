@@ -1,12 +1,12 @@
 # PARITY-NOW: J604 Omarchy vs macOS, one line per hardware block (ROWS, Nov 14 18:35Z; GOOD = linux-aurora-next 1.910; brought to 1.929 by UP 1200Z Nov 15, lead 11:54Z: rows 6 19 20 23 27 28 31 43 50 52 53 54 + new 56 57; row 20 to 1.932 by UP 1450Z; row 20 to 1.934 by UP 1548Z; GOOD = linux-aurora 1.946 (K2 24283, committed 03:45Z Nov 16), TRAIN MEASURE k946 24376; row 53 to 1.945 + new row 58 by UP 0402Z Nov 16; GOOD = linux-aurora-next 1.947 (K2 25168/25178, committed 04:55Z Nov 16, try 2 after the gate pin, lead-788 25031), TRAIN MEASURE k947 25276 (GPU 41 / CPU 99 / RAM 100 / DISPLAY 104; reboot 221 s); row 58 note by UP 0510Z Nov 16)
 
 INSTALLED-SET sha256 cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines)
-INSTALLED-SET-NOW sha256 cc4396009acab64c47b7ba1f4532119f3dad1023acf81902087c65e94d4b6c03 (956 lines; live 1.1716 primary-slot GOOD + aura 1.620 Omarchy boot logo on 26B131, k1716stage)
+INSTALLED-SET-NOW sha256 32cfd01a5f0f86d6590b8da3333cc650d86438f31527cd317fd77bb1d256e5bf (956 lines; live 1.1717 primary-slot GOOD (#2797 dirtyfb) + aura 1.620 on 26B131, k1717stage)
 <!-- ITEM55-TABLE BEGIN v2 -->
-GOOD: linux-aurora 1.1716 (4170938d5e57)
-DATE: 2026-12-07 2238Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
+GOOD: linux-aurora 1.1717 (6f9905626b48)
+DATE: 2026-12-07 2347Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
 ISET: cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines; GAP4 l.90951)
-NOTE: GOOD 1.1716 (set cc4396009acab64c, 956 pkgs: aura 1.620, mesa 1.8327, pipewire 1.6.11-2.604, omarchy-mac 2.46, mlx 0.7.55-3.604, audio 6.606, fwextract 1.610; 26B131 FW).
+NOTE: GOOD 1.1717 (set 32cfd01a5f0f86d6, 956 pkgs: aura 1.620, mesa 1.8327, pipewire 1.6.11-2.604, omarchy-mac 2.46, mlx 0.7.55-3.604, audio 6.606, fwextract 1.610; 26B131 FW).
 | Row | Name | Native | Ours | Unit | Dir | % | State | N | Note | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8 | GPU idle power-off | 100.00 | 100.00 | pct off | hi | 100.0 | PCT | 30 | n 30/30; PARITY, two-counter label (l.482 control); min 99.77 vs 99.80 | l.114925 |

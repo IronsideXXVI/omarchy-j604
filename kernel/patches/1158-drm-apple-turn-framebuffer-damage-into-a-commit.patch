@@ -1,0 +1,129 @@
+From 6f9905626b48e76f10b371dab2d75d9f6df6f65c Mon Sep 17 00:00:00 2001
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Fri, 27 Nov 2026 17:25:44 +0000
+Subject: [PATCH] drm/apple: turn framebuffer damage into a commit
+
+On the M4 internal panel, after idle_cache_ms (1000 ms by default)
+without a flip, the DCP presents a cached copy of the last frame until
+the next swap. A client that draws straight into the scanout buffer
+without flipping (such as fbcon or a DIRTYFB caller) is never seen once
+the idle cache activates because appledrm's framebuffers were created
+with drm_gem_fb_create(), which has no dirty hook, so drm_fbdev_dma
+used its unshadowed path and generated no damage.
+
+Ask the display backend instead. Add dcp_caches_scanout(), which is true
+for a firmware interface that may keep presenting a cached copy of the
+last swapped frame (the M4 IOMFB backend with its idle cache). When one
+of the device's CRTCs is driven by such a backend, apple_fb_create()
+creates framebuffers with drm_gem_fb_create_with_dirty(), as the dcpext
+shadow driver already does. drm_fbdev_dma then takes its shadowed,
+deferred-I/O path and each damage batch reaches
+drm_atomic_helper_dirtyfb(), causing an iomfb_m4_present() that leaves
+and re-arms the idle cache.
+
+Interfaces that scan the framebuffer out already show drawing without a
+swap and continue to receive plain framebuffers from drm_gem_fb_create().
+The T8132 external CRTCs are not apple_crtcs and their presents never
+enter the idle cache, so they are skipped.
+
+This removes the need for appledrm.idle_cache_ms=0 on console-only
+systems and fixes frozen console/Plymouth updates under idle caching.
+
+Closes: https://github.com/aurora-silicon/linux/issues/1185
+Link: https://github.com/aurora-silicon/linux/pull/2797
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+(cherry picked from aurora-silicon/linux PR #2797, merge commit
+2a4d761a8394ad0c3fc06934184d4cc6daeaa60e; squashes d4001bd6c15c and
+e4594e2bab08)
+---
+ drivers/gpu/drm/apple/apple_drv.c | 29 ++++++++++++++++++++++++++++-
+ drivers/gpu/drm/apple/dcp.c       | 14 ++++++++++++++
+ drivers/gpu/drm/apple/dcp.h       |  1 +
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index c7b4fe9ca..fa977aaa8 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -784,13 +784,40 @@ static int apple_atomic_commit(struct drm_device *dev,
+ 	return ret;
+ }
+ 
++/*
++ * A firmware interface that caches scanout (dcp_caches_scanout(): the M4 idle
++ * cache) keeps presenting a copy of a frame that has stopped flipping, so a
++ * client that draws into the scanout buffer without a flip (fbcon, a DIRTYFB
++ * caller) is not seen. Give such devices framebuffers with the dirty hook:
++ * the damage becomes a commit, and the fbdev emulation takes its shadowed,
++ * deferred-I/O path. Interfaces that scan the buffer out already show that
++ * drawing; they keep the plain framebuffers, with no shadow copy and no
++ * commit per console update.
++ */
++static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
++					       struct drm_file *file,
++					       const struct drm_format_info *info,
++					       const struct drm_mode_fb_cmd2 *mode_cmd)
++{
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, dev) {
++		/* The T8132 external CRTCs are not apple_crtcs. */
++		if (!t8132_ext_crtc(crtc) &&
++		    dcp_caches_scanout(to_apple_crtc(crtc)->dcp))
++			return drm_gem_fb_create_with_dirty(dev, file, info, mode_cmd);
++	}
++
++	return drm_gem_fb_create(dev, file, info, mode_cmd);
++}
++
+ static const struct drm_mode_config_funcs apple_mode_config_funcs = {
+ 	.atomic_state_alloc	= apple_atomic_state_alloc,
+ 	.atomic_state_clear	= apple_atomic_state_clear,
+ 	.atomic_state_free	= apple_atomic_state_free,
+ 	.atomic_check		= drm_atomic_helper_check,
+ 	.atomic_commit		= apple_atomic_commit,
+-	.fb_create		= drm_gem_fb_create,
++	.fb_create		= apple_fb_create,
+ };
+ 
+ static void __apple_atomic_commit_tail(struct drm_atomic_commit *state);
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 0ab5d2f37..fd372ac13 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -3929,6 +3929,20 @@ bool dcp_fw_compat_is_desktop(struct platform_device *pdev)
+ 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
+ }
+ 
++/*
++ * Whether @pdev's firmware interface may keep presenting a cached copy of the
++ * last swapped frame instead of scanning out the framebuffer (the M4 IOMFB
++ * backend's idle cache, see iomfb_m4_idle_cache_work()). Drawing into the
++ * scanout buffer without a swap is then not seen until the next swap. The
++ * other interfaces scan the buffer out, so such drawing shows as it is made.
++ */
++bool dcp_caches_scanout(struct platform_device *pdev)
++{
++	struct apple_dcp *dcp = platform_get_drvdata(pdev);
++
++	return iomfb_is_m4(dcp);
++}
++
+ /* Firmware whose panel shows PQ content as EDR (dcp_panel_edr_supported()). */
+ bool dcp_fw_compat_panel_edr(struct platform_device *pdev)
+ {
+diff --git a/drivers/gpu/drm/apple/dcp.h b/drivers/gpu/drm/apple/dcp.h
+index ac4f4c3d1..809dc1fda 100644
+--- a/drivers/gpu/drm/apple/dcp.h
++++ b/drivers/gpu/drm/apple/dcp.h
+@@ -88,6 +88,7 @@ int dcp_get_connector_type(struct platform_device *pdev);
+ bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
+ bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
+ bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
++bool dcp_caches_scanout(struct platform_device *pdev);
+ bool dcp_fw_compat_panel_edr(struct platform_device *pdev);
+ unsigned int dcp_gamma_lut_size(struct platform_device *pdev);
+ /* T6041 external display processors may join the DRM device. */
+-- 
+2.55.0
+
