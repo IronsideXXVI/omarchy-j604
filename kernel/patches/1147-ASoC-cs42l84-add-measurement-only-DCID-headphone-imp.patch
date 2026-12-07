@@ -1,0 +1,1346 @@
+From cffcb3bb25c376c8e678ed5f7f64cbe9fc496536 Mon Sep 17 00:00:00 2001
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Mon, 7 Dec 2026 08:27:29 +1100
+Subject: [PATCH 1147/1150] ASoC: cs42l84: add measurement-only DCID headphone
+ impedance detection
+
+Implement the CS42L84 polled, DAC-off DC impedance detection (DCID)
+sequence as a measurement-only feature across all cs42l84 boards (no
+board or SoC gating):
+
+- After headset/microphone detection on plug-in (while the DAC is still
+  off and before reporting the jack to userspace), verify plug presence
+  (0x1288 bit 0) and DAC-off state (0x1801 bit 4 and playback stream
+  state), mask plug IRQs, disable tip sense, select the headset ground
+  contact (0x1201) and range 3 (0x1200) with the 1.1 kohm pulldown
+  (0x3001 = 0x0c), enable and trigger DCID (0x1802 / 0x1202), assert
+  clamp override and headphone force (0x3123 / 0x3068), and poll
+  STAT2.DONE (0x120d bit 2).
+- Decode the 10-bit DAC code and auxiliary U/D codes (0x120c..0x120f),
+  read the codec factory offset, gradient, and pulldown trims
+  (0x1207, 0x120a, 0x120b) while the active range is selected, and
+  convert to Rparallel and parallel-corrected Rheadphone in ohms using
+  exact 64-bit integer arithmetic. Retry once on range 2 if range 3
+  saturates or falls outside conversion bounds.
+- Run the full forced-discharge (0x1215, 100 ms settle) and register
+  restore unwind on every exit path, including timeout and I/O errors.
+- Expose the measured headphone load via a read-only ALSA mixer control
+  ('Impedance', ohms, 0 when unplugged/unmeasured) and a debugfs
+  diagnostic node ('dcid', read status/codes/trims/ohms and write '1'
+  to re-measure when DAC is idle).
+- Strictly measurement-only: never modifies DAC output-voltage mode
+  (0x3000), full-scale compensation (0x30d4), volume offsets, or
+  charge-pump trim.
+- Add 9 KUnit tests (15 parameterized subcases) covering raw bitfield
+  decoding, integer resistance conversion, unplugged and DAC-busy
+  guards, register ordering and restoration, range-3 to range-2 retry,
+  timeout/I/O-error unwind, and volatile register classification.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ sound/soc/codecs/cs42l84-test.c | 495 ++++++++++++++++++++++++++-
+ sound/soc/codecs/cs42l84.c      | 577 +++++++++++++++++++++++++++++++-
+ sound/soc/codecs/cs42l84.h      |  48 +++
+ 3 files changed, 1116 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/codecs/cs42l84-test.c b/sound/soc/codecs/cs42l84-test.c
+index a8c6e0b16..47cbdf532 100644
+--- a/sound/soc/codecs/cs42l84-test.c
++++ b/sound/soc/codecs/cs42l84-test.c
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ //
+-// KUnit tests for the clock switching in cs42l84_mute_stream(), and for
+-// writing the registers back after a firmware sleep.
++// KUnit tests for the clock switching in cs42l84_mute_stream(), for
++// writing the registers back after a firmware sleep, and for DCID
++// headphone impedance measurement.
+ //
+ // This file is included at the end of cs42l84.c when
+ // CONFIG_SND_SOC_CS42L84_TEST is enabled, so the tests can reach the
+@@ -775,4 +776,492 @@ static struct kunit_suite cs42l84_sleep_test_suite = {
+ 	.test_cases = cs42l84_sleep_test_cases,
+ };
+ 
+-kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite);
++/*
++ * DCID headphone load measurement tests: decode, exact integer conversion,
++ * preconditions (unplugged / DAC busy), register ordering, full unwind on
++ * success/timeout/I/O error, range-3 to range-2 fallback, and volatile
++ * protection of trims and trigger registers across sleep restore.
++ */
++
++#define CS42L84_DCID_TEST_MAX_WRITES	128
++
++struct cs42l84_dcid_test_priv {
++	struct kunit *test;
++	struct cs42l84_private cs42l84;
++	struct snd_soc_component component;
++	u8 *regs;
++	struct cs42l84_test_write writes[CS42L84_DCID_TEST_MAX_WRITES];
++	unsigned int num_writes;
++	unsigned int status1_reads;
++	unsigned int done_polls_before_ready;
++	unsigned int done_polls_seen;
++	bool done_never_ready;
++	unsigned int fail_write_reg;
++	bool fail_write_once;
++	bool fail_write_fired;
++	u8 range3_stat[4];
++	u8 range2_stat[4];
++	u8 active_range;
++	unsigned int trigger_count;
++};
++
++static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
++				      unsigned int *val)
++{
++	struct cs42l84_dcid_test_priv *priv = context;
++	const u8 *stat = (priv->active_range == CS42L84_DCID_RANGE_2) ?
++			 priv->range2_stat : priv->range3_stat;
++
++	if (reg >= CS42L84_TEST_NUM_REGS)
++		return -EINVAL;
++
++	if (reg == CS42L84_TSRS_PLUG_INT_STATUS) {
++		priv->status1_reads++;
++		*val = priv->regs[reg];
++		return 0;
++	}
++
++	if (reg == CS42L84_HS_IF_DCID_STAT2) {
++		priv->done_polls_seen++;
++		if (priv->done_never_ready ||
++		    priv->done_polls_seen <= priv->done_polls_before_ready)
++			*val = stat[1] & ~CS42L84_HS_IF_DCID_STAT2_DONE;
++		else
++			*val = stat[1] | CS42L84_HS_IF_DCID_STAT2_DONE;
++		return 0;
++	}
++
++	if (reg >= CS42L84_HS_IF_DCID_STAT1 && reg <= CS42L84_HS_IF_DCID_STAT4) {
++		*val = stat[reg - CS42L84_HS_IF_DCID_STAT1];
++		return 0;
++	}
++
++	*val = priv->regs[reg];
++	return 0;
++}
++
++static int cs42l84_dcid_test_reg_write(void *context, unsigned int reg,
++				       unsigned int val)
++{
++	struct cs42l84_dcid_test_priv *priv = context;
++
++	if (reg >= CS42L84_TEST_NUM_REGS)
++		return -EINVAL;
++
++	if (priv->fail_write_reg && reg == priv->fail_write_reg &&
++	    (!priv->fail_write_once || !priv->fail_write_fired)) {
++		priv->fail_write_fired = true;
++		return -EIO;
++	}
++
++	if (priv->num_writes < ARRAY_SIZE(priv->writes)) {
++		priv->writes[priv->num_writes].reg = reg;
++		priv->writes[priv->num_writes].val = val;
++		priv->num_writes++;
++	} else {
++		KUNIT_FAIL(priv->test, "dcid write log full at reg %#x", reg);
++	}
++
++	if (reg == CS42L84_HS_IF_DCID_CTRL3 &&
++	    (val & CS42L84_HS_IF_DCID_CTRL3_TRIG_START)) {
++		priv->active_range = FIELD_GET(CS42L84_HS_IF_DCID_CTRL1_RANGE,
++					       priv->regs[CS42L84_HS_IF_DCID_CTRL1]);
++		priv->done_polls_seen = 0;
++		priv->trigger_count++;
++		return 0;
++	}
++
++	priv->regs[reg] = val;
++	return 0;
++}
++
++static void cs42l84_dcid_test_pack_stat(u8 stat[4], u16 dac_code,
++					u16 u_code, u16 d_code)
++{
++	stat[0] = dac_code & 0xff;
++	stat[1] = ((dac_code >> 8) & 0x03) | CS42L84_HS_IF_DCID_STAT2_DONE |
++		  ((u_code & 0x1f) << 3);
++	stat[2] = ((u_code >> 5) & 0x1f) | ((d_code & 0x07) << 5);
++	stat[3] = (d_code >> 3) & 0x7f;
++}
++
++static int cs42l84_dcid_test_init(struct kunit *test)
++{
++	const struct regmap_config config = {
++		.reg_bits = 16,
++		.val_bits = 8,
++		.max_register = CS42L84_TEST_NUM_REGS - 1,
++		.volatile_reg = cs42l84_volatile_register,
++		.reg_read = cs42l84_dcid_test_reg_read,
++		.reg_write = cs42l84_dcid_test_reg_write,
++		.cache_type = REGCACHE_NONE,
++	};
++	struct cs42l84_dcid_test_priv *priv;
++	struct regmap *regmap;
++	struct device *dev;
++
++	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, priv);
++	priv->test = test;
++	test->priv = priv;
++
++	priv->regs = kunit_kzalloc(test, CS42L84_TEST_NUM_REGS, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, priv->regs);
++
++	/* Realistic idle register defaults observed on CS42L84 hardware */
++	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf3;
++	priv->regs[CS42L84_HS_IF_DCID_CTRL1] = 0x00;
++	priv->regs[CS42L84_HS_IF_DCID_CTRL2] = 0x01;
++	priv->regs[CS42L84_HS_IF_DCID_OFF_TRIM] = 0x80;
++	priv->regs[CS42L84_HS_IF_DCID_GAIN_TRIM] = 0x80;
++	priv->regs[CS42L84_HS_IF_HP_PULLDOWN_MEAS] = 0x80;
++	priv->regs[CS42L84_HS_IF_DCID_FRC_CTRL] = 0x02;
++	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG |
++					       CS42L84_TS_PLUG | CS42L84_TS_UNPLUG;
++	priv->regs[CS42L84_HSBIAS_SC_AUTOCTL] = 0x23; /* TIP_SENSE_EN set */
++	priv->regs[CS42L84_MSM_BLOCK_EN2] = 0x00;
++	priv->regs[CS42L84_MSM_BLOCK_EN3] = 0x28;
++	priv->regs[CS42L84_DAC_CTL1] = 0x60;
++	priv->regs[CS42L84_DAC_CTL2] = 0x08;
++	priv->regs[CS42L84_HPOUT_HP_FORCE_CTRL] = 0x20;
++	priv->regs[CS42L84_HPOUT_FULLSC_COMP] = 0x00;
++	priv->regs[CS42L84_HPOUT_HP_CLAMP_CTRL] = 0x10;
++
++	cs42l84_dcid_test_pack_stat(priv->range3_stat, 350, 412, 437);
++	cs42l84_dcid_test_pack_stat(priv->range2_stat, 500, 120, 105);
++
++	dev = kunit_device_register(test, "cs42l84_dcid_test_drv");
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++
++	regmap = devm_regmap_init(dev, NULL, priv, &config);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
++
++	priv->cs42l84.dev = dev;
++	priv->cs42l84.regmap = regmap;
++	priv->cs42l84.hs_gnd_sel = CS42L84_DCID_GND_HS3;
++	mutex_init(&priv->cs42l84.irq_lock);
++	INIT_DELAYED_WORK(&priv->cs42l84.remote_poll_work, cs42l84_remote_poll);
++	priv->component.dev = dev;
++	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l84);
++
++	return 0;
++}
++
++static int cs42l84_dcid_test_find_write(struct cs42l84_dcid_test_priv *priv,
++					unsigned int reg, int from)
++{
++	unsigned int i;
++
++	for (i = max(from, 0); i < priv->num_writes; i++) {
++		if (priv->writes[i].reg == reg)
++			return i;
++	}
++	return -1;
++}
++
++static void cs42l84_dcid_test_expect_restored(struct kunit *test,
++					      struct cs42l84_dcid_test_priv *priv)
++{
++	unsigned int i;
++
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xf3);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HSBIAS_SC_AUTOCTL], 0x23);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL2], 0x08);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HS_IF_DCID_CTRL1], 0x00);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HS_IF_DCID_CTRL2], 0x01);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HS_IF_DCID_FRC_CTRL], 0x02);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_MSM_BLOCK_EN3], 0x28);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_HP_FORCE_CTRL], 0x20);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_HP_CLAMP_CTRL], 0x10);
++	/* Output mode registers must never be modified by measurement-only DCID */
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1], 0x60);
++	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HPOUT_FULLSC_COMP], 0x00);
++	for (i = 0; i < priv->num_writes; i++) {
++		KUNIT_EXPECT_NE(test, priv->writes[i].reg, CS42L84_DAC_CTL1);
++		KUNIT_EXPECT_NE(test, priv->writes[i].reg, CS42L84_HPOUT_FULLSC_COMP);
++	}
++}
++
++static void cs42l84_test_dcid_decode_raw(struct kunit *test)
++{
++	u8 stat[4];
++	u16 dac, u, d;
++	s16 delta;
++
++	cs42l84_dcid_test_pack_stat(stat, 0x2a5, 0x155, 0x301);
++	cs42l84_dcid_decode_raw(stat, &dac, &u, &d, &delta);
++	KUNIT_EXPECT_EQ(test, dac, 0x2a5);
++	KUNIT_EXPECT_EQ(test, u, 0x155);
++	KUNIT_EXPECT_EQ(test, d, 0x301);
++	KUNIT_EXPECT_EQ(test, delta, (s16)(0x301 - 0x155));
++
++	cs42l84_dcid_test_pack_stat(stat, 0x3ff, 900, 120);
++	cs42l84_dcid_decode_raw(stat, &dac, &u, &d, &delta);
++	KUNIT_EXPECT_EQ(test, dac, 0x3ff);
++	KUNIT_EXPECT_EQ(test, u, 900);
++	KUNIT_EXPECT_EQ(test, d, 120);
++	KUNIT_EXPECT_EQ(test, delta, -780);
++}
++
++struct cs42l84_dcid_calc_param {
++	const char *desc;
++	u16 dac_code;
++	u8 ot;
++	u8 gt;
++	u8 pt;
++	int expect_ret;
++	u32 expect_rpd;
++	u32 expect_rpar;
++	u32 expect_rhp;
++};
++
++static const struct cs42l84_dcid_calc_param cs42l84_dcid_calc_params[] = {
++	{ "nominal 271 ohm", 350, 128, 128, 128, 0, 1100, 218, 271 },
++	{ "nominal 157 ohm", 500, 128, 128, 128, 0, 1100, 138, 157 },
++	{ "nominal 528 ohm", 250, 128, 128, 128, 0, 1100, 357, 528 },
++	{ "nominal 63 ohm (max code)", 1023, 128, 128, 128, 0, 1100, 60, 63 },
++	{ "non-nominal trims", 350, 0x75, 0x60, 0x86, 0, 1088, 215, 267 },
++	{ "invalid denominator (code 0)", 0, 128, 128, 128, -ERANGE, 0, 0, 0 },
++	{ "open load (Rparallel >= Rpd)", 130, 128, 128, 128, -ERANGE, 0, 0, 0 },
++};
++
++static void cs42l84_dcid_calc_desc(const struct cs42l84_dcid_calc_param *p,
++				   char *desc)
++{
++	strscpy(desc, p->desc, KUNIT_PARAM_DESC_SIZE);
++}
++
++KUNIT_ARRAY_PARAM(cs42l84_dcid_calc, cs42l84_dcid_calc_params,
++		  cs42l84_dcid_calc_desc);
++
++static void cs42l84_test_dcid_calc_ohms(struct kunit *test)
++{
++	const struct cs42l84_dcid_calc_param *p = test->param_value;
++	u32 r_pd = 0, r_par = 0, r_hp = 0;
++	int ret;
++
++	ret = cs42l84_dcid_calc_ohms(p->dac_code, p->ot, p->gt, p->pt,
++				     &r_pd, &r_par, &r_hp);
++	KUNIT_EXPECT_EQ(test, ret, p->expect_ret);
++	if (!ret) {
++		KUNIT_EXPECT_EQ(test, r_pd, p->expect_rpd);
++		KUNIT_EXPECT_EQ(test, r_par, p->expect_rpar);
++		KUNIT_EXPECT_EQ(test, r_hp, p->expect_rhp);
++	}
++}
++
++static void cs42l84_test_dcid_unplugged(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	int ret;
++
++	priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0;
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
++	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
++}
++
++static void cs42l84_test_dcid_dac_busy(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	int ret;
++
++	priv->regs[CS42L84_MSM_BLOCK_EN2] = CS42L84_MSM_BLOCK_EN2_DAC;
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_DAC_BUSY);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
++	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
++
++	/* Playback stream active also defers DCID without touching registers */
++	priv->regs[CS42L84_MSM_BLOCK_EN2] = 0;
++	priv->cs42l84.stream_use = BIT(SNDRV_PCM_STREAM_PLAYBACK);
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_DAC_BUSY);
++	KUNIT_EXPECT_EQ(test, priv->num_writes, 0U);
++}
++
++static void cs42l84_test_dcid_measure_sequence(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	struct snd_kcontrol kctl = { .private_data = &priv->component };
++	struct snd_ctl_elem_value uval = {};
++	int idx_mask, idx_tip, idx_pd, idx_gnd, idx_rng, idx_en, idx_trig;
++	int idx_clamp, idx_force, idx_frc;
++	int ret;
++
++	priv->done_polls_before_ready = 2;
++	priv->cs42l84.hs_gnd_sel = CS42L84_DCID_GND_HS4;
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ(test, priv->trigger_count, 1U);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.range, CS42L84_DCID_RANGE_3);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.gnd_sel, CS42L84_DCID_GND_HS4);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.dac_code, 350);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.u_code, 412);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.d_code, 437);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.delta, 25);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_pd_ohms, 1100U);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_parallel_ohms, 218U);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 271U);
++	KUNIT_EXPECT_EQ(test, priv->status1_reads, 1U);
++
++	/* Verify required register ordering */
++	idx_mask = cs42l84_dcid_test_find_write(priv, CS42L84_TSRS_PLUG_INT_MASK, 0);
++	idx_tip = cs42l84_dcid_test_find_write(priv, CS42L84_HSBIAS_SC_AUTOCTL, idx_mask);
++	idx_pd = cs42l84_dcid_test_find_write(priv, CS42L84_DAC_CTL2, idx_tip);
++	idx_gnd = cs42l84_dcid_test_find_write(priv, CS42L84_HS_IF_DCID_CTRL2, idx_pd);
++	idx_rng = cs42l84_dcid_test_find_write(priv, CS42L84_HS_IF_DCID_CTRL1, idx_gnd);
++	idx_en = cs42l84_dcid_test_find_write(priv, CS42L84_MSM_BLOCK_EN3, idx_rng);
++	idx_trig = cs42l84_dcid_test_find_write(priv, CS42L84_HS_IF_DCID_CTRL3, idx_en);
++	idx_clamp = cs42l84_dcid_test_find_write(priv, CS42L84_HPOUT_HP_CLAMP_CTRL, idx_trig);
++	idx_force = cs42l84_dcid_test_find_write(priv, CS42L84_HPOUT_HP_FORCE_CTRL, idx_clamp);
++	idx_frc = cs42l84_dcid_test_find_write(priv, CS42L84_HS_IF_DCID_FRC_CTRL, idx_force);
++
++	KUNIT_EXPECT_GE(test, idx_mask, 0);
++	KUNIT_EXPECT_GT(test, idx_tip, idx_mask);
++	KUNIT_EXPECT_GT(test, idx_pd, idx_tip);
++	KUNIT_EXPECT_GT(test, idx_gnd, idx_pd);
++	KUNIT_EXPECT_EQ(test, priv->writes[idx_gnd].val, 0x21); /* HS4 | preserved bit 0 */
++	KUNIT_EXPECT_GT(test, idx_rng, idx_gnd);
++	KUNIT_EXPECT_GT(test, idx_en, idx_rng);
++	KUNIT_EXPECT_GT(test, idx_trig, idx_en);
++	KUNIT_EXPECT_GT(test, idx_clamp, idx_trig);
++	KUNIT_EXPECT_GT(test, idx_force, idx_clamp);
++	KUNIT_EXPECT_GT(test, idx_frc, idx_force);
++
++	cs42l84_dcid_test_expect_restored(test, priv);
++
++	/* Kcontrol reports the measured ohms and clears to 0 on unplug */
++	KUNIT_EXPECT_EQ(test, cs42l84_dcid_impedance_get(&kctl, &uval), 0);
++	KUNIT_EXPECT_EQ(test, uval.value.integer.value[0], 271L);
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	cs42l84_dcid_reset_locked(&priv->cs42l84);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, cs42l84_dcid_impedance_get(&kctl, &uval), 0);
++	KUNIT_EXPECT_EQ(test, uval.value.integer.value[0], 0L);
++}
++
++static void cs42l84_test_dcid_range3_retry_range2(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	int ret;
++
++	/* Saturate range 3 at 10-bit max so driver retries once on range 2 */
++	cs42l84_dcid_test_pack_stat(priv->range3_stat, 0x3ff, 100, 100);
++	cs42l84_dcid_test_pack_stat(priv->range2_stat, 500, 210, 195);
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ(test, priv->trigger_count, 2U);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.range, CS42L84_DCID_RANGE_2);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.dac_code, 500);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.delta, -15);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 157U);
++	cs42l84_dcid_test_expect_restored(test, priv);
++}
++
++static void cs42l84_test_dcid_timeout_unwinds(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	int ret;
++
++	priv->done_never_ready = true;
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_TIMEOUT);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
++	KUNIT_EXPECT_EQ(test, priv->status1_reads, 1U);
++	cs42l84_dcid_test_expect_restored(test, priv);
++}
++
++static void cs42l84_test_dcid_io_error_unwinds(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++	int ret;
++
++	priv->fail_write_reg = CS42L84_HPOUT_HP_FORCE_CTRL;
++	priv->fail_write_once = true;
++
++	mutex_lock(&priv->cs42l84.irq_lock);
++	ret = cs42l84_dcid_measure_locked(&priv->cs42l84, false);
++	mutex_unlock(&priv->cs42l84.irq_lock);
++
++	KUNIT_EXPECT_EQ(test, ret, -EIO);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_IO_ERROR);
++	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
++	KUNIT_EXPECT_EQ(test, priv->status1_reads, 1U);
++	cs42l84_dcid_test_expect_restored(test, priv);
++}
++
++static void cs42l84_test_dcid_volatile_regs(struct kunit *test)
++{
++	struct cs42l84_dcid_test_priv *priv = test->priv;
++
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_DCID_CTRL3));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_DCID_OFF_TRIM));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_DCID_GAIN_TRIM));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_HP_PULLDOWN_MEAS));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_DCID_STAT1));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HS_IF_DCID_STAT4));
++	KUNIT_EXPECT_TRUE(test, cs42l84_volatile_register(priv->cs42l84.dev,
++							  CS42L84_HPOUT_FULLSC_COMP));
++}
++
++static struct kunit_case cs42l84_dcid_test_cases[] = {
++	KUNIT_CASE(cs42l84_test_dcid_decode_raw),
++	KUNIT_CASE_PARAM(cs42l84_test_dcid_calc_ohms, cs42l84_dcid_calc_gen_params),
++	KUNIT_CASE(cs42l84_test_dcid_unplugged),
++	KUNIT_CASE(cs42l84_test_dcid_dac_busy),
++	KUNIT_CASE(cs42l84_test_dcid_measure_sequence),
++	KUNIT_CASE(cs42l84_test_dcid_range3_retry_range2),
++	KUNIT_CASE(cs42l84_test_dcid_timeout_unwinds),
++	KUNIT_CASE(cs42l84_test_dcid_io_error_unwinds),
++	KUNIT_CASE(cs42l84_test_dcid_volatile_regs),
++	{ } /* terminator */
++};
++
++static struct kunit_suite cs42l84_dcid_test_suite = {
++	.name = "snd-soc-cs42l84-dcid-test",
++	.init = cs42l84_dcid_test_init,
++	.test_cases = cs42l84_dcid_test_cases,
++};
++
++kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite,
++		  &cs42l84_dcid_test_suite);
+diff --git a/sound/soc/codecs/cs42l84.c b/sound/soc/codecs/cs42l84.c
+index fdbb76060..26f14ab6c 100644
+--- a/sound/soc/codecs/cs42l84.c
++++ b/sound/soc/codecs/cs42l84.c
+@@ -11,6 +11,10 @@
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/cleanup.h>
++#include <linux/debugfs.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/kernel.h>
+@@ -19,6 +23,7 @@
+ #include <linux/devm-helpers.h>
+ #include <linux/i2c.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
+ #include <linux/workqueue.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
+@@ -40,6 +45,34 @@
+ #include "cs42l84.h"
+ #include "cirrus_legacy.h"
+ 
++enum cs42l84_dcid_status {
++	CS42L84_DCID_UNMEASURED = 0,
++	CS42L84_DCID_OK,
++	CS42L84_DCID_UNPLUGGED,
++	CS42L84_DCID_DAC_BUSY,
++	CS42L84_DCID_TIMEOUT,
++	CS42L84_DCID_INVALID,
++	CS42L84_DCID_IO_ERROR,
++};
++
++struct cs42l84_dcid_result {
++	enum cs42l84_dcid_status status;
++	unsigned int generation;
++	ktime_t timestamp;
++	u8 range;
++	u8 gnd_sel;
++	u8 off_trim;
++	u8 gain_trim;
++	u8 pd_trim;
++	u16 dac_code;
++	u16 u_code;
++	u16 d_code;
++	s16 delta;
++	u32 r_pd_ohms;
++	u32 r_parallel_ohms;
++	u32 r_headphone_ohms;
++};
++
+ struct cs42l84_private {
+ 	struct regmap *regmap;
+ 	struct device *dev;
+@@ -55,12 +88,15 @@ struct cs42l84_private {
+ 	u8 stream_use;
+ 	bool dsp_a;
+ 	int hs_type;
++	u8 hs_gnd_sel;
+ 	bool remote_active;
+ 	/* macOS's detect scheme: plug state from ring sense, tip sense masked */
+ 	bool ring_detect;
+ 	unsigned int remote_btn1_prev;
+ 	unsigned int remote_short_prev;
+ 	struct delayed_work remote_poll_work;
++	struct cs42l84_dcid_result dcid;
++	unsigned int dcid_generation;
+ 	bool sleep_reset;
+ };
+ 
+@@ -70,9 +106,15 @@ static bool cs42l84_volatile_register(struct device *dev, unsigned int reg)
+ 	case CS42L84_DEVID ... CS42L84_DEVID+5:
+ 	case CS42L84_TSRS_PLUG_INT_STATUS:
+ 	case CS42L84_PLL_LOCK_STATUS:
++	case CS42L84_HS_IF_DCID_CTRL3:
++	case CS42L84_HS_IF_DCID_OFF_TRIM:
++	case CS42L84_HS_IF_DCID_GAIN_TRIM:
++	case CS42L84_HS_IF_HP_PULLDOWN_MEAS:
++	case CS42L84_HS_IF_DCID_STAT1 ... CS42L84_HS_IF_DCID_STAT4:
+ 	case CS42L84_TSRS_PLUG_STATUS:
+ 	case CS42L84_HS_DET_STATUS2:
+ 	case CS42L84_REMOTE_BUTTON_STATUS1:
++	case CS42L84_HPOUT_FULLSC_COMP:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -201,6 +243,35 @@ static const DECLARE_TLV_DB_SCALE(cs42l84_dac_tlv, -12800, 50, true);
+ static const DECLARE_TLV_DB_SCALE(cs42l84_adc_tlv, -1200, 50, false);
+ static const DECLARE_TLV_DB_SCALE(cs42l84_pre_tlv, 0, 1000, false);
+ 
++#define CS42L84_DCID_MAX_REPORTED_OHMS		100000
++
++static int cs42l84_dcid_impedance_info(struct snd_kcontrol *kctl,
++				       struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = CS42L84_DCID_MAX_REPORTED_OHMS;
++	return 0;
++}
++
++static int cs42l84_dcid_impedance_get(struct snd_kcontrol *kctl,
++				      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
++	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&cs42l84->irq_lock);
++	if (cs42l84->dcid.status == CS42L84_DCID_OK)
++		ucontrol->value.integer.value[0] =
++			min_t(u32, cs42l84->dcid.r_headphone_ohms,
++			      CS42L84_DCID_MAX_REPORTED_OHMS);
++	else
++		ucontrol->value.integer.value[0] = 0;
++
++	return 0;
++}
++
+ static const struct snd_kcontrol_new cs42l84_snd_controls[] = {
+ 	SOC_DOUBLE_R_S_EXT_TLV("DAC Playback Volume", CS42L84_DAC_CHA_VOL_LSB,
+ 			CS42L84_DAC_CHB_VOL_LSB, 0, -256, 24, 8, 0,
+@@ -217,6 +288,13 @@ static const struct snd_kcontrol_new cs42l84_snd_controls[] = {
+ 			CS42L84_ADC_CTL4_HPF_EN_SHIFT, 1, 0),
+ 	SOC_SINGLE("HPF Corner Frequency", CS42L84_ADC_CTL4,
+ 			CS42L84_ADC_CTL4_HPF_CF_SHIFT, 3, 0),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Impedance",
++		.access = SNDRV_CTL_ELEM_ACCESS_READ,
++		.info = cs42l84_dcid_impedance_info,
++		.get = cs42l84_dcid_impedance_get,
++	},
+ };
+ 
+ static const char * const cs42l84_mux_text[] = {
+@@ -313,6 +391,108 @@ static int cs42l84_set_jack(struct snd_soc_component *component, struct snd_soc_
+ 	return 0;
+ }
+ 
++static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
++				       bool poll_ring);
++static void cs42l84_dcid_reset_locked(struct cs42l84_private *cs42l84);
++
++#ifdef CONFIG_DEBUG_FS
++static const char *cs42l84_dcid_status_name(enum cs42l84_dcid_status status)
++{
++	switch (status) {
++	case CS42L84_DCID_OK:
++		return "ok";
++	case CS42L84_DCID_UNPLUGGED:
++		return "unplugged";
++	case CS42L84_DCID_DAC_BUSY:
++		return "dac_busy";
++	case CS42L84_DCID_TIMEOUT:
++		return "timeout";
++	case CS42L84_DCID_INVALID:
++		return "invalid";
++	case CS42L84_DCID_IO_ERROR:
++		return "io_error";
++	default:
++		return "unmeasured";
++	}
++}
++
++static int cs42l84_dcid_debugfs_show(struct seq_file *s, void *data)
++{
++	struct cs42l84_private *cs42l84 = s->private;
++	struct cs42l84_dcid_result res;
++	unsigned int dac_ctl1 = 0, fullsc_comp = 0;
++	bool regs_valid = false;
++
++	guard(mutex)(&cs42l84->irq_lock);
++	res = cs42l84->dcid;
++	if (!cs42l84->sleep_reset) {
++		int r1, r2;
++
++		r1 = regmap_read(cs42l84->regmap, CS42L84_DAC_CTL1, &dac_ctl1);
++		r2 = regmap_read(cs42l84->regmap, CS42L84_HPOUT_FULLSC_COMP,
++				 &fullsc_comp);
++		regs_valid = !r1 && !r2;
++	}
++
++	seq_printf(s, "status: %s\n", cs42l84_dcid_status_name(res.status));
++	seq_printf(s, "generation: %u\n", res.generation);
++	seq_printf(s, "timestamp_ns: %lld\n", ktime_to_ns(res.timestamp));
++	seq_printf(s, "range: %u\n", res.range);
++	seq_printf(s, "gnd_sel: %u\n", res.gnd_sel);
++	seq_printf(s, "dac_code: %u\n", res.dac_code);
++	seq_printf(s, "u_code: %u\n", res.u_code);
++	seq_printf(s, "d_code: %u\n", res.d_code);
++	seq_printf(s, "delta: %d\n", res.delta);
++	seq_printf(s, "off_trim: %#04x\n", res.off_trim);
++	seq_printf(s, "gain_trim: %#04x\n", res.gain_trim);
++	seq_printf(s, "pd_trim: %#04x\n", res.pd_trim);
++	seq_printf(s, "r_pd_ohms: %u\n", res.r_pd_ohms);
++	seq_printf(s, "r_parallel_ohms: %u\n", res.r_parallel_ohms);
++	seq_printf(s, "r_headphone_ohms: %u\n", res.r_headphone_ohms);
++	if (regs_valid) {
++		seq_printf(s, "dac_ctl1: %#04x\n", dac_ctl1);
++		seq_printf(s, "fullsc_comp: %#04x\n", fullsc_comp);
++	}
++
++	return 0;
++}
++
++static int cs42l84_dcid_debugfs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cs42l84_dcid_debugfs_show, inode->i_private);
++}
++
++static ssize_t cs42l84_dcid_debugfs_write(struct file *file,
++					  const char __user *buf,
++					  size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct cs42l84_private *cs42l84 = s->private;
++	bool trigger;
++	int ret;
++
++	ret = kstrtobool_from_user(buf, count, &trigger);
++	if (ret)
++		return ret;
++
++	if (trigger) {
++		guard(mutex)(&cs42l84->irq_lock);
++		cs42l84_dcid_measure_locked(cs42l84, false);
++	}
++
++	return count;
++}
++
++static const struct file_operations cs42l84_dcid_fops = {
++	.owner = THIS_MODULE,
++	.open = cs42l84_dcid_debugfs_open,
++	.read = seq_read,
++	.write = cs42l84_dcid_debugfs_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++#endif
++
+ static int cs42l84_component_probe(struct snd_soc_component *component)
+ {
+ 	snd_soc_component_update_bits(component, CS42L84_ASP_CTL,
+@@ -351,6 +531,13 @@ static int cs42l84_component_probe(struct snd_soc_component *component)
+ 	snd_soc_component_write(component, CS42L84_BUS_ASP_TX_SRC,
+ 			0b0111 << CS42L84_BUS_ASP_TX_SRC_CH1_SHIFT);
+ 
++#ifdef CONFIG_DEBUG_FS
++	if (component->debugfs_root)
++		debugfs_create_file("dcid", 0644, component->debugfs_root,
++				    snd_soc_component_get_drvdata(component),
++				    &cs42l84_dcid_fops);
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -875,6 +1062,384 @@ static void cs42l84_remote_stop(struct cs42l84_private *cs42l84)
+ 	cs42l84->remote_active = false;
+ }
+ 
++static void cs42l84_dcid_decode_raw(const u8 stat[4], u16 *dac_code,
++				    u16 *u_code, u16 *d_code, s16 *delta)
++{
++	*dac_code = stat[0] | ((stat[1] & 0x03) << 8);
++	*u_code = ((stat[1] >> 3) & 0x1f) | ((stat[2] & 0x1f) << 5);
++	*d_code = ((stat[2] >> 5) & 0x07) | ((stat[3] & 0x7f) << 3);
++	*delta = (s16)*d_code - (s16)*u_code;
++}
++
++/*
++ * Convert a 10-bit DCID DAC code and the three unsigned 8-bit codec factory
++ * trims (offset 0x1207, gradient 0x120a, pulldown 0x120b) to headphone load
++ * resistance in ohms using exact 64-bit integer arithmetic:
++ *
++ *   Rpd        = 1100 + 2 * (128 - pt)
++ *   num        = 9.594 - 0.00781 * 0.25 * (128 - ot)
++ *              = (3837600 - 781 * (128 - ot)) / 400000
++ *   den        = (dac_code + 0.5) / 5895
++ *                - 1 / (64 * (1 + 0.0055 * 0.25 * (128 - gt)))
++ *              = ((2 * dac_code + 1) * G - 1473750) / (11790 * G)
++ *                where G = 8000 + 11 * (128 - gt)
++ *   Rparallel  = trunc(num / den)
++ *              = (N * 1179 * G) / (40000 * ((2 * dac_code + 1) * G - 1473750))
++ *   Rheadphone = (Rpd * Rparallel) / (Rpd - Rparallel)
++ *
++ * Rejects invalid denominators and open/unresolvable loads (Rparallel >= Rpd).
++ */
++static int cs42l84_dcid_calc_ohms(u16 dac_code, u8 off_trim, u8 gain_trim,
++				  u8 pd_trim, u32 *r_pd, u32 *r_par, u32 *r_hp)
++{
++	s64 r_pd_val = 1100LL + 2LL * (128LL - pd_trim);
++	s64 num_part = 3837600LL - 781LL * (128LL - off_trim);
++	s64 gain_part = 8000LL + 11LL * (128LL - gain_trim);
++	s64 den_part = (2LL * dac_code + 1LL) * gain_part - 1473750LL;
++	s64 r_par_val;
++
++	if (r_pd_val <= 0 || num_part <= 0 || gain_part <= 0 || den_part <= 0)
++		return -ERANGE;
++
++	r_par_val = div64_s64(num_part * 1179LL * gain_part,
++			      40000LL * den_part);
++	if (r_par_val <= 0 || r_par_val >= r_pd_val)
++		return -ERANGE;
++
++	*r_pd = r_pd_val;
++	*r_par = r_par_val;
++	*r_hp = div64_u64((u64)r_pd_val * (u64)r_par_val,
++			  (u64)(r_pd_val - r_par_val));
++
++	return 0;
++}
++
++/* Called with irq_lock held. */
++static void cs42l84_dcid_reset_locked(struct cs42l84_private *cs42l84)
++{
++	memset(&cs42l84->dcid, 0, sizeof(cs42l84->dcid));
++	cs42l84->dcid.status = CS42L84_DCID_UNPLUGGED;
++	cs42l84->dcid.generation = ++cs42l84->dcid_generation;
++	cs42l84->dcid.timestamp = ktime_get_boottime();
++}
++
++/*
++ * Run one polled DCID acquisition at @range with ground contact @gnd_sel.
++ * Snapshots all touched registers before entry and runs the full discharge and
++ * restore unwind on every exit path, including timeout and I/O errors.
++ * Called with irq_lock held, DAC off, plug IRQs masked, and tip sense disabled.
++ */
++static int cs42l84_dcid_attempt_locked(struct cs42l84_private *cs42l84,
++				       u8 range, u8 gnd_sel, u8 stat[4],
++				       u8 trims[3])
++{
++	struct regmap *regmap = cs42l84->regmap;
++	unsigned int saved_dac_ctl2, saved_ctrl1, saved_ctrl2;
++	unsigned int saved_frc, saved_en3, saved_clamp, saved_force;
++	unsigned int val;
++	int ret, uret = 0, i;
++
++	ret = regmap_read(regmap, CS42L84_DAC_CTL2, &saved_dac_ctl2);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_HS_IF_DCID_CTRL1, &saved_ctrl1);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_HS_IF_DCID_CTRL2, &saved_ctrl2);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_HS_IF_DCID_FRC_CTRL, &saved_frc);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_MSM_BLOCK_EN3, &saved_en3);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_HPOUT_HP_CLAMP_CTRL, &saved_clamp);
++	if (ret)
++		return ret;
++	ret = regmap_read(regmap, CS42L84_HPOUT_HP_FORCE_CTRL, &saved_force);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(regmap, CS42L84_DAC_CTL2, CS42L84_DAC_CTL2_DCID_PD_1K1);
++	if (ret)
++		goto unwind;
++
++	ret = regmap_update_bits(regmap, CS42L84_HS_IF_DCID_CTRL2,
++				 CS42L84_HS_IF_DCID_CTRL2_GND_SEL,
++				 FIELD_PREP(CS42L84_HS_IF_DCID_CTRL2_GND_SEL, gnd_sel));
++	if (ret)
++		goto unwind;
++
++	ret = regmap_update_bits(regmap, CS42L84_HS_IF_DCID_CTRL1,
++				 CS42L84_HS_IF_DCID_CTRL1_RANGE,
++				 FIELD_PREP(CS42L84_HS_IF_DCID_CTRL1_RANGE, range));
++	if (ret)
++		goto unwind;
++
++	ret = regmap_update_bits(regmap, CS42L84_MSM_BLOCK_EN3,
++				 CS42L84_MSM_BLOCK_EN3_DCID_EN,
++				 CS42L84_MSM_BLOCK_EN3_DCID_EN);
++	if (ret)
++		goto unwind;
++
++	ret = regmap_write(regmap, CS42L84_HS_IF_DCID_CTRL3,
++			   CS42L84_HS_IF_DCID_CTRL3_TRIG_START);
++	if (ret)
++		goto unwind;
++
++	ret = regmap_update_bits(regmap, CS42L84_HPOUT_HP_CLAMP_CTRL,
++				 CS42L84_HPOUT_HP_CLAMP_CTRL_OVERRIDE,
++				 CS42L84_HPOUT_HP_CLAMP_CTRL_OVERRIDE);
++	if (ret)
++		goto unwind;
++
++	ret = regmap_update_bits(regmap, CS42L84_HPOUT_HP_FORCE_CTRL,
++				 CS42L84_HPOUT_HP_FORCE_CTRL_EN,
++				 CS42L84_HPOUT_HP_FORCE_CTRL_EN);
++	if (ret)
++		goto unwind;
++
++	ret = regmap_read_poll_timeout(regmap, CS42L84_HS_IF_DCID_STAT2, val,
++				       val & CS42L84_HS_IF_DCID_STAT2_DONE,
++				       CS42L84_DCID_DONE_POLL_US,
++				       CS42L84_DCID_DONE_TIMEOUT_US);
++	if (ret)
++		goto unwind;
++
++	for (i = 0; i < 4; i++) {
++		ret = regmap_read(regmap, CS42L84_HS_IF_DCID_STAT1 + i, &val);
++		if (ret)
++			goto unwind;
++		stat[i] = val;
++	}
++
++	/* Read range-associated offset/gradient trims and pulldown trim before unwind */
++	ret = regmap_read(regmap, CS42L84_HS_IF_DCID_OFF_TRIM, &val);
++	if (ret)
++		goto unwind;
++	trims[0] = val;
++
++	ret = regmap_read(regmap, CS42L84_HS_IF_DCID_GAIN_TRIM, &val);
++	if (ret)
++		goto unwind;
++	trims[1] = val;
++
++	ret = regmap_read(regmap, CS42L84_HS_IF_HP_PULLDOWN_MEAS, &val);
++	if (ret)
++		goto unwind;
++	trims[2] = val;
++
++unwind:
++	/* Forced discharge settle before releasing clamp/force/pulldown */
++	uret |= regmap_update_bits(regmap, CS42L84_HS_IF_DCID_CTRL1,
++				   CS42L84_HS_IF_DCID_CTRL1_RANGE,
++				   FIELD_PREP(CS42L84_HS_IF_DCID_CTRL1_RANGE,
++					      CS42L84_DCID_RANGE_2));
++	uret |= regmap_update_bits(regmap, CS42L84_HS_IF_DCID_FRC_CTRL,
++				   CS42L84_HS_IF_DCID_FRC_CTRL_MASK,
++				   CS42L84_HS_IF_DCID_FRC_CTRL_MAN |
++				   CS42L84_HS_IF_DCID_FRC_CTRL_ANALOG_EN);
++	msleep(CS42L84_DCID_SHUTDOWN_SETTLE_MS);
++	uret |= regmap_update_bits(regmap, CS42L84_HPOUT_HP_CLAMP_CTRL,
++				   CS42L84_HPOUT_HP_CLAMP_CTRL_OVERRIDE,
++				   saved_clamp);
++	uret |= regmap_update_bits(regmap, CS42L84_HPOUT_HP_FORCE_CTRL,
++				   CS42L84_HPOUT_HP_FORCE_CTRL_EN,
++				   saved_force);
++	uret |= regmap_update_bits(regmap, CS42L84_HS_IF_DCID_FRC_CTRL,
++				   CS42L84_HS_IF_DCID_FRC_CTRL_MASK,
++				   saved_frc);
++	uret |= regmap_write(regmap, CS42L84_DAC_CTL2, saved_dac_ctl2);
++	uret |= regmap_update_bits(regmap, CS42L84_MSM_BLOCK_EN3,
++				   CS42L84_MSM_BLOCK_EN3_DCID_EN,
++				   saved_en3);
++	uret |= regmap_update_bits(regmap, CS42L84_HS_IF_DCID_CTRL2,
++				   CS42L84_HS_IF_DCID_CTRL2_GND_SEL,
++				   saved_ctrl2);
++	uret |= regmap_update_bits(regmap, CS42L84_HS_IF_DCID_CTRL1,
++				   CS42L84_HS_IF_DCID_CTRL1_RANGE,
++				   saved_ctrl1);
++
++	if (ret)
++		return ret;
++	return uret ? -EIO : 0;
++}
++
++/*
++ * Measurement-only headphone load impedance acquisition. Requires the plug to
++ * be present and the DAC to be off; never powers down a running DAC and never
++ * alters DAC output-voltage or volume-compensation registers.
++ * Called with irq_lock held.
++ */
++static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
++				       bool poll_ring)
++{
++	static const u8 ranges[] = {
++		CS42L84_DCID_RANGE_3,
++		CS42L84_DCID_RANGE_2,
++	};
++	struct regmap *regmap = cs42l84->regmap;
++	struct cs42l84_dcid_result res = {};
++	unsigned int reg, saved_irq_mask, saved_autoctl;
++	u8 gnd_sel = cs42l84->hs_gnd_sel ?: CS42L84_DCID_GND_HS3;
++	u8 stat[4], trims[3];
++	int ret, uret = 0, i;
++
++	res.generation = ++cs42l84->dcid_generation;
++	res.timestamp = ktime_get_boottime();
++	res.gnd_sel = gnd_sel;
++
++	if (cs42l84->sleep_reset) {
++		res.status = CS42L84_DCID_DAC_BUSY;
++		cs42l84->dcid = res;
++		return -EBUSY;
++	}
++
++	if (poll_ring) {
++		ret = regmap_read_poll_timeout(regmap, CS42L84_TSRS_PLUG_STATUS,
++					       reg, reg & CS42L84_RS_PLUG,
++					       CS42L84_DCID_RING_POLL_US,
++					       CS42L84_DCID_RING_TIMEOUT_US);
++		if (ret == -ETIMEDOUT) {
++			res.status = CS42L84_DCID_UNPLUGGED;
++			cs42l84->dcid = res;
++			return -ENODEV;
++		}
++		if (ret) {
++			res.status = CS42L84_DCID_IO_ERROR;
++			cs42l84->dcid = res;
++			return ret;
++		}
++	} else {
++		ret = regmap_read(regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
++		if (ret) {
++			res.status = CS42L84_DCID_IO_ERROR;
++			cs42l84->dcid = res;
++			return ret;
++		}
++		if (!(reg & CS42L84_RS_PLUG)) {
++			res.status = CS42L84_DCID_UNPLUGGED;
++			cs42l84->dcid = res;
++			return -ENODEV;
++		}
++	}
++
++	ret = regmap_read(regmap, CS42L84_MSM_BLOCK_EN2, &reg);
++	if (ret) {
++		res.status = CS42L84_DCID_IO_ERROR;
++		cs42l84->dcid = res;
++		return ret;
++	}
++	if ((reg & CS42L84_MSM_BLOCK_EN2_DAC) ||
++	    (cs42l84->stream_use & BIT(SNDRV_PCM_STREAM_PLAYBACK))) {
++		res.status = CS42L84_DCID_DAC_BUSY;
++		cs42l84->dcid = res;
++		return -EBUSY;
++	}
++
++	ret = regmap_read(regmap, CS42L84_TSRS_PLUG_INT_MASK, &saved_irq_mask);
++	if (ret) {
++		res.status = CS42L84_DCID_IO_ERROR;
++		cs42l84->dcid = res;
++		return ret;
++	}
++	ret = regmap_read(regmap, CS42L84_HSBIAS_SC_AUTOCTL, &saved_autoctl);
++	if (ret) {
++		res.status = CS42L84_DCID_IO_ERROR;
++		cs42l84->dcid = res;
++		return ret;
++	}
++
++	ret = regmap_update_bits(regmap, CS42L84_TSRS_PLUG_INT_MASK,
++				 CS42L84_TSRS_PLUG_VAL_MASK,
++				 CS42L84_TSRS_PLUG_VAL_MASK);
++	if (ret)
++		goto restore_outer;
++
++	ret = regmap_update_bits(regmap, CS42L84_HSBIAS_SC_AUTOCTL,
++				 CS42L84_HSBIAS_SC_AUTOCTL_TIP_SENSE_EN, 0);
++	if (ret)
++		goto restore_outer;
++
++	for (i = 0; i < ARRAY_SIZE(ranges); i++) {
++		u16 dac_code, u_code, d_code;
++		s16 delta;
++		u32 r_pd = 0, r_par = 0, r_hp = 0;
++		int calc_ret;
++
++		ret = cs42l84_dcid_attempt_locked(cs42l84, ranges[i], gnd_sel,
++						  stat, trims);
++		if (ret)
++			goto restore_outer;
++
++		cs42l84_dcid_decode_raw(stat, &dac_code, &u_code, &d_code, &delta);
++
++		res.range = ranges[i];
++		res.dac_code = dac_code;
++		res.u_code = u_code;
++		res.d_code = d_code;
++		res.delta = delta;
++		res.off_trim = trims[0];
++		res.gain_trim = trims[1];
++		res.pd_trim = trims[2];
++
++		calc_ret = cs42l84_dcid_calc_ohms(dac_code, res.off_trim,
++						  res.gain_trim, res.pd_trim,
++						  &r_pd, &r_par, &r_hp);
++		/*
++		 * Retry once on range 2 if range 3 hits 10-bit full-scale
++		 * saturation or fails conversion bounds.
++		 */
++		if (i == 0 && (dac_code == 0x3ff || calc_ret))
++			continue;
++
++		if (calc_ret) {
++			res.status = CS42L84_DCID_INVALID;
++			ret = calc_ret;
++		} else {
++			res.r_pd_ohms = r_pd;
++			res.r_parallel_ohms = r_par;
++			res.r_headphone_ohms = r_hp;
++			res.status = CS42L84_DCID_OK;
++			ret = 0;
++		}
++		break;
++	}
++
++restore_outer:
++	uret |= regmap_update_bits(regmap, CS42L84_HSBIAS_SC_AUTOCTL,
++				   CS42L84_HSBIAS_SC_AUTOCTL_TIP_SENSE_EN,
++				   saved_autoctl);
++	uret |= regmap_update_bits(regmap, CS42L84_TSRS_PLUG_INT_MASK,
++				   CS42L84_TSRS_PLUG_VAL_MASK, saved_irq_mask);
++	uret |= regmap_read(regmap, CS42L84_TSRS_PLUG_INT_STATUS, &reg);
++
++	if (ret == -ETIMEDOUT) {
++		res.status = CS42L84_DCID_TIMEOUT;
++	} else if (ret && ret != -ERANGE) {
++		res.status = CS42L84_DCID_IO_ERROR;
++	} else if (uret) {
++		res.status = CS42L84_DCID_IO_ERROR;
++		res.r_headphone_ohms = 0;
++		ret = -EIO;
++	}
++
++	res.timestamp = ktime_get_boottime();
++	cs42l84->dcid = res;
++
++	if (res.status == CS42L84_DCID_OK)
++		dev_dbg(cs42l84->dev,
++			"DCID: range %u gnd HS%u code %u -> %u ohm (Rpar %u, Rpd %u, delta %d)\n",
++			res.range, res.gnd_sel == CS42L84_DCID_GND_HS4 ? 4 : 3,
++			res.dac_code, res.r_headphone_ohms, res.r_parallel_ohms,
++			res.r_pd_ohms, res.delta);
++	else
++		dev_dbg(cs42l84->dev, "DCID measurement did not complete: %d\n", ret);
++
++	return ret;
++}
++
+ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ {
+ 	unsigned int reg;
+@@ -938,6 +1503,10 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ 	case 0b10: /* load */
+ 		dev_dbg(cs42l84->dev, "Detected mic\n");
+ 		cs42l84->hs_type = SND_JACK_HEADSET;
++		cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
++		cs42l84_dcid_measure_locked(cs42l84,
++					    cs42l84->tip_state == CS42L84_PLUG ||
++					    cs42l84->ring_state == CS42L84_PLUG);
+ 		snd_soc_jack_report(cs42l84->jack, SND_JACK_HEADSET,
+ 				SND_JACK_HEADSET);
+ 		cs42l84_remote_start(cs42l84);
+@@ -948,9 +1517,13 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ 		fallthrough;
+ 	case 0b11: /* shorted */
+ 	default:
++		cs42l84->hs_type = SND_JACK_HEADPHONE;
++		cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
++		cs42l84_dcid_measure_locked(cs42l84,
++					    cs42l84->tip_state == CS42L84_PLUG ||
++					    cs42l84->ring_state == CS42L84_PLUG);
+ 		snd_soc_jack_report(cs42l84->jack, SND_JACK_HEADPHONE,
+ 				SND_JACK_HEADSET);
+-		cs42l84->hs_type = SND_JACK_HEADPHONE;
+ 		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
+ 		break;
+ 	}
+@@ -959,6 +1532,7 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
+ static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
+ {
+ 	cs42l84_remote_stop(cs42l84);
++	cs42l84_dcid_reset_locked(cs42l84);
+ 
+ 	/* Power down HSBIAS */
+ 	regmap_update_bits(cs42l84->regmap,
+@@ -1236,6 +1810,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
+ 		return -ENOMEM;
+ 
+ 	cs42l84->dev = &i2c_client->dev;
++	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
+ 	i2c_set_clientdata(i2c_client, cs42l84);
+ 	mutex_init(&cs42l84->irq_lock);
+ 
+diff --git a/sound/soc/codecs/cs42l84.h b/sound/soc/codecs/cs42l84.h
+index e8aa3e8b8..74f422ab9 100644
+--- a/sound/soc/codecs/cs42l84.h
++++ b/sound/soc/codecs/cs42l84.h
+@@ -75,6 +75,31 @@
+ #define CS42L84_PLL_DIV_INT			0x0807
+ #define CS42L84_PLL_DIVOUT			0x0808
+ 
++/* DC impedance detection (DCID) block */
++#define CS42L84_HS_IF_DCID_CTRL1		0x1200
++#define CS42L84_HS_IF_DCID_CTRL1_RANGE		GENMASK(2, 0)
++#define CS42L84_DCID_RANGE_2			2
++#define CS42L84_DCID_RANGE_3			3
++#define CS42L84_HS_IF_DCID_CTRL2		0x1201
++#define CS42L84_HS_IF_DCID_CTRL2_GND_SEL	GENMASK(6, 4)
++#define CS42L84_DCID_GND_NONE			0
++#define CS42L84_DCID_GND_HS3			1
++#define CS42L84_DCID_GND_HS4			2
++#define CS42L84_HS_IF_DCID_CTRL3		0x1202
++#define CS42L84_HS_IF_DCID_CTRL3_TRIG_START	BIT(0)
++#define CS42L84_HS_IF_DCID_OFF_TRIM		0x1207
++#define CS42L84_HS_IF_DCID_GAIN_TRIM		0x120a
++#define CS42L84_HS_IF_HP_PULLDOWN_MEAS		0x120b
++#define CS42L84_HS_IF_DCID_STAT1		0x120c
++#define CS42L84_HS_IF_DCID_STAT2		0x120d
++#define CS42L84_HS_IF_DCID_STAT2_DONE		BIT(2)
++#define CS42L84_HS_IF_DCID_STAT3		0x120e
++#define CS42L84_HS_IF_DCID_STAT4		0x120f
++#define CS42L84_HS_IF_DCID_FRC_CTRL		0x1215
++#define CS42L84_HS_IF_DCID_FRC_CTRL_MASK	GENMASK(1, 0)
++#define CS42L84_HS_IF_DCID_FRC_CTRL_MAN		BIT(0)
++#define CS42L84_HS_IF_DCID_FRC_CTRL_ANALOG_EN	BIT(1)
++
+ #define CS42L84_RING_SENSE_CTL			0x1282
+ #define CS42L84_RING_SENSE_CTL_INV		BIT(7)
+ #define CS42L84_RING_SENSE_CTL_UNK1		BIT(6)
+@@ -87,6 +112,9 @@
+ 
+ #define CS42L84_TSRS_PLUG_STATUS		0x1288
+ 
++#define CS42L84_HSBIAS_SC_AUTOCTL		0x1470
++#define CS42L84_HSBIAS_SC_AUTOCTL_TIP_SENSE_EN	BIT(5)
++
+ #define CS42L84_TIP_SENSE_CTL2			0x1473
+ #define CS42L84_TIP_SENSE_CTL2_MODE		GENMASK(7, 6)
+ #define CS42L84_TIP_SENSE_CTL2_MODE_DISABLED	0b00
+@@ -132,8 +160,10 @@
+ #define CS42L84_MSM_BLOCK_EN2_ASP_SHIFT		6
+ #define CS42L84_MSM_BLOCK_EN2_BUS_SHIFT		5
+ #define CS42L84_MSM_BLOCK_EN2_DAC_SHIFT		4
++#define CS42L84_MSM_BLOCK_EN2_DAC		BIT(CS42L84_MSM_BLOCK_EN2_DAC_SHIFT)
+ #define CS42L84_MSM_BLOCK_EN2_ADC_SHIFT		3
+ #define CS42L84_MSM_BLOCK_EN3			0x1802
++#define CS42L84_MSM_BLOCK_EN3_DCID_EN		BIT(4)
+ #define CS42L84_MSM_BLOCK_EN3_TR_SENSE		BIT(3)
+ 
+ #define CS42L84_HS_DET_CTL2			0x1811
+@@ -164,10 +194,14 @@
+ #define CS42L84_ADC_CTL4_HPF_EN_SHIFT		0
+ 
+ #define CS42L84_DAC_CTL1			0x3000
++#define CS42L84_DAC_CTL1_HP_LOAD_SEL		GENMASK(6, 5)
++#define CS42L84_DAC_CTL1_HP_CLOAD		BIT(4)
++#define CS42L84_DAC_CTL1_HP_HIGHV_EN		BIT(2)
+ #define CS42L84_DAC_CTL1_UNMUTE			BIT(0)
+ //#define CS42L84_DAC_CTL1_DACB_INV_SHIFT 1
+ //#define CS42L84_DAC_CTL1_DACA_INV_SHIFT 0
+ #define CS42L84_DAC_CTL2			0x3001
++#define CS42L84_DAC_CTL2_DCID_PD_1K1		0x0c
+ 
+ #define CS42L84_DAC_CHA_VOL_LSB			0x3004
+ #define CS42L84_DAC_CHA_VOL_MSB			0x3005
+@@ -176,6 +210,13 @@
+ #define CS42L84_HP_VOL_CTL			0x3020
+ #define CS42L84_HP_VOL_CTL_ZERO_CROSS		BIT(1)
+ #define CS42L84_HP_VOL_CTL_SOFT			BIT(0)
++#define CS42L84_HPOUT_HP_FORCE_CTRL		0x3068
++#define CS42L84_HPOUT_HP_FORCE_CTRL_EN		BIT(4)
++#define CS42L84_HPOUT_FULLSC_COMP		0x30d4
++#define CS42L84_HPOUT_FULLSC_COMP_EN		BIT(0)
++#define CS42L84_HPOUT_FULLSC_COMP_3P5VRMS_EN	BIT(1)
++#define CS42L84_HPOUT_HP_CLAMP_CTRL		0x3123
++#define CS42L84_HPOUT_HP_CLAMP_CTRL_OVERRIDE	BIT(0)
+ 
+ #define CS42L84_SRC_ASP_RX_CH1			0b1101
+ #define CS42L84_SRC_ASP_RX_CH2			0b1110
+@@ -230,4 +271,11 @@
+ /* Poll interval while a mic-equipped headset is attached, looking for remote button pulses. */
+ #define CS42L84_REMOTE_POLL_MS			30
+ 
++/* DCID polling and discharge timing */
++#define CS42L84_DCID_RING_POLL_US		1000
++#define CS42L84_DCID_RING_TIMEOUT_US		1000000
++#define CS42L84_DCID_DONE_POLL_US		1000
++#define CS42L84_DCID_DONE_TIMEOUT_US		350000
++#define CS42L84_DCID_SHUTDOWN_SETTLE_MS		100
++
+ #endif /* __CS42L84_H__ */
+-- 
+2.55.0
+

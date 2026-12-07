@@ -1,0 +1,358 @@
+From 7d5c77d8270053ce38a1081f33f24ef0decb9745 Mon Sep 17 00:00:00 2001
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Mon, 7 Dec 2026 10:42:08 +1100
+Subject: [PATCH 1150/1150] ASoC: cs42l84: preserve I2C/SMBus regmap transport
+ selection via backing regmap
+
+Keep devm_regmap_init_i2c() as an uncached, lock-disabled I/O transport
+regmap (hw_regmap) underneath the cached tracking regmap instead of
+requiring I2C_FUNC_I2C and issuing raw i2c_transfer() calls directly.
+
+This preserves all existing regmap-i2c 16-bit-register / 8-bit-value
+transports (native I2C, I2C block SMBus, and SMBus-only
+regmap_smbus_byte_word_reg16 adapters such as PIIX4) as well as adapter
+quirks, avoids creating a duplicate debugfs directory (disable_locking
+disables debugfs on hw_regmap), and explicitly binds the cached regmap
+in cs42l84_component_probe().
+
+Add a KUnit test (cs42l84_test_init_regmap_smbus_only) exercising
+cs42l84_init_regmap() against an SMBus-only adapter (SMBUS_BYTE_DATA |
+SMBUS_WORD_DATA, without I2C_FUNC_I2C) to verify transport selection,
+dev_get_regmap(dev, NULL) binding, and written_regs tracking on writes
+versus reads.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ sound/soc/codecs/cs42l84-test.c | 140 ++++++++++++++++++++++++++++++++
+ sound/soc/codecs/cs42l84.c      | 107 ++++++++++++------------
+ 2 files changed, 197 insertions(+), 50 deletions(-)
+
+diff --git a/sound/soc/codecs/cs42l84-test.c b/sound/soc/codecs/cs42l84-test.c
+index 001e42929..47c5bde29 100644
+--- a/sound/soc/codecs/cs42l84-test.c
++++ b/sound/soc/codecs/cs42l84-test.c
+@@ -807,6 +807,145 @@ static void cs42l84_test_restore_skips_sleep_quiesce_writes(struct kunit *test)
+ 	}
+ }
+ 
++struct cs42l84_smbus_test_state {
++	unsigned int smbus_writes;
++	unsigned int smbus_reads;
++	u8 last_reg_hi;
++	u8 last_reg_lo;
++	u8 last_val;
++};
++
++static u32 cs42l84_smbus_only_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA;
++}
++
++static s32 cs42l84_smbus_only_xfer(struct i2c_adapter *adap, u16 addr,
++				   unsigned short flags, char read_write,
++				   u8 command, int protocol,
++				   union i2c_smbus_data *data)
++{
++	struct cs42l84_smbus_test_state *st = adap->algo_data;
++
++	if (read_write == I2C_SMBUS_WRITE &&
++	    protocol == I2C_SMBUS_WORD_DATA) {
++		st->smbus_writes++;
++		st->last_reg_hi = command;
++		st->last_reg_lo = data->word & 0xff;
++		st->last_val = data->word >> 8;
++		return 0;
++	}
++	if (read_write == I2C_SMBUS_WRITE &&
++	    protocol == I2C_SMBUS_BYTE_DATA) {
++		st->last_reg_hi = command;
++		st->last_reg_lo = data->byte;
++		return 0;
++	}
++	if (read_write == I2C_SMBUS_READ &&
++	    protocol == I2C_SMBUS_BYTE) {
++		st->smbus_reads++;
++		data->byte = 0x36;
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++static const struct i2c_algorithm cs42l84_smbus_only_algo = {
++	.smbus_xfer = cs42l84_smbus_only_xfer,
++	.functionality = cs42l84_smbus_only_func,
++};
++
++static void cs42l84_smbus_lock_bus(struct i2c_adapter *adap,
++				   unsigned int flags)
++{
++}
++
++static int cs42l84_smbus_trylock_bus(struct i2c_adapter *adap,
++				     unsigned int flags)
++{
++	return 1;
++}
++
++static void cs42l84_smbus_unlock_bus(struct i2c_adapter *adap,
++				     unsigned int flags)
++{
++}
++
++static const struct i2c_lock_operations cs42l84_smbus_lock_ops = {
++	.lock_bus = cs42l84_smbus_lock_bus,
++	.trylock_bus = cs42l84_smbus_trylock_bus,
++	.unlock_bus = cs42l84_smbus_unlock_bus,
++};
++
++static void cs42l84_smbus_client_release(struct device *dev)
++{
++	kfree(to_i2c_client(dev));
++}
++
++static void cs42l84_smbus_client_unreg(void *data)
++{
++	device_unregister(data);
++}
++
++/*
++ * SMBus-only adapters (without I2C_FUNC_I2C) must still initialize via
++ * devm_regmap_init_i2c()'s regmap_smbus_byte_word_reg16 transport, bind
++ * dev_get_regmap(dev, NULL) to the cached tracking regmap, and record only
++ * driver writes in written_regs.
++ */
++static void cs42l84_test_init_regmap_smbus_only(struct kunit *test)
++{
++	struct cs42l84_smbus_test_state st = {};
++	struct i2c_adapter adap = {
++		.algo = &cs42l84_smbus_only_algo,
++		.algo_data = &st,
++		.lock_ops = &cs42l84_smbus_lock_ops,
++	};
++	struct cs42l84_private *cs42l84;
++	struct i2c_client *client;
++	unsigned int val = 0;
++	int ret;
++
++	client = kzalloc_obj(*client);
++	KUNIT_ASSERT_NOT_NULL(test, client);
++	client->adapter = &adap;
++	client->addr = 0x4b;
++	client->dev.release = cs42l84_smbus_client_release;
++	dev_set_name(&client->dev, "cs42l84-smbus-test");
++	ret = device_register(&client->dev);
++	if (ret) {
++		put_device(&client->dev);
++		KUNIT_FAIL_AND_ABORT(test, "device_register failed: %d", ret);
++	}
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
++							cs42l84_smbus_client_unreg,
++							&client->dev), 0);
++
++	cs42l84 = kunit_kzalloc(test, sizeof(*cs42l84), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, cs42l84);
++	cs42l84->dev = &client->dev;
++
++	KUNIT_ASSERT_EQ(test, cs42l84_init_regmap(client, cs42l84), 0);
++	KUNIT_EXPECT_PTR_EQ(test, dev_get_regmap(&client->dev, NULL),
++			    cs42l84->regmap);
++
++	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
++					   CS42L84_DAC_CTL1, 0x60), 0);
++	KUNIT_EXPECT_EQ(test, st.smbus_writes, 1U);
++	KUNIT_EXPECT_EQ(test, st.last_reg_hi, 0x30);
++	KUNIT_EXPECT_EQ(test, st.last_reg_lo, 0x00);
++	KUNIT_EXPECT_EQ(test, st.last_val, 0x60);
++	KUNIT_EXPECT_TRUE(test, test_bit(CS42L84_DAC_CTL1,
++					 cs42l84->written_regs));
++
++	KUNIT_ASSERT_EQ(test, regmap_read(cs42l84->regmap,
++					  CS42L84_REVID, &val), 0);
++	KUNIT_EXPECT_EQ(test, st.smbus_reads, 1U);
++	KUNIT_EXPECT_EQ(test, val, 0x36U);
++	KUNIT_EXPECT_FALSE(test, test_bit(CS42L84_REVID,
++					  cs42l84->written_regs));
++}
++
+ static int cs42l84_sleep_test_case_init(struct kunit *test)
+ {
+ 	/* The driver's cache and volatile registers, on the logging bus */
+@@ -853,6 +992,7 @@ static struct kunit_case cs42l84_sleep_test_cases[] = {
+ 	KUNIT_CASE(cs42l84_test_restore_stops_at_error),
+ 	KUNIT_CASE(cs42l84_test_restore_skips_read_only_cached),
+ 	KUNIT_CASE(cs42l84_test_restore_skips_sleep_quiesce_writes),
++	KUNIT_CASE(cs42l84_test_init_regmap_smbus_only),
+ 	{ } /* terminator */
+ };
+ 
+diff --git a/sound/soc/codecs/cs42l84.c b/sound/soc/codecs/cs42l84.c
+index 6095efbc1..4ff540261 100644
+--- a/sound/soc/codecs/cs42l84.c
++++ b/sound/soc/codecs/cs42l84.c
+@@ -75,6 +75,7 @@ struct cs42l84_dcid_result {
+ };
+ 
+ struct cs42l84_private {
++	struct regmap *hw_regmap;
+ 	struct regmap *regmap;
+ 	struct device *dev;
+ 	struct gpio_desc *reset_gpio;
+@@ -124,6 +125,18 @@ static bool cs42l84_volatile_register(struct device *dev, unsigned int reg)
+ 	}
+ }
+ 
++static const struct regmap_config cs42l84_hw_regmap = {
++	.name = "io",
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = 0x73fe,
++	.cache_type = REGCACHE_NONE,
++	.use_single_read = true,
++	.use_single_write = true,
++	.disable_locking = true,
++	.can_sleep = true,
++};
++
+ static const struct regmap_config cs42l84_regmap;
+ 
+ static void cs42l84_mark_reg_written(struct cs42l84_private *cs42l84,
+@@ -135,51 +148,24 @@ static void cs42l84_mark_reg_written(struct cs42l84_private *cs42l84,
+ 		set_bit(reg, cs42l84->written_regs);
+ }
+ 
+-static int cs42l84_i2c_reg_read(void *context, unsigned int reg,
+-				unsigned int *val)
++static int cs42l84_regmap_read(void *context, unsigned int reg,
++			       unsigned int *val)
+ {
+ 	struct cs42l84_private *cs42l84 = context;
+-	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
+-	u8 reg_buf[2] = { reg >> 8, reg & 0xff };
+-	u8 val_buf;
+-	struct i2c_msg xfer[2] = {
+-		{
+-			.addr = i2c->addr,
+-			.flags = 0,
+-			.len = sizeof(reg_buf),
+-			.buf = reg_buf,
+-		},
+-		{
+-			.addr = i2c->addr,
+-			.flags = I2C_M_RD,
+-			.len = sizeof(val_buf),
+-			.buf = &val_buf,
+-		},
+-	};
+-	int ret;
+ 
+-	ret = i2c_transfer(i2c->adapter, xfer, ARRAY_SIZE(xfer));
+-	if (ret == ARRAY_SIZE(xfer)) {
+-		*val = val_buf;
+-		return 0;
+-	}
+-	return ret < 0 ? ret : -EIO;
++	return regmap_read(cs42l84->hw_regmap, reg, val);
+ }
+ 
+-static int cs42l84_i2c_reg_write(void *context, unsigned int reg,
+-				 unsigned int val)
++static int cs42l84_regmap_write(void *context, unsigned int reg,
++				unsigned int val)
+ {
+ 	struct cs42l84_private *cs42l84 = context;
+-	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
+-	u8 buf[3] = { reg >> 8, reg & 0xff, val & 0xff };
+ 	int ret;
+ 
+-	ret = i2c_master_send(i2c, buf, sizeof(buf));
+-	if (ret == sizeof(buf)) {
++	ret = regmap_write(cs42l84->hw_regmap, reg, val);
++	if (!ret)
+ 		cs42l84_mark_reg_written(cs42l84, reg);
+-		return 0;
+-	}
+-	return ret < 0 ? ret : -EIO;
++	return ret;
+ }
+ 
+ static const struct regmap_config cs42l84_regmap = {
+@@ -192,12 +178,39 @@ static const struct regmap_config cs42l84_regmap = {
+ 
+ 	.cache_type = REGCACHE_MAPLE,
+ 
+-	.reg_read = cs42l84_i2c_reg_read,
+-	.reg_write = cs42l84_i2c_reg_write,
++	.reg_read = cs42l84_regmap_read,
++	.reg_write = cs42l84_regmap_write,
+ 	.use_single_read = true,
+ 	.use_single_write = true,
+ };
+ 
++static int cs42l84_init_regmap(struct i2c_client *i2c_client,
++			       struct cs42l84_private *cs42l84)
++{
++	cs42l84->written_regs = devm_bitmap_zalloc(&i2c_client->dev,
++						   cs42l84_regmap.max_register + 1,
++						   GFP_KERNEL);
++	if (!cs42l84->written_regs)
++		return -ENOMEM;
++
++	/*
++	 * Keep devm_regmap_init_i2c() as the uncached I/O transport so all
++	 * native I2C and SMBus reg16 adapters and quirks remain supported,
++	 * while the cached regmap records driver writes in written_regs.
++	 */
++	cs42l84->hw_regmap = devm_regmap_init_i2c(i2c_client,
++						  &cs42l84_hw_regmap);
++	if (IS_ERR(cs42l84->hw_regmap))
++		return PTR_ERR(cs42l84->hw_regmap);
++
++	cs42l84->regmap = devm_regmap_init(&i2c_client->dev, NULL, cs42l84,
++					   &cs42l84_regmap);
++	if (IS_ERR(cs42l84->regmap))
++		return PTR_ERR(cs42l84->regmap);
++
++	return 0;
++}
++
+ static int cs42l84_put_dac_vol(struct snd_kcontrol *kctl,
+ 			struct snd_ctl_elem_value *val)
+ {
+@@ -558,6 +571,11 @@ static const struct file_operations cs42l84_dcid_fops = {
+ 
+ static int cs42l84_component_probe(struct snd_soc_component *component)
+ {
++	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
++
++	if (cs42l84 && cs42l84->regmap)
++		snd_soc_component_init_regmap(component, cs42l84->regmap);
++
+ 	snd_soc_component_update_bits(component, CS42L84_ASP_CTL,
+ 			CS42L84_ASP_CTL_TDM_MODE, 0);
+ 	snd_soc_component_update_bits(component, CS42L84_HP_VOL_CTL,
+@@ -1904,19 +1922,8 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
+ 	i2c_set_clientdata(i2c_client, cs42l84);
+ 	mutex_init(&cs42l84->irq_lock);
+ 
+-	if (!i2c_check_functionality(i2c_client->adapter, I2C_FUNC_I2C))
+-		return -EOPNOTSUPP;
+-
+-	cs42l84->written_regs = devm_bitmap_zalloc(&i2c_client->dev,
+-						   cs42l84_regmap.max_register + 1,
+-						   GFP_KERNEL);
+-	if (!cs42l84->written_regs)
+-		return -ENOMEM;
+-
+-	cs42l84->regmap = devm_regmap_init(&i2c_client->dev, NULL, cs42l84,
+-					   &cs42l84_regmap);
+-	if (IS_ERR(cs42l84->regmap)) {
+-		ret = PTR_ERR(cs42l84->regmap);
++	ret = cs42l84_init_regmap(i2c_client, cs42l84);
++	if (ret) {
+ 		dev_err(&i2c_client->dev, "regmap_init() failed: %d\n", ret);
+ 		return ret;
+ 	}
+-- 
+2.55.0
+
