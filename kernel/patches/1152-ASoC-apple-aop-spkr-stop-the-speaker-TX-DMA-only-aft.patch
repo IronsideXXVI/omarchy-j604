@@ -1,0 +1,325 @@
+From 94d62a8b2e0df4f5738f01d540b3fcdcc8304a80 Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Sat, 28 Nov 2026 23:19:07 +0000
+Subject: [PATCH] ASoC: apple: aop-spkr: stop the speaker TX DMA only after pw1
+
+The AOP firmware crashes when the speaker serializer runs (pwrd) with
+the playback DMA stopped (aurora-silicon/linux#2188). A front-end STOP
+used to stop the DMA at once, while the serializer only goes down to
+pw1 50-100 ms later, in hw_free or the next prepare.
+
+On STOP or SUSPEND of the speaker playback front-end, fill the buffer
+with silence and leave the cyclic channel running. It is terminated
+only after the serializer is down: after the pw1 in the back-end
+prepare's restart, in hw_free, at shutdown, at system suspend, or, if
+none of those ran, from the front-end close through the same stop.
+Stopping it right before the pw1 is not enough: that still crashed the
+firmware on the first cycle.
+
+The words left in the channel FIFO when the serializer stops do not
+reach the next stream: with the serializer down, a channel restarted
+after such a stop takes in its full 256 bytes again every time (27/27
+stops), so a start resets the FIFO and the next stream meets an empty
+FIFO on a fresh serializer, as before.
+
+sync_stop skips a channel whose stop is deferred, a START with a stop
+still deferred is refused, and the managed buffer is preallocated so a
+late period callback never sees it freed.
+
+J616C, muted start/stop cycles (1 s of silence, 6-9 s apart): the
+current driver crashed the AOP at cycle 5; with this, 25/25 with no
+crash.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ sound/soc/apple/aop_spkr.rs | 177 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 171 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/apple/aop_spkr.rs b/sound/soc/apple/aop_spkr.rs
+index f3e745498..3ae9d5d1b 100644
+--- a/sound/soc/apple/aop_spkr.rs
++++ b/sound/soc/apple/aop_spkr.rs
+@@ -336,6 +336,11 @@ pub(crate) struct Service {
+     pwrd_param: u32,
+     /// The speaker service's sense ring; `None` for the jack's services.
+     ring: Option<SenseRing>,
++    /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
++    /// the serializer is down to `pw1 `.
++    deferred_tx: AtomicPtr<bindings::dma_chan>,
++    /// The speaker playback channel was started (a START succeeded) and not stopped since.
++    tx_started: AtomicBool,
+     #[pin]
+     state: Mutex<ServiceState>,
+ }
+@@ -355,6 +360,8 @@ fn new(
+                 tag,
+                 pwrd_param,
+                 ring: ring.then(SenseRing::new),
++                deferred_tx: AtomicPtr::new(ptr::null_mut()),
++                tx_started: AtomicBool::new(false),
+                 state <- new_mutex!(ServiceState {
+                     attached: false,
+                     users: 0,
+@@ -439,6 +446,71 @@ fn ring_idle_deferred(&self) -> bool {
+         self.ring.is_some() && ring_idle_pw_enabled()
+     }
+ 
++    /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
++    /// serializer runs (`pwrd`) with the playback DMA stopped for a while
++    /// (aurora-silicon/linux#2188), and the serializer only goes down to `pw1 ` much later, after
++    /// the amps muted (or at the next prepare, after an xrun). So the channel keeps running, on
++    /// a buffer filled with silence, and `finish_tx_stop` stops it only after that `pw1 `: the
++    /// serializer never runs without host data. A stop just before the `pw1 ` is not enough:
++    /// the firmware still crashed when the `pw1 ` followed the DMA stop by about a millisecond.
++    /// The words the stopped serializer leaves in the channel's FIFO do not reach the next
++    /// stream: a channel start resets its FIFO (measured on J616C with the serializer down: a
++    /// channel restarted after such a stop takes in its full 256 bytes again, every time), so
++    /// the next start still meets an empty FIFO on a fresh serializer.
++    ///
++    /// # Safety
++    ///
++    /// `substream` is the live speaker playback front-end with a dmaengine runtime, under its
++    /// stream lock.
++    unsafe fn defer_tx_stop(&self, substream: *mut bindings::snd_pcm_substream) {
++        // SAFETY: by the caller's contract.
++        unsafe {
++            let rt = (*substream).runtime;
++            if !(*rt).dma_area.is_null() {
++                ptr::write_bytes((*rt).dma_area, 0, (*rt).dma_bytes);
++            }
++            fence(Ordering::SeqCst);
++            let chan = bindings::snd_dmaengine_pcm_get_chan(substream);
++            self.deferred_tx.store(chan, Ordering::Release);
++        }
++    }
++
++    /// Stops a playback channel `defer_tx_stop` left running. Process context, right after the
++    /// serializer went down to `pw1 ` (amps already muted).
++    fn finish_tx_stop(&self) {
++        let chan = self.deferred_tx.swap(ptr::null_mut(), Ordering::AcqRel);
++        if chan.is_null() {
++            return;
++        }
++        // SAFETY: the front-end's channel stays requested until its close, which finishes any
++        // deferred stop before it releases the channel.
++        unsafe {
++            let dma = (*chan).device;
++            if let Some(f) = (*dma).device_terminate_all {
++                f(chan);
++            }
++            if let Some(f) = (*dma).device_synchronize {
++                f(chan);
++            }
++        }
++    }
++
++    /// The front-end prepare, after the back-end's: a stop still deferred with the serializer
++    /// down ends here. The back-end's own prepare finishes it when the back-end is attached;
++    /// this covers a front-end whose back-end was stopped without it (a route change mid-stream),
++    /// whose next START would otherwise be refused.
++    fn finish_tx_stop_if_down(&self) {
++        let st = self.state.lock();
++        if !st.running {
++            self.finish_tx_stop();
++        }
++    }
++
++    /// Whether a stop of this channel is still deferred.
++    fn tx_stop_deferred(&self, chan: *mut bindings::dma_chan) -> bool {
++        !chan.is_null() && self.deferred_tx.load(Ordering::Acquire) == chan
++    }
++
+     /// Brings an unpowered service to `pw1 ` (attaching it once per firmware lifetime).
+     fn power_up_locked(&self, st: &mut ServiceState) -> Result<()> {
+         if st.powered {
+@@ -502,6 +574,8 @@ fn power_down_locked(&self, st: &mut ServiceState) {
+             }
+             st.running = false;
+         }
++        // A deferred playback channel stops once the serializer is down.
++        self.finish_tx_stop();
+         // The channel goes while the fabric is still powered.
+         if let Some(ring) = &self.ring {
+             ring.release();
+@@ -586,9 +660,9 @@ fn mark_unregistered(&self) {
+     ///
+     /// The speaker service starts a fresh serializer every time: a running one goes down to
+     /// `pw1 ` first (the sense ring sees a gap of the two firmware round trips; the playback DMA
+-    /// is stopped, as prepare only runs on a stopped stream), then the sense ring is armed and
+-    /// `pwrd` starts the serializer on it. The playback channel starts after this, in the
+-    /// trigger, from the FIFO the stopped stream drained into the running serializer.
++    /// is stopped, or still runs on silence after a stop and stops after the `pw1 `), then the
++    /// sense ring is armed and `pwrd` starts the serializer on it. The playback channel starts
++    /// after this, in the trigger, on a freshly reset FIFO.
+     /// `quiesce` runs before a running serializer stops: amps left unmuted (a re-prepare after a
+     /// resume or an xrun) must not see their clocks stop.
+     fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
+@@ -605,9 +679,12 @@ fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
+         };
+         if st.running {
+             quiesce();
+-            self.set_power(&mut st, STATE_PW1, 0)?;
++            let pw1 = self.set_power(&mut st, STATE_PW1, 0);
+             st.running = false;
++            self.finish_tx_stop();
++            pw1?;
+         }
++        self.finish_tx_stop();
+         self.start_with_ring(&mut st, ring)
+     }
+ 
+@@ -642,6 +719,7 @@ fn stop_locked(&self, st: &mut ServiceState) {
+             }
+             st.running = false;
+         }
++        self.finish_tx_stop();
+         if let Some(ring) = &self.ring {
+             ring.stop();
+         }
+@@ -1048,7 +1126,7 @@ unsafe fn lost(&self, sub: *mut bindings::snd_pcm_substream) {
+ /// DAIs by table index.
+ const DT_DAI_JACK: u32 = 4;
+ /// Which service's power a front-end stream needs.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ enum Svc {
+     Spkr,
+     Cout,
+@@ -1394,7 +1472,10 @@ fn pcm_open_dmaengine(
+                 substream,
+                 bindings::SNDRV_DMA_TYPE_DEV as i32,
+                 (*(*chan).device).dev,
+-                0,
++                // Preallocated at the maximum, with no smaller fallback (max 0): a later
++                // hw_params never frees a buffer that a deferred stop's channel may still be
++                // reading.
++                PCM_BUFFER_MAX,
+                 0,
+             )
+         };
+@@ -1449,6 +1530,15 @@ fn pcm_open_dmaengine(
+         svc.put_ring();
+         return 0;
+     }
++    // A stop still deferred (no hw_free ran) ends before the channel is released, after the
++    // serializer is down.
++    // SAFETY: the dmaengine runtime was set up by `pcm_open`.
++    if stream.svc == Svc::Spkr
++        && !stream.ring
++        && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
++    {
++        svc.stop();
++    }
+     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
+     // the dmaengine runtime was set up by `pcm_open`.
+     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+@@ -1494,6 +1584,26 @@ fn pcm_open_dmaengine(
+     }
+ }
+ 
++/// The speaker service behind the speaker playback front-end, `None` for every other stream.
++///
++/// # Safety
++///
++/// As for `fe_stream`, and `component` must be this module's registered component.
++unsafe fn speaker_tx<'a>(
++    component: *mut bindings::snd_soc_component,
++    substream: *mut bindings::snd_pcm_substream,
++) -> Option<&'a Service> {
++    // SAFETY: by the caller's contract.
++    let (ctx, rtd) = unsafe { (context(component), rtd_of(substream)) };
++    // SAFETY: as above.
++    if unsafe { is_be(rtd) || !is_playback(substream) } {
++        return None;
++    }
++    // SAFETY: as above.
++    let (_, stream) = unsafe { fe_stream(rtd, substream) }?;
++    (stream.svc == Svc::Spkr && !stream.ring).then(|| ctx.service(Svc::Spkr))
++}
++
+ /// # Safety
+ ///
+ /// Called by ASoC on this module's registered component with live arguments.
+@@ -1527,10 +1637,55 @@ fn pcm_open_dmaengine(
+         }
+         return 0;
+     }
++    // The speakers' playback channel stops only once the serializer is down (`defer_tx_stop`).
++    // SAFETY: as above.
++    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++        match cmd as u32 {
++            bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
++                // Only a channel that runs is left running (a START refused further up the
++                // chain is undone with a STOP of a channel that never started).
++                if svc.tx_started.swap(false, Ordering::AcqRel) {
++                    // SAFETY: the speaker playback front-end, under its stream lock.
++                    unsafe { svc.defer_tx_stop(substream) };
++                    return 0;
++                }
++            }
++            bindings::SNDRV_PCM_TRIGGER_START => {
++                // A start always follows a prepare, which finished any deferred stop (the
++                // back-end's, or `pcm_prepare` once the serializer is down).
++                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
++                let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
++                if svc.tx_stop_deferred(chan) {
++                    return EBUSY.to_errno();
++                }
++                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
++                let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
++                if ret == 0 {
++                    svc.tx_started.store(true, Ordering::Release);
++                }
++                return ret;
++            }
++            _ => {}
++        }
++    }
+     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+     unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+ }
+ 
++/// # Safety
++///
++/// Called by ASoC on this module's registered component with live arguments.
++unsafe extern "C" fn pcm_prepare(
++    component: *mut bindings::snd_soc_component,
++    substream: *mut bindings::snd_pcm_substream,
++) -> i32 {
++    // SAFETY: as for `pcm_open`.
++    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++        svc.finish_tx_stop_if_down();
++    }
++    0
++}
++
+ /// # Safety
+ ///
+ /// Called by ASoC on this module's registered component with live arguments.
+@@ -1542,6 +1697,15 @@ fn pcm_open_dmaengine(
+     if unsafe { is_be(rtd_of(substream)) || sense_ring(component, substream).is_some() } {
+         return 0;
+     }
++    // A deferred stop is still running its channel: the back-end's prepare or hw_free ends it.
++    // SAFETY: as above.
++    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++        // SAFETY: the dmaengine runtime was set up by `pcm_open`.
++        let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
++        if svc.tx_stop_deferred(chan) {
++            return 0;
++        }
++    }
+     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+     unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) }
+ }
+@@ -1908,6 +2072,7 @@ fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
+         open: Some(pcm_open),
+         close: Some(pcm_close),
+         hw_params: Some(pcm_hw_params),
++        prepare: Some(pcm_prepare),
+         trigger: Some(pcm_trigger),
+         sync_stop: Some(pcm_sync_stop),
+         pointer: Some(pcm_pointer),
+-- 
+2.55.0
+

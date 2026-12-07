@@ -1,12 +1,12 @@
 # PARITY-NOW: J604 Omarchy vs macOS, one line per hardware block (ROWS, Nov 14 18:35Z; GOOD = linux-aurora-next 1.910; brought to 1.929 by UP 1200Z Nov 15, lead 11:54Z: rows 6 19 20 23 27 28 31 43 50 52 53 54 + new 56 57; row 20 to 1.932 by UP 1450Z; row 20 to 1.934 by UP 1548Z; GOOD = linux-aurora 1.946 (K2 24283, committed 03:45Z Nov 16), TRAIN MEASURE k946 24376; row 53 to 1.945 + new row 58 by UP 0402Z Nov 16; GOOD = linux-aurora-next 1.947 (K2 25168/25178, committed 04:55Z Nov 16, try 2 after the gate pin, lead-788 25031), TRAIN MEASURE k947 25276 (GPU 41 / CPU 99 / RAM 100 / DISPLAY 104; reboot 221 s); row 58 note by UP 0510Z Nov 16)
 
 INSTALLED-SET sha256 cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines)
-INSTALLED-SET-NOW sha256 0063ba8f6f4f711a50dff6a1be732eac98b2e3b23c6fa23ace31b4ebc43f9eea (956 lines; live 1.1714 primary-slot GOOD on 26B131, k1714stage)
+INSTALLED-SET-NOW sha256 0468222b34e9f0353228fdb5bdefb91cda28ff9188a9ec9ee7d9b3975643d3e2 (956 lines; live 1.1716 primary-slot GOOD on 26B131, k1716stage)
 <!-- ITEM55-TABLE BEGIN v2 -->
-GOOD: linux-aurora 1.1714 (7d5c77d82700)
-DATE: 2026-12-07 0421Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
+GOOD: linux-aurora 1.1716 (4170938d5e57)
+DATE: 2026-12-07 2029Z (mk-item55-v3.py, worst first; values from ROWS-step3.tsv)
 ISET: cb210d70ca6f72c24728dd4eb50af0684f841db3351779e2412b0e30d890719b (upair-q0.txt, 956 lines; GAP4 l.90951)
-NOTE: GOOD 1.1714 (set 0063ba8f6f4f711a, 956 pkgs: mesa 1.8327, pipewire 1.6.11-2.604, omarchy-mac 2.46, mlx 0.7.55-3.604, audio 6.606, fwextract 1.610; 26B131 FW).
+NOTE: GOOD 1.1716 (set 0468222b34e9f035, 956 pkgs: mesa 1.8327, pipewire 1.6.11-2.604, omarchy-mac 2.46, mlx 0.7.55-3.604, audio 6.606, fwextract 1.610; 26B131 FW).
 | Row | Name | Native | Ours | Unit | Dir | % | State | N | Note | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8 | GPU idle power-off | 100.00 | 100.00 | pct off | hi | 100.0 | PCT | 30 | n 30/30; PARITY, two-counter label (l.482 control); min 99.77 vs 99.80 | l.114925 |
@@ -55,25 +55,25 @@ NOTE: GOOD 1.1714 (set 0063ba8f6f4f711a, 956 pkgs: mesa 1.8327, pipewire 1.6.11-
 | 15 | Auto-brightness | - | - |  |  |  | MATCH |  | 1 of 1 PRESENT vs native 1; vendor wants link in /usr/lib/systemd/user/graphical-session.target.wants/omarchy-mac-brightness-auto.service (omarchy-mac 0.2.7-2.46), active across reboots (C3 resolved, l.106691) | l.106576 l.106691 |
 | 20 | Sleep: deep | - | - | rtc wakes | hi |  | MATCH | 10 | rtc-alone 10 of 10 vs macOS 10 of 10, same two-witness test (woke on time in the alarm window, rtc irq as the wake source); deep is the stock mem_sleep pick, no setting held (LEAD l.122930 A1); ledger v9 r3 | l.103802 l.103834 l.122887 l.122930 |
 | 21 | Battery + limit | - | - | limit |  |  | MATCH | 1 | limit 100 held 10 of 10 vs native 1 of 1 | l.106538 |
+| 22 | Charging MagSafe + PD | MagSafe+USBC | MagSafe+USBC | - |  |  | MATCH | 10 | DONE MATCH (n=10/10 per state A/B/C on PRIMARY-SLOT 1.1714 prev 0063ba8f vs NativeMac 27.2.1 26B131 l.832): MagSafe A/C (port0 tps6598x-0-08 online=1 [PD], macsmc-ac online=1, 100% Full 12.992V vs native 68W 20V 3.39A AC Power) and left USB-C PD swap B (port0 online=0, port2 tps6598x-0-0a online=1 [PD], macsmc-ac online=1, 100% Full 12.992V vs native 65W 20V 3.25A AC Power), clean handoff both directions, 0 faults | l.832 l.131973 |
 | 27 | Sensor: ALS | - | - | lux |  |  | MATCH | 1 | PRESENT 10 of 10 vs native 1 of 1; lux room-dependent, printed not graded (15.34 vs 1.40) | l.106618 |
 | 29 | Sensor: lid angle | - | - | deg |  |  | MATCH | 10 | angle 119.000 both, n 10/10 (native nb14 29-lid.out: 10 of 10, spread 0) | l.94841 nb14-29-lid |
 | 30 | Sensor: SMC keys | - | - | keys |  |  | MATCH | 1 | 2808 keys both, 2 of 2 opens | l.106618 |
 | 33 | Camera ML noise | ANE used | ANE used | - |  |  | MATCH | 3 | DONE MATCH (l.821/l.822 on PRIMARY-SLOT GOOD 1.1713 prev 885e24bc, ane_mlvnr=Y default, local /lib/firmware/apple/ispane-j604.afpp via asahi-fwextract 0.9.2-1.610, zero Apple bytes redistributed): ANE used 3 of 3 streaming windows (idle_dom 0/10 -> stream_dom 10/10 max=5, pu=1, idle park 7s -> dom 0, 0 faults, 0 ANE errs); temporal luma noise dY 7.38 -> 1.04 (7.10x dark lux 0.0; lit 6.44->0.54 [11.93x] / 5.87->0.63 [9.32x] vs NativeMac 0.74), matching NativeMac 33-anecam (ANE used 3/3, +388.8 mW) | l.630 l.801 l.814 l.818 l.821 l.822 l.131899 l.131949 |
 | 34 | Neural engine | - | - | park s |  |  | MATCH | 3 | 3 of 3, parks at 1.0 s vs native 5.30 s (AT OR ABOVE) | l.109163 |
 | 41 | Media idle power | - | - | blocks off |  |  | MATCH | 5 | 5 of 5 clean reads agree; BETTER: blocks_off 4/4 vs native 1/4 (GAP3 l.122191, LEAD l.122278 D5) | l.108637 |
+| 42 | Touch ID | TouchID | TouchID | - |  |  | MATCH | 1 | DONE MATCH (3/3 live finger auths on PRIMARY-SLOT 1.1715 prev bba787a0 vs macOS SOURCE): /dev/sep-bio (apple_sep ready, fprintd 1.94.5-2, libfprint-git -6, pam_fprintd sudo+polkit-1), 2/2 post-deep-sleep lock-screen Touch ID unlocks + sudo true finger auth PASS, all 4 MTP HID + 6 AOP IIO sensors LIVE, 0 errors | l.131993 |
+| 45 | Headphone jack | WiredJack | WiredJack | - |  |  | MATCH | 2 | DONE MATCH (PRIMARY-SLOT 1.1716 set 0468222b vs NativeMac 27.2.1 26B131 l.836): CS42L84 0-004b awake plug/unplug, plug-during-deep-sleep + wake (0418:fc 1288:00 across 3 deep sleeps via 0070 #5065), unplug-while-playing clean auto-switch, plus USB-C audio switching clean (0 aop/ep34 errors via 0065..0069 #3619) vs native M1 0.3s heard=YES M2 4.2s clean=YES | l.836 l.132027 |
 | 46 | Wi-Fi regulatory | - | - |  |  |  | MATCH |  | 1 of 1, reg US DFS-FCC vs native US | l.106576 |
+| 48 | Bluetooth | BT-Audio | BT-Audio | - |  |  | MATCH | 10 | DONE MATCH (PRIMARY-SLOT 1.1715 prev bba787a0 vs NativeMac 27.2.1 26B131 l.836): BCM4388 hci0 paired+connected Beats Studio Pro (A2DP sep2/fd0 + AVRCP input, clean playback confirmed by Dylan, unpaired 886.5 reports/12s n=10 l.107094) vs native BCM_4388C2 play=YES 5m walk RSSI -43..-69 dBm CLEAN (AAC/SBC) | l.836 l.107094 l.132015 |
 | 51 | Keyboard + backlight | - | - | duty |  |  | MATCH | 1 | 35.00 and 12.81 pct duty both, 5 of 5 each | l.106618 |
+| 52 | Trackpad + haptics | HapticClick | HapticClick | - |  |  | MATCH | 1 | DONE MATCH (PRIMARY-SLOT 1.1715 prev bba787a0 vs NativeMac 27.2.1 26B131 l.835): hid-apple-mtp-haptic bound to Apple MTP actuator (/dev/hidraw3 LIVE, waveform 0x22 press 0x23 / 0x23 release 0x13, 0 errors), normal click feel matches macOS cleanly across corners (native ActuationSupported=Yes FirstClickThreshold=1 feel=YES; single-stage on Wayland/libinput) | l.835 l.132004 |
 | 55 | Camera formats | main+DeskView | main+DeskView | - |  |  | MATCH | 3 | DONE MATCH (compared 3 of 3 format lists on PRIMARY-SLOT 1.1708 prev 1ebbb817): Linux exposes 2 distinct V4L2 cameras (/dev/video0 FaceTime HD Camera: all 7/7 native sizes + 3 extra 1080x1080/1280x960/2560x1440 at 15-60fps; /dev/video1 FaceTime HD Desk View Camera: 1920x1440 NV12 at 15-30fps, desk_view=Y default, live 90f stream + main switch + EBUSY mutual exclusion PASS, 0 faults) matching NativeMac 12-cam54 (MacBook Pro Camera 7 sizes 15-30fps + Desk View Camera 1920x1440 15-30fps) | l.630 l.811 l.812 l.813 l.131899 l.131942 |
+| 56 | Wake sources | Key+Click+Pwr+Lid | Key+Click+Pwr+Lid | - |  |  | MATCH | 4 | DONE MATCH (4/4 wake legs on PRIMARY-SLOT 1.1715 prev bba787a0 + 1.1714 prev 0063ba8f vs NativeMac 27.2.1 26B131 l.832): key (MTP.DOCK.CHANNELS.AP0.IRQ), trackpad click (MTP.DOCK.CHANNELS.AP0.IRQ), brief power-button press (SMC.OutboxNotEmpty, 0 shutdown dialog), and lid close/open deep sleep (instant 140-nit swap #1 backlight on 1.1715 patch 0064 before PM: suspend exit, Wi-Fi 2.2s, 0 errors, confirmed by eyes) | l.832 l.131973 l.131987 |
 | 57 | Input after deep wake | - | - |  |  |  | MATCH |  | 10 of 10, same rule both sides (macOS l.103802 C); ours 6 IIO names plus Apple MTP keyboard and multi-touch (the trackpad), spread 0 (l.543 WAKEM, GAP3 l.123833); the wider macOS list is outside the fair set of l.86780 (LEAD l.123873 A); ledger v9 r8 | l.103802 l.122887 l.123833 l.123873 |
-| 22 | Charging MagSafe + PD | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
 | 24 | USB-C data speed | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
 | 25 | USB4 / Thunderbolt | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
 | 26 | External display | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
-| 42 | Touch ID | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
-| 45 | Headphone jack | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
-| 48 | Bluetooth | - | - | - |  |  | HANDS |  | CHARTER section 1; INFO Linux UNPAIRED 886.5 reports per 12 s, n 10 (l.107094) | CHARTER 1 |
-| 52 | Trackpad + haptics | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
-| 56 | Wake sources | - | - | - |  |  | HANDS |  | CHARTER section 1 | CHARTER 1 |
 <!-- ITEM55-TABLE END -->
 
 # THE BOARD (lead-557): every lane updates its own rows here after each CHK, citing the FINDINGS line.

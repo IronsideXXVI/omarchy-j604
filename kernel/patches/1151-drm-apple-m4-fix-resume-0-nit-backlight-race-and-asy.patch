@@ -1,0 +1,382 @@
+From 4db8021b4471a564c8d3a99563951f1b824d072c Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 7 Dec 2026 10:59:17 -0600
+Subject: [PATCH] drm/apple: m4: fix resume 0-nit backlight race and async kick
+ drop
+
+On M4 (T8132), apple-panel-bl is registered asynchronously from
+bl_register_wq after apple-drm binds, placing it after apple-drm in
+dpm_list (dcp -> apple-drm -> apple-panel-bl). Because M4 registered
+with dcp_backlight_ops (which sets BL_CORE_SUSPENDRESUME), system
+resume ran drm_mode_config_helper_resume() -> dcp_poweron() before
+apple-panel-bl resumed. Swap #1 therefore ran while state->suspended
+was still true and presented 0 nits.
+
+In addition, with int_async_flip enabled, swap #1 returns before D590
+promotes dcp->active_frame (active_frame.dva == 0). Any backlight kick
+running in that window saw !dcp->active_frame.dva and exited without
+rescheduling, stranding state->dirty at 0 nits until a later unrelated
+flip.
+
+Fix both:
+- Register M4 panels with dcp_backlight_ops_m4 omitting
+  BL_CORE_SUSPENDRESUME (matching dcp_backlight_ops_v14), since DRM
+  dcp_poweroff()/dcp_poweron() already own M4 blanking across sleep.
+- Re-kick pending backlight work in dcp_m4_int_flight_finish() right
+  after D590 promotes dcp->active_frame with a non-zero DVA.
+- Add KUnit coverage for ops selection, M4 DPMS resume order, and
+  dcp_m4_int_flight_finish() pending backlight re-kick.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp_backlight.c      |  71 +++++++++++-
+ drivers/gpu/drm/apple/dcp_backlight_test.c |  73 ++++++++++++
+ drivers/gpu/drm/apple/iomfb_m4.c           | 123 +++++++++++++++++++++
+ 3 files changed, 265 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp_backlight.c b/drivers/gpu/drm/apple/dcp_backlight.c
+index d1070cf87..e9ceaf513 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight.c
++++ b/drivers/gpu/drm/apple/dcp_backlight.c
+@@ -7,6 +7,10 @@
+ #include <drm/drm_modeset_lock.h>
+ #include <drm/drm_print.h>
+ 
++#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
++#include <kunit/test.h>
++#endif
++
+ #include <linux/backlight.h>
+ #include <linux/math64.h>
+ #include <linux/completion.h>
+@@ -889,6 +893,27 @@ static const struct backlight_ops dcp_backlight_ops_v14 = {
+ 	.controls_device = dcp_backlight_controls_device_v14,
+ };
+ 
++/*
++ * M4 blanking and power across system sleep are owned by DRM
++ * (dcp_poweroff()/dcp_poweron() via drm_mode_config_helper_{suspend,resume}).
++ * Omitting BL_CORE_SUSPENDRESUME avoids holding state->suspended across DRM
++ * resume, which runs before the asynchronously registered apple-panel-bl.
++ */
++static const struct backlight_ops dcp_backlight_ops_m4 = {
++	.get_brightness = dcp_get_brightness,
++	.update_status = dcp_set_brightness,
++	.controls_device = dcp_backlight_controls_device,
++};
++
++static const struct backlight_ops *dcp_backlight_select_ops(struct apple_dcp *dcp)
++{
++	if (iomfb_v14_7_panel_nits(dcp))
++		return &dcp_backlight_ops_v14;
++	if (iomfb_is_m4(dcp))
++		return &dcp_backlight_ops_m4;
++	return &dcp_backlight_ops;
++}
++
+ int dcp_backlight_register(struct apple_dcp *dcp)
+ {
+ 	struct device *dev = dcp->dev;
+@@ -947,8 +972,7 @@ int dcp_backlight_register(struct apple_dcp *dcp)
+ 	}
+ 
+ 	bl_dev = devm_backlight_device_register(dev, "apple-panel-bl", dev, dcp,
+-						iomfb_v14_7_panel_nits(dcp) ?
+-						&dcp_backlight_ops_v14 : &dcp_backlight_ops,
++						dcp_backlight_select_ops(dcp),
+ 						&props);
+ 	if (IS_ERR(bl_dev))
+ 		return PTR_ERR(bl_dev);
+@@ -1183,3 +1207,46 @@ void apple_connector_backlight_early_unregister(struct apple_connector *connecto
+ 	/* nothing can queue it again once the device is gone */
+ 	cancel_work_sync(&connector->bl_commit_wq);
+ }
++
++#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
++static void dcp_backlight_select_ops_test(struct kunit *test)
++{
++	struct apple_dcp *dcp;
++	const struct backlight_ops *ops;
++
++	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dcp);
++
++	dcp->fw_compat = DCP_FIRMWARE_H17P;
++	ops = dcp_backlight_select_ops(dcp);
++	KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops);
++	KUNIT_EXPECT_NE(test, ops->options & BL_CORE_SUSPENDRESUME, 0U);
++
++	KUNIT_EXPECT_EQ(test, dcp_backlight_ops_m4.options & BL_CORE_SUSPENDRESUME, 0U);
++	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.controls_device,
++			    &dcp_backlight_controls_device);
++	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.get_brightness,
++			    &dcp_get_brightness);
++	KUNIT_EXPECT_PTR_EQ(test, dcp_backlight_ops_m4.update_status,
++			    &dcp_set_brightness);
++
++	dcp->fw_compat = DCP_FIRMWARE_M4;
++	ops = dcp_backlight_select_ops(dcp);
++	if (IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132))
++		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops_m4);
++	else
++		KUNIT_EXPECT_PTR_EQ(test, ops, &dcp_backlight_ops);
++}
++
++static struct kunit_case dcp_backlight_ops_cases[] = {
++	KUNIT_CASE(dcp_backlight_select_ops_test),
++	{}
++};
++
++static struct kunit_suite dcp_backlight_ops_suite = {
++	.name = "apple-dcp-backlight-ops",
++	.test_cases = dcp_backlight_ops_cases,
++};
++
++kunit_test_suite(dcp_backlight_ops_suite);
++#endif
+diff --git a/drivers/gpu/drm/apple/dcp_backlight_test.c b/drivers/gpu/drm/apple/dcp_backlight_test.c
+index 9cbf11143..997e5f8b9 100644
+--- a/drivers/gpu/drm/apple/dcp_backlight_test.c
++++ b/drivers/gpu/drm/apple/dcp_backlight_test.c
+@@ -159,6 +159,77 @@ static void backlight_suspend_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 400U);
+ }
+ 
++static void backlight_m4_resume_dpms_order_test(struct kunit *test)
++{
++	struct dcp_backlight_state state;
++	struct dcp_backlight_present present;
++
++	/*
++	 * Without BL_CORE_SUSPENDRESUME (M4), DRM DPMS owns blank/unblank
++	 * across system sleep so swap #1 on resume immediately carries the
++	 * restored nits without waiting for apple-panel-bl to resume.
++	 */
++	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 160), 0);
++	dcp_bl_jump(&state);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 160U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++
++	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 350, false, false), 0);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 350U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++
++	/* System sleep: DRM calls dcp_poweroff -> dpms(false), never suspended=true. */
++	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
++	KUNIT_EXPECT_FALSE(test, state.suspended);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++
++	/* System resume: DRM calls dcp_poweron -> dpms(true); swap #1 lights panel. */
++	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 350U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++	KUNIT_EXPECT_EQ(test, state.actual, 350U);
++	KUNIT_EXPECT_FALSE(test, state.dirty);
++}
++
++static void backlight_async_pending_after_complete_test(struct kunit *test)
++{
++	struct dcp_backlight_state state;
++	struct dcp_backlight_present present;
++
++	/*
++	 * Model an async swap #1 whose backlight reservation completes before
++	 * D590 promotes active_frame: a concurrent request leaves state.dirty
++	 * set with !state.in_flight so the D590 completion path sees a pending
++	 * update and re-kicks delivery onto the promoted frame.
++	 */
++	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
++	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++
++	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 300U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++
++	/* Request arrives before D590 promotes active_frame.dva. */
++	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 450, false, false), 0);
++	KUNIT_EXPECT_TRUE(test, state.dirty);
++	KUNIT_EXPECT_FALSE(test, state.in_flight);
++
++	/* Re-kick after D590 delivers the pending level. */
++	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
++	KUNIT_EXPECT_EQ(test, present.nits, 450U);
++	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
++	KUNIT_EXPECT_EQ(test, state.actual, 450U);
++	KUNIT_EXPECT_FALSE(test, state.dirty);
++}
++
+ static void backlight_surface_and_busy_test(struct kunit *test)
+ {
+ 	struct dcp_backlight_state state;
+@@ -816,6 +887,8 @@ static struct kunit_case backlight_cases[] = {
+ 	KUNIT_CASE(backlight_dpms_cycles_test),
+ 	KUNIT_CASE(backlight_blanked_target_test),
+ 	KUNIT_CASE(backlight_suspend_test),
++	KUNIT_CASE(backlight_m4_resume_dpms_order_test),
++	KUNIT_CASE(backlight_async_pending_after_complete_test),
+ 	KUNIT_CASE(backlight_surface_and_busy_test),
+ 	KUNIT_CASE(backlight_reject_test),
+ 	KUNIT_CASE(backlight_inflight_dpms_test),
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index da6cdfcd2..7e8e73483 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -39,6 +39,9 @@
+ #include <drm/drm_modes.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_rect.h>
++#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
++#include <kunit/test.h>
++#endif
+ #include <linux/iopoll.h>
+ #include <linux/iosys-map.h>
+ 
+@@ -2653,6 +2656,8 @@ static u64 dcp_m4_int_seq(struct dcp_m4_runtime *r, ktime_t t)
+ 	return r->seq_last;
+ }
+ 
++static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
++
+ /*
+  * The open swap's D590 is in (dcp->lock held): its frame is on screen, or the
+  * firmware kept the one before (D590 +0x4 = 0). Promote it, keep every frame
+@@ -2694,6 +2699,13 @@ static void dcp_m4_int_flight_finish(struct dcp_m4_runtime *r)
+ 	dcp->active_fb = r->int_fl.fb;
+ 	dcp->active_frame = r->int_fl.frame;
+ 	r->int_fl.fb = NULL;
++	/*
++	 * Under int_async_flip, a backlight kick before D590 saw
++	 * active_frame.dva == 0 and exited without rescheduling;
++	 * re-kick once the active frame is promoted.
++	 */
++	if (dcp->active_frame.dva && dcp_backlight_pending(dcp->owner))
++		iomfb_m4_backlight_kick(dcp->owner);
+ 	dcp->flips++;
+ 	r->int_async_flips++;
+ 	if (r->prec_cur.reply_cnt && r->prec_cur.id == r->int_fl.swap.id) {
+@@ -10642,3 +10654,114 @@ void iomfb_m4_debugfs_init(struct apple_dcp *owner, struct dentry *root)
+ 	debugfs_create_file("iomfb_m4_inject", 0200, root, owner, &iomfb_m4_inject_fops);
+ 	debugfs_create_file("dcp_ioreport", 0444, root, owner, &iomfb_m4_ioreport_fops);
+ }
++
++#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
++static atomic_t m4_bl_test_kicks;
++
++static void m4_bl_test_work(struct work_struct *work)
++{
++	atomic_inc(&m4_bl_test_kicks);
++}
++
++static void m4_bl_test_noop(struct work_struct *work)
++{
++}
++
++static void m4_int_flight_finish_backlight_kick_test(struct kunit *test)
++{
++	struct apple_dcp *owner;
++	struct iomfb_m4 *dcp;
++	struct dcp_m4_runtime *r;
++	struct workqueue_struct *wq;
++
++	owner = kunit_kzalloc(test, sizeof(*owner), GFP_KERNEL);
++	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
++	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, owner);
++	KUNIT_ASSERT_NOT_NULL(test, dcp);
++	KUNIT_ASSERT_NOT_NULL(test, r);
++
++	wq = alloc_ordered_workqueue("kunit-m4-bl", 0);
++	KUNIT_ASSERT_NOT_NULL(test, wq);
++
++	owner->fw_compat = DCP_FIRMWARE_M4;
++	owner->v26_6 = dcp;
++	spin_lock_init(&owner->backlight.lock);
++	KUNIT_ASSERT_EQ(test, dcp_bl_init(&owner->backlight.state, 600,
++					  false, 0, true, 160), 0);
++
++	mutex_init(&dcp->lock);
++	dcp->owner = owner;
++	dcp->runtime = r;
++	r->dcp = dcp;
++	r->wq = wq;
++	INIT_DELAYED_WORK(&dcp->backlight_work, m4_bl_test_work);
++	INIT_DELAYED_WORK(&r->int_fl_work, m4_bl_test_noop);
++
++	/* Pending backlight with a valid active frame promoted must kick. */
++	atomic_set(&m4_bl_test_kicks, 0);
++	owner->backlight.state.dirty = true;
++	owner->backlight.state.in_flight = false;
++	r->int_fl.open = true;
++	r->int_fl.frame.dva = 0x100000;
++	mutex_lock(&dcp->lock);
++	dcp_m4_int_flight_finish(r);
++	mutex_unlock(&dcp->lock);
++	flush_workqueue(wq);
++	KUNIT_EXPECT_EQ(test, dcp->active_frame.dva, 0x100000ULL);
++	KUNIT_EXPECT_EQ(test, atomic_read(&m4_bl_test_kicks), 1);
++
++	/* Clean backlight state must not kick. */
++	atomic_set(&m4_bl_test_kicks, 0);
++	owner->backlight.state.dirty = false;
++	r->int_fl.open = true;
++	r->int_fl.frame.dva = 0x200000;
++	mutex_lock(&dcp->lock);
++	dcp_m4_int_flight_finish(r);
++	mutex_unlock(&dcp->lock);
++	flush_workqueue(wq);
++	KUNIT_EXPECT_EQ(test, dcp->active_frame.dva, 0x200000ULL);
++	KUNIT_EXPECT_EQ(test, atomic_read(&m4_bl_test_kicks), 0);
++
++	/* Zero DVA frame must not kick even if backlight is pending. */
++	atomic_set(&m4_bl_test_kicks, 0);
++	owner->backlight.state.dirty = true;
++	r->int_fl.open = true;
++	r->int_fl.frame.dva = 0;
++	mutex_lock(&dcp->lock);
++	dcp_m4_int_flight_finish(r);
++	mutex_unlock(&dcp->lock);
++	flush_workqueue(wq);
++	KUNIT_EXPECT_EQ(test, dcp->active_frame.dva, 0ULL);
++	KUNIT_EXPECT_EQ(test, atomic_read(&m4_bl_test_kicks), 0);
++
++	/* In-flight backlight must not kick. */
++	atomic_set(&m4_bl_test_kicks, 0);
++	owner->backlight.state.dirty = true;
++	owner->backlight.state.in_flight = true;
++	r->int_fl.open = true;
++	r->int_fl.frame.dva = 0x300000;
++	mutex_lock(&dcp->lock);
++	dcp_m4_int_flight_finish(r);
++	mutex_unlock(&dcp->lock);
++	flush_workqueue(wq);
++	KUNIT_EXPECT_EQ(test, dcp->active_frame.dva, 0x300000ULL);
++	KUNIT_EXPECT_EQ(test, atomic_read(&m4_bl_test_kicks), 0);
++
++	cancel_delayed_work_sync(&dcp->backlight_work);
++	cancel_delayed_work_sync(&r->int_fl_work);
++	destroy_workqueue(wq);
++}
++
++static struct kunit_case m4_backlight_cases[] = {
++	KUNIT_CASE(m4_int_flight_finish_backlight_kick_test),
++	{}
++};
++
++static struct kunit_suite m4_backlight_suite = {
++	.name = "apple-dcp-m4-backlight",
++	.test_cases = m4_backlight_cases,
++};
++
++kunit_test_suite(m4_backlight_suite);
++#endif
+-- 
+2.55.0
+

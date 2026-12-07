@@ -1,29 +1,30 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-07, kernel `1.1714` + `asahi-fwextract 0.9.2-1.610` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-07, kernel `1.1716` + `asahi-fwextract 0.9.2-1.610` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
-Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1714` (`7d5c77d82700`, tree `09bdc7b07f76`), the carried kernel series is 1,150 patches (`0001`–`1150`: adding upstream-merged Thunderbolt DP re-link/dock wake hold `#3269` in `1142`–`1145` and CS42L84 DCID headphone impedance + unplug race + backing-regmap resume fixes `#4929`/`#4960` in `1146`–`1150` atop `1.1713`'s T8132 ISP<->ANE MLVNR series `1138`–`1141`).
+Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1716` (`4170938d5e57`, tree `32a77bc34819`), the carried kernel series is 1,157 patches (`0001`–`1157`: adding the M4 resume 0-nit backlight fix `#5058` in `1151`, upstream-merged AOP speaker/audio DMA and error-path fixes `#3619`/`#2800`/`#4380`/`#4862` in `1152`–`1156`, and the CS42L84 post-sleep init-write restore / ring-detect / DCID fix `#5065` in `1157` atop `1.1714`'s Thunderbolt DP re-link `#3269` and CS42L84 DCID/resume `#4929`/`#4960` series).
 
 Kernel patch `0157` folds the rest of the `1.617` J604 series into one integration commit; its authors are those of the `1.617` series, which the git history of `kernel/` preserves (kernel `1.617` was added in commit `4407a2a`). With `1.800` the series moved to a newer Aurora base, and 19 patches already upstream left the series (`kernel/RENUMBER.md`); they are credited there under their authors' names.
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1171 |
+| Dylan Ironside | 1175 |
 | Bartosz Nitka | 34 |
 | Erik Bourget | 31 |
-| Ryan Murray | 30 |
+| Ryan Murray | 31 |
 | RJ Skerry-Ryan | 8 |
 | Sean Dolbec | 6 |
 | Diljit Singh | 6 |
 | DjDeveloperr | 4 |
+| AxxzyWasTaken | 3 |
 | Daniel Fernau | 2 |
 | Naeem Malik | 2 |
 | Lucas Goossen | 2 |
 | Eduard Moldovan | 2 |
-| AxxzyWasTaken | 2 |
 | Neal Gompa | 1 |
 | Jonathan Goyvaerts | 1 |
 | Rolando Trevino | 1 |
+| Stepan Gulyaev | 1 |
 | nekolyanich | 1 |
 | twobip | 1 |
 | Nick | 1 |

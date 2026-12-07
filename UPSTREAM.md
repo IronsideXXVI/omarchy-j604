@@ -1,12 +1,12 @@
 # Upstream pull requests for the J604 work
 
-Last synced **2026-12-07** from GitHub (`104` merged — `101` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `54` open across upstream repositories; plus upstream `aurora-silicon/aurora-installer#360` commit `71205759c028` carried in `asahi-fwextract 0.9.2-1.610`). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
+Last synced **2026-12-07** from GitHub (`107` merged — `104` across `aurora-silicon/*` + `omacom/*`, plus `2` in `joshuaswarren/omarchy-mlx` and `1` in `chadmed/triforce` — and `53` open across upstream repositories; plus upstream `aurora-silicon/aurora-installer#360` commit `71205759c028` carried in `asahi-fwextract 0.9.2-1.610`). Every pull request is opened under Dylan Ironside's name, one topic per PR, against each repository's target branch and review rules. Each local carry in `kernel/` and `packages/` is dropped once its upstream PR lands and ships in the official channel.
 
 ## Summary by repository (2026-12-07)
 
 | Repository | Merged | Open (Ready) | Open (Draft) |
 | --- | ---: | ---: | ---: |
-| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 74 | 6 | 6 |
+| [aurora-silicon/linux](https://github.com/aurora-silicon/linux) | 77 | 4 | 7 |
 | [aurora-silicon/mesa](https://github.com/aurora-silicon/mesa) | 12 | 4 | 4 |
 | [aurora-silicon/aura](https://github.com/aurora-silicon/aura) | 4 | 0 | 2 |
 | [aurora-silicon/avd-fw](https://github.com/aurora-silicon/avd-fw) | 1 | 0 | 0 |
@@ -19,16 +19,18 @@ Last synced **2026-12-07** from GitHub (`104` merged — `101` across `aurora-si
 | [omacom/libva-v4l2_request](https://github.com/omacom/libva-v4l2_request) | 0 | 8 | 1 |
 | [joshuaswarren/omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx) | 2 | 0 | 0 |
 | [chadmed/triforce](https://github.com/chadmed/triforce) | 1 | 0 | 0 |
-| **Total** | **104** | **40** | **14** |
+| **Total** | **107** | **38** | **15** |
 
-## Merged upstream (104)
+## Merged upstream (107)
 
 | Pull Request | Opened | Updated | Title |
 | --- | --- | --- | --- |
+| [aurora-silicon/linux#5058](https://github.com/aurora-silicon/linux/pull/5058) | 2026-12-07 | 2026-12-07 | drm/apple: m4: omit BL_CORE_SUSPENDRESUME to fix resume 0-nit backlight race |
 | [aurora-silicon/linux#4980](https://github.com/aurora-silicon/linux/pull/4980) | 2026-12-07 | 2026-12-07 | drm/apple: admit macOS 27.2.1 (26B131) T8132 DCP UUID |
 | [aurora-silicon/linux#4778](https://github.com/aurora-silicon/linux/pull/4778) | 2026-12-06 | 2026-12-06 | media: apple: isp: register Desk View as a second V4L2 video device |
 | [aurora-silicon/linux#4776](https://github.com/aurora-silicon/linux/pull/4776) | 2026-12-06 | 2026-12-06 | soc: apple: sleep: step down T8132 AMCC1 planes and DCS channels |
 | [aurora-silicon/linux#4766](https://github.com/aurora-silicon/linux/pull/4766) | 2026-12-06 | 2026-12-06 | pmdomain: apple: gfx-tvm: enable T8132 SoC TVM domain |
+| [aurora-silicon/linux#4718](https://github.com/aurora-silicon/linux/pull/4718) | 2026-12-06 | 2026-12-07 | media: apple: isp / accel/ane: enable MLVNR on T8132 (J604) and bound empty peer IRQs |
 | [aurora-silicon/linux#4396](https://github.com/aurora-silicon/linux/pull/4396) | 2026-12-05 | 2026-12-05 | nvme: apple: power off T8132 ANS and APCIe during suspend-to-idle |
 | [aurora-silicon/linux#4395](https://github.com/aurora-silicon/linux/pull/4395) | 2026-12-05 | 2026-12-05 | soc: apple: sleep: clear T8132 post-deep PMGR domain leak and gate extra s2idle words |
 | [aurora-silicon/linux#4394](https://github.com/aurora-silicon/linux/pull/4394) | 2026-12-05 | 2026-12-05 | usb: dwc3: apple: stop idle USB controllers during suspend-to-idle |
@@ -53,6 +55,7 @@ Last synced **2026-12-07** from GitHub (`104` merged — `101` across `aurora-si
 | [aurora-silicon/linux#4211](https://github.com/aurora-silicon/linux/pull/4211) | 2026-12-03 | 2026-12-04 | media: apple-prores: skip error-detail MMIO reads on normal IRQ completion |
 | [aurora-silicon/linux#4194](https://github.com/aurora-silicon/linux/pull/4194) | 2026-12-03 | 2026-12-03 | drm/asahi: g16: provide syncobj wait hint on GPU-bound streams |
 | [aurora-silicon/linux#4193](https://github.com/aurora-silicon/linux/pull/4193) | 2026-12-03 | 2026-12-05 | ASoC: apple: aop-spkr: defer pw1 for idle ring-backed sense capture |
+| [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | 2026-12-03 | 2026-12-07 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
 | [aurora-silicon/linux#4175](https://github.com/aurora-silicon/linux/pull/4175) | 2026-12-03 | 2026-12-05 | soc: apple: rtkit, drm/apple: iomfb_m4: expose read-only dcp_ioreport debugfs |
 | [aurora-silicon/linux#4172](https://github.com/aurora-silicon/linux/pull/4172) | 2026-12-03 | 2026-12-03 | power: supply: macsmc-power: use CHIE=0x08 for force-discharge when available |
 | [aurora-silicon/linux#4170](https://github.com/aurora-silicon/linux/pull/4170) | 2026-12-03 | 2026-12-03 | btrfs: expose async discard initial delays in sysfs |
@@ -130,26 +133,25 @@ Last synced **2026-12-07** from GitHub (`104` merged — `101` across `aurora-si
 | [joshuaswarren/omarchy-mlx#890](https://github.com/joshuaswarren/omarchy-mlx/pull/890) | 2026-11-25 | 2026-11-27 | omarchy: add a G16G (M4) batch work row: 60000 |
 | [chadmed/triforce#12](https://github.com/chadmed/triforce/pull/12) | 2026-11-14 | 2026-11-15 | Fix the steering vector phase |
 
-## Open upstream (54: 40 ready, 14 draft)
+## Open upstream (53: 38 ready, 15 draft)
 
 | Pull Request | Status | Opened | Updated | Title |
 | --- | --- | --- | --- | --- |
-| [aurora-silicon/linux#4718](https://github.com/aurora-silicon/linux/pull/4718) | ready | 2026-12-06 | 2026-12-07 | media: apple: isp / accel/ane: enable MLVNR on T8132 (J604) and bound empty peer IRQs |
-| [aurora-silicon/linux#4192](https://github.com/aurora-silicon/linux/pull/4192) | ready | 2026-12-03 | 2026-12-07 | drm/apple: iomfb_m4: enable Apple Interchange scanout |
+| [aurora-silicon/linux#5065](https://github.com/aurora-silicon/linux/pull/5065) | draft | 2026-12-07 | 2026-12-07 | ASoC: cs42l84: clear sleep_reset before resume DCID and tighten sleep restore |
 | [aurora-silicon/linux#4063](https://github.com/aurora-silicon/linux/pull/4063) | ready | 2026-12-03 | 2026-12-05 | sched/fair: raise misfit rotation interval to 16x base slice |
 | [aurora-silicon/linux#3988](https://github.com/aurora-silicon/linux/pull/3988) | ready | 2026-12-02 | 2026-12-07 | soc: apple: clpc: add DT-driven all-core window, slow-cluster cap, and J604 sustained power limit |
-| [aurora-silicon/linux#3880](https://github.com/aurora-silicon/linux/pull/3880) | ready | 2026-12-02 | 2026-12-06 | drm/apple: m4: settle BLM before entering idle cache on static transitions |
+| [aurora-silicon/linux#3880](https://github.com/aurora-silicon/linux/pull/3880) | ready | 2026-12-02 | 2026-12-07 | drm/apple: m4: settle BLM before entering idle cache on static transitions |
 | [aurora-silicon/linux#3420](https://github.com/aurora-silicon/linux/pull/3420) | draft | 2026-11-27 | 2026-12-06 | pmdomain: apple: pmc: hold the T8132 DCS and SoC floors while ProRes runs |
 | [aurora-silicon/linux#2696](https://github.com/aurora-silicon/linux/pull/2696) | draft | 2026-11-21 | 2026-12-06 | media: apple: avd: Program the T8132 AXI2AF bridge at power-up |
 | [aurora-silicon/linux#2020](https://github.com/aurora-silicon/linux/pull/2020) | draft | 2026-11-15 | 2026-11-26 | sched/fair: Treat a task that runs without sleeping on a smaller CPU as misfit |
 | [aurora-silicon/linux#1998](https://github.com/aurora-silicon/linux/pull/1998) | ready | 2026-11-15 | 2026-12-07 | PCI: apple: power the J604's empty SD card reader down, as macOS does |
-| [aurora-silicon/linux#1995](https://github.com/aurora-silicon/linux/pull/1995) | draft | 2026-11-15 | 2026-12-06 | media: apple: avd: decode 10-bit HEVC into P030 (new V4L2 format) |
-| [aurora-silicon/linux#1962](https://github.com/aurora-silicon/linux/pull/1962) | draft | 2026-11-15 | 2026-12-06 | PCI: apple: radio: take the radio SIDs from apple,managed-sids and admit port 2 |
+| [aurora-silicon/linux#1995](https://github.com/aurora-silicon/linux/pull/1995) | draft | 2026-11-15 | 2026-12-07 | media: apple: avd: decode 10-bit HEVC into P030 (new V4L2 format) |
+| [aurora-silicon/linux#1962](https://github.com/aurora-silicon/linux/pull/1962) | draft | 2026-11-15 | 2026-12-07 | PCI: apple: radio: take the radio SIDs from apple,managed-sids and admit port 2 |
 | [aurora-silicon/linux#1894](https://github.com/aurora-silicon/linux/pull/1894) | draft | 2026-11-14 | 2026-11-26 | ASoC: tas2764: J604 amplifier shutdown as macOS does it |
 | [aurora-silicon/mesa#1597](https://github.com/aurora-silicon/mesa/pull/1597) | ready | 2026-12-03 | 2026-12-06 | gallium/asahi: keep graphics contexts direct (unwrapped) on G16G |
 | [aurora-silicon/mesa#1596](https://github.com/aurora-silicon/mesa/pull/1596) | ready | 2026-12-03 | 2026-12-06 | asahi: keep agx_chip_gen9_extended_compression scoped to G17P |
 | [aurora-silicon/mesa#1560](https://github.com/aurora-silicon/mesa/pull/1560) | ready | 2026-12-02 | 2026-12-07 | agx: interleave provably disjoint shared-memory stores before workgroup barriers |
-| [aurora-silicon/mesa#1498](https://github.com/aurora-silicon/mesa/pull/1498) | ready | 2026-12-01 | 2026-12-06 | borealis: specialize aligned uniform-stride multi-row compute loops |
+| [aurora-silicon/mesa#1498](https://github.com/aurora-silicon/mesa/pull/1498) | ready | 2026-12-01 | 2026-12-07 | borealis: specialize aligned uniform-stride multi-row compute loops |
 | [aurora-silicon/mesa#607](https://github.com/aurora-silicon/mesa/pull/607) | draft | 2026-11-21 | 2026-12-06 | asahi: compile border-free twins on G15G/S/C and G16G (gen-9 descriptors) |
 | [aurora-silicon/mesa#606](https://github.com/aurora-silicon/mesa/pull/606) | draft | 2026-11-21 | 2026-12-06 | asahi: evaluate uniform-only G16G fragment arithmetic per draw |
 | [aurora-silicon/mesa#605](https://github.com/aurora-silicon/mesa/pull/605) | draft | 2026-11-21 | 2026-12-01 | asahi: G16G blend destination term first, uniform-only arithmetic before the pixel wait |
