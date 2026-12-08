@@ -53,23 +53,60 @@ else
 fi
 
 kver="$(uname -r)"
-if [[ "$kver" == *1.1717* ]]; then
-  ok "Running J604 kernel: $kver"
+inst_kver="$(pacman -Q linux-aurora 2>/dev/null | awk '{print $2}' || true)"
+inst_krel="${inst_kver##*-}"
+if [[ -n "$inst_krel" && "$inst_krel" =~ ^1\.[0-9]{4,}$ && "$kver" == *"$inst_krel"* ]]; then
+  ok "Running J604 kernel: $kver (matches installed linux-aurora $inst_kver)"
+elif [[ "$kver" =~ -1\.17[0-9]{2}- ]]; then
+  if [[ -n "$inst_kver" && "$kver" != *"$inst_krel"* ]]; then
+    fail "Running J604 kernel $kver does not match installed linux-aurora $inst_kver (reboot required)"
+  else
+    ok "Running J604 kernel: $kver"
+  fi
 else
-  fail "Not running J604 kernel 1.1717 (running: $kver)"
+  fail "Not running carried J604 kernel (running: $kver, installed: ${inst_kver:-none})"
 fi
 
-for param_spec in \
-  "/sys/module/apple_isp/parameters/ane_mlvnr:Y:Camera ANE MLVNR parameter" \
-  "/sys/module/appledrm/parameters/shutdown_display_off:Y:Clean shutdown display-off parameter"; do
-  IFS=: read -r path expected label <<< "$param_spec"
-  val="$(cat "$path" 2>/dev/null || echo MISSING)"
-  if [[ "$val" == "$expected" ]]; then
-    ok "$label ($path = $val)"
+mlvnr_param="/sys/module/apple_isp/parameters/ane_mlvnr"
+if [[ -r "$mlvnr_param" ]]; then
+  mlvnr_val="$(cat "$mlvnr_param" 2>/dev/null || echo MISSING)"
+  if [[ "$mlvnr_val" == "Y" ]]; then
+    ok "Camera ANE MLVNR parameter ($mlvnr_param = $mlvnr_val)"
   else
-    fail "$label ($path = $val, expected $expected)"
+    fail "Camera ANE MLVNR parameter ($mlvnr_param = $mlvnr_val, expected Y)"
   fi
-done
+elif [[ -d /sys/module/apple_isp ]]; then
+  mlvnr_linked=0
+  if [[ -e /sys/module/ane_t6021/holders/apple_isp ]]; then
+    mlvnr_linked=1
+  elif command -v lsmod >/dev/null 2>&1 && lsmod 2>/dev/null | awk '$1 == "ane_t6021" && $4 ~ /(^|,)apple_isp(,|$)/ { found=1 } END { exit !found }'; then
+    mlvnr_linked=1
+  fi
+  mlvnr_afpp=""
+  for p in /lib/firmware/vendor/apple/ispane-j604.afpp /lib/firmware/apple/ispane-j604.afpp; do
+    if [[ -f "$p" ]]; then
+      mlvnr_afpp="$p"
+      break
+    fi
+  done
+  if [[ "$mlvnr_linked" -eq 1 && -n "$mlvnr_afpp" ]]; then
+    ok "Camera ANE MLVNR unconditional on T8132 (apple_isp -> ane_t6021 linked, $mlvnr_afpp present)"
+  elif [[ "$mlvnr_linked" -eq 0 ]]; then
+    fail "Camera ANE MLVNR inactive (apple_isp loaded without ane_mlvnr param and not holding ane_t6021 ref)"
+  else
+    fail "Camera ANE MLVNR model missing (apple_isp -> ane_t6021 linked, but ispane-j604.afpp not found)"
+  fi
+else
+  fail "Camera ANE MLVNR check failed (/sys/module/apple_isp not loaded)"
+fi
+
+sdo_path="/sys/module/appledrm/parameters/shutdown_display_off"
+sdo_val="$(cat "$sdo_path" 2>/dev/null || echo MISSING)"
+if [[ "$sdo_val" == "Y" ]]; then
+  ok "Clean shutdown display-off parameter ($sdo_path = $sdo_val)"
+else
+  fail "Clean shutdown display-off parameter ($sdo_path = $sdo_val, expected Y)"
+fi
 
 mem_sleep="$(cat /sys/power/mem_sleep 2>/dev/null || echo MISSING)"
 if [[ "$mem_sleep" == *"[deep]"* ]]; then
