@@ -21,6 +21,8 @@ readonly REPO_URL="https://github.com/IronsideXXVI/omarchy-j604/releases/downloa
 readonly KEY_FPR="7038E83F1B24AA711153F8DEE2AA6E088A9B78BC"
 readonly BEGIN_MARKER="# BEGIN J604 REPO"
 readonly END_MARKER="# END J604 REPO"
+readonly HDR_BEGIN_MARKER="-- BEGIN J604 HDR"
+readonly HDR_END_MARKER="-- END J604 HDR"
 
 # Configurable paths (defaults are standard live-system locations)
 PACMAN_CONF="${J604_PACMAN_CONF:-/etc/pacman.conf}"
@@ -507,6 +509,95 @@ remove_pre_refresh_hooks() {
     if [[ -f "$hook_path" ]]; then
       rm -f "$hook_path"
       info "Removed $hook_path"
+    fi
+  done <<< "$targets"
+}
+
+configure_hypr_j604() {
+  log "Configuring Hyprland fullscreen HDR (cm_auto_hdr = 1)"
+  local targets
+  targets="$(resolve_hook_targets)"
+  if [[ -z "$targets" ]]; then
+    warn "No non-root user home directory detected; skipping Hyprland looknfeel.lua HDR setup."
+    return 0
+  fi
+
+  local u g h hypr_dir looknfeel tmp_lua
+  while IFS=: read -r u g h; do
+    [[ -n "$h" ]] || continue
+    hypr_dir="${h}/.config/hypr"
+    looknfeel="${hypr_dir}/looknfeel.lua"
+
+    if [[ -f "$looknfeel" ]] && awk '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (line ~ /cm_auto_hdr[[:space:]]*=/) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$looknfeel"; then
+      info "$looknfeel already configures cm_auto_hdr (untouched)"
+      continue
+    fi
+
+    ensure_user_dir "$hypr_dir" "${u}:${g}"
+    tmp_lua="$TMPDIR_WORK/looknfeel.lua.new"
+    : > "$tmp_lua"
+    if [[ -f "$looknfeel" && -s "$looknfeel" ]]; then
+      cat "$looknfeel" > "$tmp_lua"
+      # Ensure existing content ends with a newline and blank separator line
+      if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+        printf '\n' >> "$tmp_lua"
+      fi
+      printf '\n' >> "$tmp_lua"
+    fi
+    cat >> "$tmp_lua" <<EOF
+${HDR_BEGIN_MARKER}
+-- Enable automatic fullscreen HDR on the J604 always-XDR panel.
+hl.config({
+  render = {
+    cm_auto_hdr = 1,
+  },
+})
+${HDR_END_MARKER}
+EOF
+    install -m 0644 "$tmp_lua" "$looknfeel"
+    if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+      chown "${u}:${g}" "$looknfeel"
+    fi
+    info "Configured fullscreen HDR (cm_auto_hdr = 1) in $looknfeel (owner ${u}:${g})"
+  done <<< "$targets"
+}
+
+unconfigure_hypr_j604() {
+  local targets
+  targets="$(resolve_hook_targets)"
+  local u g h looknfeel tmp_lua
+  while IFS=: read -r u g h; do
+    [[ -n "$h" ]] || continue
+    looknfeel="${h}/.config/hypr/looknfeel.lua"
+    [[ -f "$looknfeel" ]] || continue
+    grep -Fxq -e "$HDR_BEGIN_MARKER" "$looknfeel" || continue
+    tmp_lua="$TMPDIR_WORK/looknfeel.lua.clean"
+    awk -v bmark="$HDR_BEGIN_MARKER" -v emark="$HDR_END_MARKER" '
+      BEGIN { in_block = 0; skip_one_blank = 0 }
+      $0 == bmark { in_block = 1; next }
+      in_block {
+        if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
+        next
+      }
+      {
+        if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
+        skip_one_blank = 0
+        print $0
+      }
+    ' "$looknfeel" > "$tmp_lua"
+    if ! cmp -s "$tmp_lua" "$looknfeel"; then
+      install -m 0644 "$tmp_lua" "$looknfeel"
+      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+        chown "${u}:${g}" "$looknfeel"
+      fi
+      info "Removed J604 HDR block from $looknfeel"
     fi
   done <<< "$targets"
 }
@@ -1038,6 +1129,7 @@ do_uninstall() {
   fi
 
   remove_pre_refresh_hooks
+  unconfigure_hypr_j604
 
   if [[ -n "$ESP_DIR" && -d "$ESP_DIR/aura-enroll-j604" ]]; then
     rm -rf "$ESP_DIR/aura-enroll-j604"
@@ -1117,6 +1209,7 @@ main() {
   wire_pacman_conf "$PACMAN_CONF" "$PACMAN_CONF_J604"
   install_pre_refresh_hook
   install_j604_packages
+  configure_hypr_j604
   verify_vendor_firmware
   enable_luks_discards
   rebuild_initramfs_uki

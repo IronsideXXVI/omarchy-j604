@@ -19,6 +19,31 @@ hdr()  { printf '\n=== %s ===\n' "$*"; }
 REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6 || echo "$HOME")"
 
+run_as_user() {
+  if [[ "$(id -un 2>/dev/null || true)" == "$REAL_USER" ]]; then
+    "$@"
+  else
+    sudo -u "$REAL_USER" "$@"
+  fi
+}
+
+smallest_core_capacity() {
+  local file capacity smallest=1024
+  for file in /sys/devices/system/cpu/cpu[0-9]*/cpu_capacity; do
+    [[ -r "$file" ]] || continue
+    capacity="$(<"$file")"
+    if [[ "$capacity" =~ ^[0-9]{1,4}$ ]] && (( 10#$capacity > 0 && 10#$capacity < smallest )); then
+      smallest=$(( 10#$capacity ))
+    fi
+  done
+  echo "$(( smallest < 768 ? smallest : 768 ))"
+}
+
+get_uclamp_min() {
+  local pid="$1"
+  uclampset -p "$pid" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="min:") {print $(i+1); exit}}' || true
+}
+
 hdr "1. Hardware & Kernel"
 compat="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
 if [[ "$compat" == *apple,j604* ]]; then
@@ -159,11 +184,11 @@ fi
 if [[ -n "${REAL_USER:-}" ]]; then
   uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
   if [[ -n "$uid" && -d "/run/user/$uid" ]] && command -v pactl >/dev/null 2>&1; then
-    pw_sources="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl list short sources 2>/dev/null || true)"
-    pw_def_src="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl get-default-source 2>/dev/null || true)"
+    pw_sources="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl list short sources 2>/dev/null || true)"
+    pw_def_src="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl get-default-source 2>/dev/null || true)"
     if printf '%s\n' "$pw_sources" | awk '{print $2}' | grep -Fxq 'effect_output.j604-mic' &&
        [[ "$pw_def_src" == "omarchy_asahi_mic" ]]; then
-      dsp_vol_line="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl get-source-volume effect_output.j604-mic 2>/dev/null | head -n1 || true)"
+      dsp_vol_line="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl get-source-volume effect_output.j604-mic 2>/dev/null | head -n1 || true)"
       dsp_raw="$(printf '%s\n' "$dsp_vol_line" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {print $i; exit}}')"
       if [[ -n "$dsp_raw" ]]; then
         dsp_vol="$(awk -v v="$dsp_raw" 'BEGIN {printf "%.2f", v / 65536.0}')"
@@ -200,8 +225,8 @@ done
 if [[ -n "${REAL_USER:-}" ]]; then
   uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
   if [[ -n "$uid" && -d "/run/user/$uid" ]]; then
-    for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service; do
-      ustate="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$usvc" 2>/dev/null || true)"
+    for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service omarchy-kbd-backlight-idle.service; do
+      ustate="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$usvc" 2>/dev/null || true)"
       if [[ "$ustate" == "active" ]]; then
         ok "User service active: $usvc"
       else
@@ -209,6 +234,82 @@ if [[ -n "${REAL_USER:-}" ]]; then
       fi
     done
   fi
+fi
+
+cur_prof="$(powerprofilesctl get 2>/dev/null | tr -d '[:space:]' || true)"
+exp_boost=""
+exp_floor=""
+case "$cur_prof" in
+  performance)
+    exp_boost="3"
+    exp_floor="1024"
+    ;;
+  balanced)
+    exp_boost="1"
+    exp_floor="$(smallest_core_capacity)"
+    ;;
+  power-saver)
+    exp_boost="1"
+    exp_floor="0"
+    ;;
+esac
+
+g16_boost="$(tr -d '[:space:]' < /sys/module/aurora/parameters/g16_submit_boost 2>/dev/null || echo MISSING)"
+if [[ -n "$exp_boost" ]]; then
+  if [[ "$g16_boost" == "$exp_boost" ]]; then
+    ok "GPU submit boost matches profile ($cur_prof -> aurora.g16_submit_boost = $g16_boost)"
+  else
+    fail "GPU submit boost mismatch (profile=$cur_prof, aurora.g16_submit_boost=$g16_boost, expected $exp_boost)"
+  fi
+else
+  warn "Unknown power profile (${cur_prof:-empty}); aurora.g16_submit_boost=$g16_boost"
+fi
+
+if [[ -n "${REAL_USER:-}" && -n "$exp_floor" ]] && command -v uclampset >/dev/null 2>&1; then
+  hypr_pid="$(pgrep -u "$REAL_USER" -x Hyprland 2>/dev/null | head -n1 || true)"
+  if [[ -n "$hypr_pid" ]]; then
+    hypr_uclamp="$(get_uclamp_min "$hypr_pid")"
+    if [[ "$hypr_uclamp" == "$exp_floor" ]]; then
+      ok "Hyprland uclamp_min matches $cur_prof profile ($hypr_uclamp)"
+    else
+      fail "Hyprland uclamp_min mismatch (profile=$cur_prof, pid=$hypr_pid, got=${hypr_uclamp:-unknown}, expected=$exp_floor)"
+    fi
+  else
+    warn "Hyprland not running for $REAL_USER; skipping live Hyprland uclamp_min check"
+  fi
+
+  for exempt_proc in pipewire pipewire-pulse; do
+    epid="$(pgrep -u "$REAL_USER" -x "$exempt_proc" 2>/dev/null | head -n1 || true)"
+    if [[ -n "$epid" ]]; then
+      euclamp="$(get_uclamp_min "$epid")"
+      if [[ "$euclamp" == "0" ]]; then
+        ok "Exempt daemon $exempt_proc uclamp_min = 0"
+      else
+        fail "Exempt daemon $exempt_proc uclamp_min = ${euclamp:-unknown} (expected 0)"
+      fi
+    else
+      warn "Daemon $exempt_proc not running for $REAL_USER; skipping uclamp_min check"
+    fi
+  done
+fi
+
+if command -v iw >/dev/null 2>&1; then
+  wifi_dev="wlan0"
+  if ! iw dev "$wifi_dev" info >/dev/null 2>&1; then
+    wifi_dev="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
+  fi
+  if [[ -n "$wifi_dev" ]]; then
+    wifi_ps="$(iw dev "$wifi_dev" get power_save 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    if [[ "$wifi_ps" == "Power save: on" ]]; then
+      ok "Wi-Fi power save active ($wifi_dev: $wifi_ps)"
+    else
+      fail "Wi-Fi power save not active ($wifi_dev: ${wifi_ps:-unknown}, expected 'Power save: on')"
+    fi
+  else
+    warn "No wireless interface found; skipping live Wi-Fi power_save check"
+  fi
+else
+  warn "iw tool not installed; skipping live Wi-Fi power_save check"
 fi
 
 stat_int="$(sysctl -n vm.stat_interval 2>/dev/null || echo MISSING)"
@@ -223,8 +324,7 @@ for cfg in \
   /etc/mkinitcpio.conf.d/95-j604-dwc3.conf \
   /usr/lib/modprobe.d/90-j604-shutdown-display-off.conf \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
-  /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
-  /usr/share/omarchy/default/hypr/apps/omarchy-j604-hdr.lua; do
+  /usr/lib/udev/rules.d/94-j604-camera-mains.rules; do
   if [[ -f "$cfg" ]]; then
     ok "Config present: $cfg"
   else
@@ -286,16 +386,39 @@ else
   warn "Could not find limine.conf in /boot or /boot/efi"
 fi
 
+tt_found=0
+for tt_node in /sys/bus/platform/drivers/apple-dcp/*/panel_adaptation; do
+  [[ -r "$tt_node" ]] || continue
+  tt_val="$(tr -d '\0' < "$tt_node" 2>/dev/null | head -c 200 || true)"
+  if [[ -n "${tt_val//[[:space:]]/}" ]]; then
+    ok "True Tone DCP panel_adaptation readable & active ($tt_node)"
+    tt_found=1
+    break
+  fi
+done
+if [[ "$tt_found" -eq 0 ]]; then
+  fail "True Tone DCP panel_adaptation missing, unreadable, or empty (/sys/bus/platform/drivers/apple-dcp/*/panel_adaptation)"
+fi
+
 if [[ -n "${REAL_USER:-}" ]]; then
   uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
   hsig="$(ls -1 "/run/user/$uid/hypr" 2>/dev/null | head -n1 || true)"
   if [[ -n "$hsig" ]]; then
-    mon_fmt="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors 2>/dev/null | awk '/Monitor eDP-1/{f=1} f && /currentFormat:/{print $2; exit}' || true)"
+    mon_fmt="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors 2>/dev/null | awk '/Monitor eDP-1/{f=1} f && /currentFormat:/{print $2; exit}' || true)"
     if [[ "$mon_fmt" == *2101010* || "$mon_fmt" == *16161616* ]]; then
       ok "eDP-1 running in 10-bit+ wide-gamut mode ($mon_fmt)"
     else
       warn "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; causes wide-gamut warning banner)"
     fi
+
+    auto_hdr="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl getoption render:cm_auto_hdr 2>/dev/null | awk '/^int:/{print $2; exit}' || true)"
+    if [[ "$auto_hdr" == "1" ]]; then
+      ok "Hyprland fullscreen auto-HDR active (render:cm_auto_hdr = 1)"
+    else
+      fail "Hyprland render:cm_auto_hdr = ${auto_hdr:-unknown} (expected 1; check ${REAL_HOME}/.config/hypr/looknfeel.lua)"
+    fi
+  else
+    warn "No active Hyprland session; skipping live eDP-1 format and render:cm_auto_hdr checks"
   fi
 fi
 
