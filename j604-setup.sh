@@ -35,6 +35,7 @@ AURA_SHARE="${J604_AURA_SHARE:-/usr/share/aura}"
 FW_LIB_DIR="${J604_FW_LIB_DIR:-/lib/firmware}"
 MKINITCPIO_CONF="${J604_MKINITCPIO_CONF:-/etc/mkinitcpio.conf}"
 MKINITCPIO_CONF_D="${J604_MKINITCPIO_CONF_D:-/etc/mkinitcpio.conf.d}"
+LUKS_ROOT_DEV="${J604_LUKS_ROOT_DEV:-/dev/mapper/root}"
 
 FORCE=0
 UNINSTALL=0
@@ -643,6 +644,39 @@ verify_limine_conf() {
   info "Updated $limine_conf to ensure timeout: 1 and quiet: yes"
 }
 
+enable_luks_discards() {
+  log "Checking LUKS2 discard (TRIM) on ${LUKS_ROOT_DEV}"
+  if [[ ! -e "$LUKS_ROOT_DEV" ]]; then
+    warn "No mapping at ${LUKS_ROOT_DEV}; skipping LUKS2 discard setup."
+    return 0
+  fi
+  if ! command -v cryptsetup >/dev/null 2>&1 || ! command -v lsblk >/dev/null 2>&1; then
+    warn "cryptsetup or lsblk not available; skipping LUKS2 discard setup."
+    return 0
+  fi
+
+  local dm_name status_out disc_max
+  dm_name="$(basename "$LUKS_ROOT_DEV")"
+  status_out="$(cryptsetup status "$dm_name" 2>/dev/null || true)"
+  if ! printf '%s\n' "$status_out" | grep -Eq '^[[:space:]]*type:[[:space:]]*LUKS2[[:space:]]*$'; then
+    warn "${LUKS_ROOT_DEV} is not an active LUKS2 mapping; skipping LUKS2 discard setup."
+    return 0
+  fi
+
+  disc_max="$(lsblk -dno DISC-MAX "$LUKS_ROOT_DEV" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "$disc_max" && "$disc_max" != "0B" && "$disc_max" != "0" ]]; then
+    info "LUKS2 discards already enabled on ${LUKS_ROOT_DEV} (DISC-MAX=${disc_max})"
+    return 0
+  fi
+
+  info "Enabling persistent discards on LUKS2 mapping '${dm_name}'"
+  if cryptsetup --allow-discards --persistent refresh "$dm_name"; then
+    info "Enabled persistent LUKS2 discards on ${LUKS_ROOT_DEV}"
+  else
+    warn "Failed to enable persistent LUKS2 discards on ${LUKS_ROOT_DEV} (non-fatal)"
+  fi
+}
+
 rebuild_initramfs_uki() {
   log "Verifying Limine configuration and rebuilding linux-aurora UKI"
   if [[ -n "$ESP_DIR" ]]; then
@@ -1084,6 +1118,7 @@ main() {
   install_pre_refresh_hook
   install_j604_packages
   verify_vendor_firmware
+  enable_luks_discards
   rebuild_initramfs_uki
   generate_stage1_enroll_kit
   print_summary

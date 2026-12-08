@@ -59,7 +59,7 @@ else
   fail "ANE accelerator node missing: /dev/accel/accel0"
 fi
 
-hdr "2. [j604] Repo & All 24 Carried Packages"
+hdr "2. [j604] Repo & All Carried Packages"
 repo_list="$(pacman-conf --repo-list 2>/dev/null || true)"
 j604_pos="$(printf '%s\n' "$repo_list" | grep -nx 'j604' | head -n1 | cut -d: -f1 || true)"
 om_pos="$(printf '%s\n' "$repo_list" | grep -nx 'omarchy' | head -n1 | cut -d: -f1 || true)"
@@ -156,6 +156,29 @@ else
   fail "Missing zz-j604-audio-suspend.conf"
 fi
 
+if [[ -n "${REAL_USER:-}" ]]; then
+  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
+  if [[ -n "$uid" && -d "/run/user/$uid" ]] && command -v pactl >/dev/null 2>&1; then
+    pw_sources="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl list short sources 2>/dev/null || true)"
+    pw_def_src="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl get-default-source 2>/dev/null || true)"
+    if printf '%s\n' "$pw_sources" | awk '{print $2}' | grep -Fxq 'effect_output.j604-mic' &&
+       [[ "$pw_def_src" == "omarchy_asahi_mic" ]]; then
+      dsp_vol_line="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" pactl get-source-volume effect_output.j604-mic 2>/dev/null | head -n1 || true)"
+      dsp_raw="$(printf '%s\n' "$dsp_vol_line" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {print $i; exit}}')"
+      if [[ -n "$dsp_raw" ]]; then
+        dsp_vol="$(awk -v v="$dsp_raw" 'BEGIN {printf "%.2f", v / 65536.0}')"
+        if awk -v v="$dsp_raw" 'BEGIN {exit !(v / 65536.0 >= 0.99)}'; then
+          ok "Hidden DSP mic (effect_output.j604-mic) at unity volume ($dsp_vol)"
+        else
+          warn "Hidden DSP mic (effect_output.j604-mic) volume below unity ($dsp_vol < 0.99; expected 1.00)"
+        fi
+      else
+        warn "Could not parse volume for effect_output.j604-mic (${dsp_vol_line:-empty})"
+      fi
+    fi
+  fi
+fi
+
 hdr "5. System Services, Sysctls & Config Drop-ins"
 for svc in speakersafetyd.service power-profiles-daemon.service omarchy-mac-truetone.service omarchy-mac-btrfs-discard.service omarchy-mac-powerprofiles-floor.service; do
   state="$(systemctl is-active "$svc" 2>/dev/null || true)"
@@ -209,11 +232,44 @@ for cfg in \
   fi
 done
 
-hdr "6. Bootloader, LUKS & Display"
+hdr "6. Bootloader, LUKS, Touch ID & Display"
 if grep -qs 'root\.key' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
   fail "Found unexpected root.key in mkinitcpio config!"
 else
   ok "No LUKS auto-unlock keyfile in mkinitcpio"
+fi
+
+if [[ -b /dev/mapper/root ]]; then
+  luks_disc="$(lsblk -dno DISC-MAX /dev/mapper/root 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "$luks_disc" && "$luks_disc" != "0B" && "$luks_disc" != "0" ]]; then
+    ok "LUKS2 discard enabled on /dev/mapper/root (DISC-MAX=$luks_disc)"
+  else
+    fail "LUKS2 discard disabled on /dev/mapper/root (DISC-MAX=${luks_disc:-unknown}; run 'sudo cryptsetup --allow-discards --persistent refresh root')"
+  fi
+else
+  warn "No /dev/mapper/root block device found; skipping LUKS2 discard check"
+fi
+
+if [[ -x /usr/lib/omarchy-mac/touchid-eligibility ]]; then
+  tid_elig="$(/usr/lib/omarchy-mac/touchid-eligibility 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$tid_elig" == "available" || "$tid_elig" == "ready" ]]; then
+    ok "Touch ID eligibility: $tid_elig (/usr/lib/omarchy-mac/touchid-eligibility)"
+  else
+    fail "Touch ID eligibility unexpected: ${tid_elig:-empty} (expected available or ready)"
+  fi
+else
+  fail "Missing executable /usr/lib/omarchy-mac/touchid-eligibility"
+fi
+
+if [[ -r /run/omarchy-mac/touchid ]]; then
+  tid_run="$(tr -d '[:space:]' < /run/omarchy-mac/touchid 2>/dev/null || true)"
+  if [[ "$tid_run" == "available" || "$tid_run" == "ready" ]]; then
+    ok "Touch ID runtime status: $tid_run (/run/omarchy-mac/touchid)"
+  else
+    fail "Touch ID runtime status unexpected: ${tid_run:-empty} (expected available or ready)"
+  fi
+else
+  fail "Missing Touch ID runtime status file: /run/omarchy-mac/touchid"
 fi
 
 esp_dir=""
