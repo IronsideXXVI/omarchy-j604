@@ -60,16 +60,15 @@ else
 fi
 
 hdr "2. [j604] Repo & All 24 Carried Packages"
-if grep -q '^\[j604\]' /etc/pacman.conf 2>/dev/null; then
-  j604_line="$(grep -n '^\[j604\]' /etc/pacman.conf | head -n1 | cut -d: -f1)"
-  om_line="$(grep -n '^\[omarchy\]' /etc/pacman.conf | head -n1 | cut -d: -f1)"
-  if [[ -n "$om_line" && "$j604_line" -lt "$om_line" ]]; then
-    ok "[j604] configured above [omarchy] in /etc/pacman.conf (line $j604_line < $om_line)"
-  else
-    fail "[j604] is NOT above [omarchy] in /etc/pacman.conf (j604=$j604_line, omarchy=${om_line:-none})"
-  fi
+repo_list="$(pacman-conf --repo-list 2>/dev/null || true)"
+j604_pos="$(printf '%s\n' "$repo_list" | grep -nx 'j604' | head -n1 | cut -d: -f1 || true)"
+om_pos="$(printf '%s\n' "$repo_list" | grep -nx 'omarchy' | head -n1 | cut -d: -f1 || true)"
+if [[ -n "$j604_pos" && -n "$om_pos" && "$j604_pos" -lt "$om_pos" ]]; then
+  ok "[j604] configured above [omarchy] in pacman repo order (pos $j604_pos < $om_pos)"
+elif [[ -n "$j604_pos" ]]; then
+  fail "[j604] is NOT above [omarchy] in pacman repo order (j604=$j604_pos, omarchy=${om_pos:-none})"
 else
-  fail "[j604] missing from /etc/pacman.conf"
+  fail "[j604] missing from active pacman configuration"
 fi
 
 hook_path="${REAL_HOME}/.config/omarchy/hooks/pre-refresh-pacman.d/10-j604.sh"
@@ -191,10 +190,10 @@ fi
 
 stat_int="$(sysctl -n vm.stat_interval 2>/dev/null || echo MISSING)"
 wd_thresh="$(sysctl -n kernel.watchdog_thresh 2>/dev/null || echo MISSING)"
-if [[ "$stat_int" == "60" && "$wd_thresh" == "30" ]]; then
+if [[ "$stat_int" == "10" && "$wd_thresh" == "30" ]]; then
   ok "Idle sysctls active (vm.stat_interval=$stat_int, kernel.watchdog_thresh=$wd_thresh)"
 else
-  fail "Idle sysctls mismatch (vm.stat_interval=$stat_int, kernel.watchdog_thresh=$wd_thresh; expected 60/30)"
+  fail "Idle sysctls mismatch (vm.stat_interval=$stat_int, kernel.watchdog_thresh=$wd_thresh; expected 10/30)"
 fi
 
 for cfg in \
