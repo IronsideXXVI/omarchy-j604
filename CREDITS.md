@@ -1,6 +1,6 @@
 # Credits
 
-Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-07, kernel `1.1717` + `asahi-fwextract 0.9.2-1.610` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
+Patches in this repository by author (counted from each patch's `From:` line across component `patches/` directories as of 2026-12-08, kernel `1.1717` + `aura 1.0.0b20-1.621` [9 carries, down from 25] + `asahi-fwextract 0.9.2-1.610` + Mesa `1.8327` + PipeWire `1:1.6.11-2.604` + `omarchy-mac 0.2.7-2.46` + `omarchy-mlx 0.7.55-3.604` + `aurora-audio 4.1.aurora3-6.606` + `omarchy-power-profiles-daemon 0.30-11.604`). Many are other people's work, carried unchanged with their authorship from Aurora Silicon, the Asahi Linux project, Omarchy, `omarchy-mlx`, and the Omarchy for Apple Silicon contributors. Thank you.
 
 Since kernel 7.3 (local `1.703`), Aurora's 7.3 base (`da8e1acf3656`) already contains much of the earlier bring-up work under its authors' names upstream. As of `1.1717` (`6f9905626b48`, tree `9527f29ce7a1`), the carried kernel series is 1,158 patches (`0001`–`1158`: adding upstream-merged `drm/apple` framebuffer damage commit `#2797` in `1158` for Plymouth LUKS / fbcon under M4 DCP Hardware Replay atop `1.1716`'s M4 resume 0-nit backlight fix `#5058` in `1151`, AOP speaker/audio DMA and error-path fixes `#3619`/`#2800`/`#4380`/`#4862` in `1152`–`1156`, and CS42L84 post-sleep init-write restore / ring-detect / DCID fix `#5065` in `1157`).
 
@@ -8,7 +8,7 @@ Kernel patch `0157` folds the rest of the `1.617` J604 series into one integrati
 
 | Author | Patches |
 | --- | ---: |
-| Dylan Ironside | 1175 |
+| Dylan Ironside | 1159 |
 | Bartosz Nitka | 34 |
 | Ryan Murray | 32 |
 | Erik Bourget | 31 |
