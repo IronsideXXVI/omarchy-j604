@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# J604 (MacBook Pro 14", M4 / T8132) live installation & carry audit.
+# Read-only: checks every carried package, firmware blob, kernel parameter,
+# service, audio/camera/GPU/AVD/ANE subsystem, and update-safety hook.
+
+set -u
+
+PASS=0
+WARN=0
+FAIL=0
+
+ok()   { printf '  [PASS] %s\n' "$*"; PASS=$((PASS + 1)); }
+warn() { printf '  [WARN] %s\n' "$*"; WARN=$((WARN + 1)); }
+fail() { printf '  [FAIL] %s\n' "$*"; FAIL=$((FAIL + 1)); }
+hdr()  { printf '\n=== %s ===\n' "$*"; }
+
+# Resolve real user home even under sudo
+REAL_USER="${SUDO_USER:-$USER}"
+REAL_HOME="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6 || echo "$HOME")"
+
+hdr "1. Hardware & Kernel"
+compat="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
+if [[ "$compat" == *apple,j604* ]]; then
+  ok "Hardware compatible: apple,j604"
+else
+  fail "Unexpected hardware compatible: ${compat:-unknown}"
+fi
+
+kver="$(uname -r)"
+if [[ "$kver" == *1.1717* ]]; then
+  ok "Running J604 kernel: $kver"
+else
+  fail "Not running J604 kernel 1.1717 (running: $kver)"
+fi
+
+for param_spec in \
+  "/sys/module/apple_isp/parameters/ane_mlvnr:Y:Camera ANE MLVNR parameter" \
+  "/sys/module/appledrm/parameters/shutdown_display_off:Y:Clean shutdown display-off parameter"; do
+  IFS=: read -r path expected label <<< "$param_spec"
+  val="$(cat "$path" 2>/dev/null || echo MISSING)"
+  if [[ "$val" == "$expected" ]]; then
+    ok "$label ($path = $val)"
+  else
+    fail "$label ($path = $val, expected $expected)"
+  fi
+done
+
+mem_sleep="$(cat /sys/power/mem_sleep 2>/dev/null || echo MISSING)"
+if [[ "$mem_sleep" == *"[deep]"* ]]; then
+  ok "Deep sleep default enabled: $mem_sleep"
+else
+  fail "Deep sleep not default: $mem_sleep"
+fi
+
+if [[ -e /dev/accel/accel0 ]]; then
+  ok "ANE accelerator node present: /dev/accel/accel0"
+else
+  fail "ANE accelerator node missing: /dev/accel/accel0"
+fi
+
+hdr "2. [j604] Repo & All 24 Carried Packages"
+if grep -q '^\[j604\]' /etc/pacman.conf 2>/dev/null; then
+  j604_line="$(grep -n '^\[j604\]' /etc/pacman.conf | head -n1 | cut -d: -f1)"
+  om_line="$(grep -n '^\[omarchy\]' /etc/pacman.conf | head -n1 | cut -d: -f1)"
+  if [[ -n "$om_line" && "$j604_line" -lt "$om_line" ]]; then
+    ok "[j604] configured above [omarchy] in /etc/pacman.conf (line $j604_line < $om_line)"
+  else
+    fail "[j604] is NOT above [omarchy] in /etc/pacman.conf (j604=$j604_line, omarchy=${om_line:-none})"
+  fi
+else
+  fail "[j604] missing from /etc/pacman.conf"
+fi
+
+hook_path="${REAL_HOME}/.config/omarchy/hooks/pre-refresh-pacman.d/10-j604.sh"
+if [[ -x "$hook_path" ]]; then
+  ok "Update-safe pre-refresh-pacman hook present: $hook_path"
+else
+  fail "Missing executable hook: $hook_path"
+fi
+
+total_j604=0
+missing_j604=()
+mismatch_j604=()
+while read -r repo pkg ver rest; do
+  [[ -z "${pkg:-}" ]] && continue
+  total_j604=$((total_j604 + 1))
+  inst="$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2}' || true)"
+  if [[ -z "$inst" ]]; then
+    missing_j604+=("$pkg ($ver)")
+  elif [[ "$inst" != "$ver" ]]; then
+    mismatch_j604+=("$pkg: installed=$inst vs j604=$ver")
+  fi
+done < <(pacman -Sl j604 2>/dev/null)
+
+if [[ "$total_j604" -gt 0 && ${#missing_j604[@]} -eq 0 && ${#mismatch_j604[@]} -eq 0 ]]; then
+  ok "All $total_j604/$total_j604 [j604] packages installed at exact carried versions"
+else
+  if [[ "$total_j604" -eq 0 ]]; then
+    fail "Could not read [j604] sync DB (run 'sudo pacman -Sy')"
+  fi
+  for m in "${missing_j604[@]}"; do fail "Missing [j604] package: $m"; done
+  for m in "${mismatch_j604[@]}"; do fail "Version mismatch vs [j604]: $m"; done
+fi
+
+hdr "3. Camera Firmware (ISP Sensor Tuning + ANE MLVNR)"
+have_setfile=0
+for p in /lib/firmware/vendor/apple/isp_2224_01XX.dat /lib/firmware/apple/isp_2224_01XX.dat; do
+  if [[ -f "$p" ]]; then
+    sz="$(stat -c '%s' "$p" 2>/dev/null || echo 0)"
+    ok "H17 IMX958 ISP tuning setfile present: $p ($sz bytes)"
+    have_setfile=1
+    break
+  fi
+done
+if [[ "$have_setfile" -eq 0 ]]; then
+  fail "MISSING apple/isp_2224_01XX.dat (camera streams raw untuned sensor without color/noise calibration)"
+fi
+
+have_afpp=0
+for p in /lib/firmware/vendor/apple/ispane-j604.afpp /lib/firmware/apple/ispane-j604.afpp; do
+  if [[ -f "$p" ]]; then
+    sz="$(stat -c '%s' "$p" 2>/dev/null || echo 0)"
+    ok "Camera ANE MLVNR model present: $p ($sz bytes)"
+    have_afpp=1
+    break
+  fi
+done
+if [[ "$have_afpp" -eq 0 ]]; then
+  fail "MISSING apple/ispane-j604.afpp (ANE MLVNR neural denoiser disabled)"
+fi
+
+isp_dmesg="$(dmesg 2>/dev/null | grep -i "apple-isp" || true)"
+if [[ "$isp_dmesg" == *"streaming without sensor tuning"* ]]; then
+  fail "dmesg reports: streaming without sensor tuning"
+fi
+if [[ "$isp_dmesg" == *"no ANE endpoint, no MLVNR"* ]]; then
+  fail "dmesg reports: no ANE endpoint, no MLVNR"
+fi
+
+hdr "4. Video Decode (AVD), GPU & Audio Carries"
+if [[ -f /usr/lib/firmware/apple/avd-fw-v5-t0.bin ]]; then
+  ok "AVD v5 firmware present: /usr/lib/firmware/apple/avd-fw-v5-t0.bin"
+else
+  fail "Missing /usr/lib/firmware/apple/avd-fw-v5-t0.bin"
+fi
+
+if [[ -f /usr/share/asahi-audio/j604/graph.json && -f /usr/share/asahi-audio/j604/mic.json && -f /usr/share/speakersafetyd/apple/j604.conf ]]; then
+  ok "J604 speaker/mic DSP graphs & speakersafetyd thermal config present"
+else
+  fail "Missing J604 audio DSP or speakersafetyd config files"
+fi
+
+if [[ -f /usr/share/wireplumber/wireplumber.conf.d/zz-j604-audio-suspend.conf ]]; then
+  ok "WirePlumber 5s audio suspend drop-in present"
+else
+  fail "Missing zz-j604-audio-suspend.conf"
+fi
+
+hdr "5. System Services, Sysctls & Config Drop-ins"
+for svc in speakersafetyd.service power-profiles-daemon.service omarchy-mac-truetone.service omarchy-mac-btrfs-discard.service omarchy-mac-powerprofiles-floor.service; do
+  state="$(systemctl is-active "$svc" 2>/dev/null || true)"
+  if [[ "$state" == "active" ]]; then
+    ok "Service active: $svc"
+  elif [[ "$svc" == "omarchy-mac-btrfs-discard.service" ]]; then
+    # oneshot service with RemainAfterExit=no may show inactive(dead) with Result=success
+    res="$(systemctl show -p Result --value "$svc" 2>/dev/null || true)"
+    if [[ "$res" == "success" ]]; then
+      ok "Oneshot service succeeded: $svc"
+    else
+      warn "Service state ($svc): $state (Result=$res)"
+    fi
+  else
+    fail "Service NOT active: $svc (state=${state:-unknown})"
+  fi
+done
+
+if [[ -n "${REAL_USER:-}" ]]; then
+  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
+  if [[ -n "$uid" && -d "/run/user/$uid" ]]; then
+    for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service; do
+      ustate="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$usvc" 2>/dev/null || true)"
+      if [[ "$ustate" == "active" ]]; then
+        ok "User service active: $usvc"
+      else
+        warn "User service NOT active: $usvc (state=${ustate:-unknown})"
+      fi
+    done
+  fi
+fi
+
+stat_int="$(sysctl -n vm.stat_interval 2>/dev/null || echo MISSING)"
+wd_thresh="$(sysctl -n kernel.watchdog_thresh 2>/dev/null || echo MISSING)"
+if [[ "$stat_int" == "60" && "$wd_thresh" == "30" ]]; then
+  ok "Idle sysctls active (vm.stat_interval=$stat_int, kernel.watchdog_thresh=$wd_thresh)"
+else
+  fail "Idle sysctls mismatch (vm.stat_interval=$stat_int, kernel.watchdog_thresh=$wd_thresh; expected 60/30)"
+fi
+
+for cfg in \
+  /etc/mkinitcpio.conf.d/95-j604-dwc3.conf \
+  /usr/lib/modprobe.d/90-j604-shutdown-display-off.conf \
+  /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
+  /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
+  /usr/share/omarchy/default/hypr/apps/omarchy-j604-hdr.lua; do
+  if [[ -f "$cfg" ]]; then
+    ok "Config present: $cfg"
+  else
+    fail "Missing config: $cfg"
+  fi
+done
+
+hdr "6. Bootloader, LUKS & Display"
+if grep -qs 'root\.key' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
+  fail "Found unexpected root.key in mkinitcpio config!"
+else
+  ok "No LUKS auto-unlock keyfile in mkinitcpio"
+fi
+
+esp_dir=""
+for d in /boot/efi /boot; do
+  if [[ -f "$d/limine.conf" ]]; then esp_dir="$d"; break; fi
+done
+if [[ -n "$esp_dir" ]]; then
+  if grep -Eq '^[[:space:]]*timeout:[[:space:]]*1[[:space:]]*$' "$esp_dir/limine.conf" && grep -Eq '^[[:space:]]*quiet:[[:space:]]*yes[[:space:]]*$' "$esp_dir/limine.conf"; then
+    ok "Limine quiet/fast boot configured ($esp_dir/limine.conf)"
+  else
+    warn "Limine config missing timeout: 1 or quiet: yes ($esp_dir/limine.conf)"
+  fi
+else
+  warn "Could not find limine.conf in /boot or /boot/efi"
+fi
+
+if [[ -n "${REAL_USER:-}" ]]; then
+  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
+  hsig="$(ls -1 "/run/user/$uid/hypr" 2>/dev/null | head -n1 || true)"
+  if [[ -n "$hsig" ]]; then
+    mon_fmt="$(sudo -u "$REAL_USER" XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors 2>/dev/null | awk '/Monitor eDP-1/{f=1} f && /currentFormat:/{print $2; exit}' || true)"
+    if [[ "$mon_fmt" == *2101010* || "$mon_fmt" == *16161616* ]]; then
+      ok "eDP-1 running in 10-bit+ wide-gamut mode ($mon_fmt)"
+    else
+      warn "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; causes wide-gamut warning banner)"
+    fi
+  fi
+fi
+
+hdr "7. Summary"
+printf '  PASS: %d  |  WARN: %d  |  FAIL: %d\n' "$PASS" "$WARN" "$FAIL"
+if [[ "$FAIL" -gt 0 ]]; then
+  exit 1
+fi
+exit 0
