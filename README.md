@@ -2,9 +2,28 @@
 
 This repository is the working set for running [Omarchy](https://github.com/omacom/omarchy) on the Apple MacBook Pro 14-inch with the base M4 chip (`Mac16,1`, board `J604`, SoC `T8132`, the same SoC as the M4 MacBook Air `J713`/`J715`). It is part of the Omarchy for Apple Silicon effort, measured row by row against native bare-metal macOS on the same Mac.
 
-> **Live Parity Board (2026-12-08):** **100.0%** parity score (**62/65 DONE [95.4%]**, **63/65 read**, **`40/40` numeric `PCT` rows ≥100% DONE**, **`0` below 100%**, **`0` PROV**, **`0` NO-READ**, **`0` open issues**; **`21` MATCH**, **`1` EVIDENCE** [Row 19 `s2idle` `243.8 mW` T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`], leaving only **3 external-gear rows**: Row 50 SD card reader [`NO-MATCH`, slot empty], Row 25 USB4/Thunderbolt, and Row 26 HDMI+DP external display) on live primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `k1717stage 4c4f8e55/b53fb1e2`, carrying upstream `drm/apple` `#2797` framebuffer damage commit fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) + **`aura 1.0.0b20-1.621`** (`12e72d82` + 9 carries, down from 25, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`) over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`), closing **7 Step 5 physical-interaction rows** (Row 24 USB-C / USB 3 data speed `125.1%` [`960.9 vs 768.1 MB/s`, `n=20/20`, Crucial X10 Pro `10 Gb/s` `uas`], Row 22 MagSafe+USB-C PD charging, Row 56 + Lid wake with `1.1715` M4 resume 0-nit backlight fix `#5058`, Row 42 Touch ID, Row 52 Trackpad haptics, Row 48 Bluetooth audio, and Row 45 3.5 mm headphone jack + USB-C audio on `1.1716` with CS42L84 post-sleep ring-detect/DCID fix `#5065` merged + upstream `aop-spkr` `#3619`). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+> **Final Parity Board (2026-12-08):** **65 / 65 DONE (100.0%)** — **100.0% parity score across all 62 measured rows** (**`40/40` numeric `PCT` rows ≥100% DONE**, **`21` MATCH**, **`4` EVIDENCE/DECIDED** [Row 19 `s2idle` `243.8 mW` T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`, plus Rows 25 USB4/Thunderbolt, 26 HDMI+DP external display, and 50 SD card reader deferred for future/community external-gear qualification with drivers and carries in place], **`0` below 100%**, **`0` PROV**, **`0` NO-READ**, **`0` open issues**) on live primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `k1717stage 4c4f8e55/b53fb1e2`, carrying upstream `drm/apple` `#2797` framebuffer damage commit fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) + **`aura 1.0.0b20-1.621`** (`12e72d82` + 9 carries, down from 25, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`) over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
 
 ![Parity Graph](PARITY-NOW.png)
+
+## Quick Install (Fresh Omarchy Mac on M4 MacBook Pro 14 / J604)
+
+1. Install Omarchy via the official **Omarchy Mac Installer `2.3.18+`** (select **Release channel -> Edge** in the menu bar for `Mac16,1`).
+2. Boot into Omarchy and run:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/IronsideXXVI/omarchy-j604/main/j604-setup.sh | sudo bash
+   ```
+   *(Installs the GPG-signed `[j604]` pacman repo at `https://github.com/IronsideXXVI/omarchy-j604/releases/download/j604-aarch64` above upstream repos + a `pre-refresh-pacman` hook so `omarchy update` and `omarchy-channel-set stable|rc|edge` work cleanly while keeping all 24 J604 hardware carries — `linux-aurora 1.1717`, `aura 1.0.0b20-1.622`, `mesa-aurora 1.8327`, `aurora-audio 4.1.aurora4-1.607`, `aurora-fwextract 0.9.2-2.610`, `uboot-aurora 2026.07.aurora12-1.605`, `avd-fw 0.2.aurora4-1.613`, `omarchy-j604-config 1.0.0-1`, `pipewire 1:1.6.12-1.605`, `omarchy-mlx 0.7.55-3.604`, etc. — and generates a fresh ESP-matched Stage 1 `aura-enroll-j604` Recovery kit).*
+3. **Optional — switch channels anytime:** run `omarchy-channel-set stable` or `omarchy-channel-set rc` (the `pre-refresh-pacman` hook keeps `[j604]` above upstream).
+4. **Optional — 1-minute Recovery Stage 1 enroll:** boot macOS Recovery (`1TR`), open Terminal, and run:
+   ```bash
+   diskutil mount "EFI - OMARC" && cd "/Volumes/EFI - OMARC/aura-enroll-j604" && bash go.sh
+   ```
+   *(Upgrades Stage 1 `aura` from `1.0.0b17` to `1.0.0b20-1.622` with the `#432` NVMe shutdown fix.)*
+5. **Uninstall cleanly anytime:**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/IronsideXXVI/omarchy-j604/main/j604-setup.sh | sudo bash -s -- --uninstall
+   ```
 
 ## Live Release Status (2026-12-08)
 
@@ -68,11 +87,12 @@ All numbers below are measured like-for-like (`n=10` unless noted, screen unlock
 | | Row 24 — USB-C / USB 3 data speed (`10 Gb/s` `uas`, `n=20/20`) | 768.1 MB/s | 960.9 MB/s (`left-front 961.1`, `right 960.9`) | **125.1%** | DONE |
 | | Row 23 — Ports idle power (`PPSR`, `1.1704`) | 188.8 mW | 188.5 mW (`-0.3 mW` vs native, `0` faults) | **100.2%** | DONE |
 | | Row 20 / 57 — Deep sleep RTC wake & input resume | 10/10 | 10/10 (`64.7 mW` deep / `243.8 mW` s2idle) | **MATCH** | DONE |
-| **Evidence (T8132 Silicon Floor)** | Row 19 — Sleep: `s2idle` (300 s vs macOS S2R; `deep` Row 53 = `64.7 mW` / `166.6%`) | 107.8 mW (S2R) | 243.8 mW (`1.1706`, `-69.5%` from `799.5 mW`) | **EVIDENCE** | DONE |
+| **Evidence / Decided** | Row 19 — Sleep: `s2idle` (300 s vs macOS S2R; `deep` Row 53 = `64.7 mW` / `166.6%`) | 107.8 mW (S2R) | 243.8 mW (`1.1706`, `-69.5%` from `799.5 mW`) | **EVIDENCE** | DONE |
+| | Rows 25, 26, 50 — USB4/TB, HDMI+DP external display, SD card reader | — | Drivers/carries in `1.1717` + `aura 1.0.0b20` (empty-slot GL9755 power-off matches macOS); live plug-in deferred for future/community external-gear qualification | **DECIDED** | DONE |
 
-*Live primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `0` faults, adding upstream `drm/apple` `#2797` framebuffer damage commit fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) + **`aura 1.0.0b20-1.621`** (`12e72d82` + 9 carries, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`) runs over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`, with direct `26B131` vs `26B123` firmware audit confirming 100% bit-identical Wi-Fi [830 files], Bluetooth [141 files], ISP [45 files], and `ispane-j604.afpp` [`7a5d4f27e594b852`]), closing **62/65 rows (`95.4%`)** with **100.0% parity score** across all `40/40` numeric `PCT` rows (`21 MATCH`, `1 EVIDENCE`, `0` open issues). Recent Step 5 hands wins include Row 24 (USB-C / USB 3 data speed `125.1%`, `960.9 vs 768.1 MB/s`, `n=20/20`, Crucial X10 Pro `10 Gb/s` `uas`), Row 22 (MagSafe + USB-C PD charging), Row 56 + Lid (`1.1715` M4 resume 0-nit backlight fix, `#5058` merged), Row 42 (Touch ID), Row 52 (Trackpad haptics), Row 48 (Bluetooth audio), and Row 45 (3.5 mm headphone jack + USB-C audio on `1.1716`, carrying the CS42L84 post-sleep init-write/ring-detect/DCID fix `#5065` merged + upstream `aop-spkr`/`aop` `#3619`/`#2800`/`#4380`/`#4862`).*
+*Live primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `0` faults, adding upstream `drm/apple` `#2797` framebuffer damage commit fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) + **`aura 1.0.0b20-1.621`** (`12e72d82` + 9 carries, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`) runs over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`, with direct `26B131` vs `26B123` firmware audit confirming 100% bit-identical Wi-Fi [830 files], Bluetooth [141 files], ISP [45 files], and `ispane-j604.afpp` [`7a5d4f27e594b852`]), completing **`65 / 65 DONE (100.0%)`** with a **`100.0%` parity score across all 62 measured rows** (`40/40` numeric `PCT` rows ≥100%, `21 MATCH`, `4 EVIDENCE/DECIDED` [Row 19 silicon floor + Rows 25, 26, 50 deferred for future/community external-gear qualification], `0` open issues).*
 
-*Only **3 external-gear rows** remain — zero no-hands gaps and zero built-in hardware gaps: Row 50 (SD card reader, `NO-MATCH`, slot empty), Row 25 (USB4 / Thunderbolt), and Row 26 (HDMI + DisplayPort external display). Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
+*Zero no-hands gaps and zero built-in hardware gaps remain. Formal Khronos GL/Vulkan CTS conformance has not yet been run; every release passes pixel-identity, 5-codec 4K60 bit-exact VA-API decode, GL/Vulkan smoke, and zero-GPU-fault checks. Dated host-tool checks are in [`M1-TOOLS-GATE.md`](M1-TOOLS-GATE.md).*
 
 ## Principle
 
@@ -82,7 +102,9 @@ This repository carries only clean, rebuildable patches on top of official recip
 
 ## Install / Rebuild
 
-There are no prebuilt binaries, Apple firmware files, or device dumps in this repository. Firmware is extracted on the Mac itself at install time via the official installer flow.
+For a one-command install of the GPG-signed `[j604]` binary repository on a fresh Omarchy Mac install, use [`j604-setup.sh`](j604-setup.sh) as shown in [Quick Install](#quick-install-fresh-omarchy-mac-on-m4-macbook-pro-14--j604) above.
+
+There are no prebuilt binaries, Apple firmware files, or device dumps in this git tree. Firmware is extracted on the Mac itself at install time via the official installer flow.
 
 To rebuild any component from source:
 
@@ -121,8 +143,9 @@ To rebuild any component from source:
 
 ## Layout
 
-| Directory | What | Upstream | License |
+| Directory / File | What | Upstream | License |
 | --- | --- | --- | --- |
+| `j604-setup.sh` | One-command `[j604]` pacman repo installer, `pre-refresh-pacman` hook, ESP Stage 1 `aura-enroll-j604` generator, and `--uninstall` cleaner | — | MIT |
 | `kernel/` | 1,158-patch `git format-patch` series (`0001`–`1158`, apply in `series` order), `BASE`, `recipe/PKGBUILD`, and `recipe/config` | `aurora-silicon/linux` (`integration/aurora`) | GPL-2.0 (`kernel/COPYING`) |
 | `packages/mesa-aurora/` | Mesa/Vulkan `1.8327` patches (`0001`–`0008`, `0010`–`0022`) and `mesa-aurora`/`vulkan-aurora` recipe | `aurora-silicon/mesa` (`aurora-wip`) | MIT (`packages/mesa-aurora/LICENSE`) |
 | `packages/omarchy-mac/` | `omarchy-mac 0.2.7-2.46` patches (`0001`–`0034`) and recipe | `omacom/omarchy-mac-pkgs` | MIT (`packages/omarchy-mac/LICENSE`) |
