@@ -377,6 +377,7 @@ for cfg in \
   /usr/lib/modprobe.d/90-j604-shutdown-display-off.conf \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
   /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
+  /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/10-j604-wait-tray.conf \
   /usr/share/omarchy-j604/hypr/bounded-gestures.lua; do
   if [[ -f "$cfg" ]]; then
     ok "Config present: $cfg"
@@ -384,6 +385,12 @@ for cfg in \
     fail "Missing config: $cfg"
   fi
 done
+
+if [[ -x /usr/libexec/omarchy-j604-wait-tray ]]; then
+  ok "Browser prewarm tray readiness helper present: /usr/libexec/omarchy-j604-wait-tray"
+else
+  fail "Missing executable /usr/libexec/omarchy-j604-wait-tray"
+fi
 
 input_lua="${REAL_HOME}/.config/hypr/input.lua"
 if [[ -f "$input_lua" ]] && awk '
