@@ -515,7 +515,28 @@ if [[ -n "${REAL_USER:-}" ]]; then
     if [[ "$mon_fmt" == *2101010* || "$mon_fmt" == *16161616* ]]; then
       ok "eDP-1 running in 10-bit+ wide-gamut mode ($mon_fmt)"
     else
-      warn "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; causes wide-gamut warning banner)"
+      fail "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; required for always-on PQ XDR)"
+    fi
+
+    mon_cm="$(extract_mon_field "$edp_block" colorManagementPreset)"
+    if [[ "$mon_cm" == "hdr" ]]; then
+      ok "eDP-1 colorManagementPreset: hdr (always-on XDR active)"
+    else
+      fail "eDP-1 colorManagementPreset: ${mon_cm:-missing} (expected hdr; check ${REAL_HOME}/.config/hypr/monitors.lua)"
+    fi
+
+    sdr_min="$(extract_mon_field "$edp_block" sdrMinLuminance)"
+    if [[ -n "$sdr_min" ]] && awk -v v="$sdr_min" 'BEGIN { exit !(v + 0 >= 0.0045 && v + 0 <= 0.0055) }'; then
+      ok "eDP-1 sdrMinLuminance: $sdr_min (PQ_REFERENCE_LUMINANCE floor 0.005)"
+    else
+      fail "eDP-1 sdrMinLuminance: ${sdr_min:-missing} (expected 0.005 from Aquamarine/Hyprland PQ_REFERENCE_LUMINANCE)"
+    fi
+
+    sdr_max="$(extract_mon_field "$edp_block" sdrMaxLuminance)"
+    if [[ -n "$sdr_max" ]] && awk -v v="$sdr_max" 'BEGIN { exit !(v + 0 >= 99.5 && v + 0 <= 100.5) }'; then
+      ok "eDP-1 sdrMaxLuminance: $sdr_max (PQ_REFERENCE_LUMINANCE white 100 nits)"
+    else
+      fail "eDP-1 sdrMaxLuminance: ${sdr_max:-missing} (expected 100 from Aquamarine/Hyprland PQ_REFERENCE_LUMINANCE)"
     fi
 
     for cap_key in hdr bt2020 chroma vrrCapable; do
@@ -534,7 +555,7 @@ if [[ -n "${REAL_USER:-}" ]]; then
       fail "Hyprland render:cm_auto_hdr = ${auto_hdr:-unknown} (expected 1; check ${REAL_HOME}/.config/hypr/looknfeel.lua)"
     fi
   else
-    warn "No active Hyprland session; skipping live eDP-1 format, HDR/VRR capability, and render:cm_auto_hdr checks"
+    warn "No active Hyprland session; skipping live eDP-1 format, always-on XDR preset/luminances, HDR/VRR capability, and render:cm_auto_hdr checks"
   fi
 fi
 

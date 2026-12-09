@@ -23,6 +23,8 @@ readonly BEGIN_MARKER="# BEGIN J604 REPO"
 readonly END_MARKER="# END J604 REPO"
 readonly HDR_BEGIN_MARKER="-- BEGIN J604 HDR"
 readonly HDR_END_MARKER="-- END J604 HDR"
+readonly XDR_BEGIN_MARKER="-- BEGIN J604 XDR"
+readonly XDR_END_MARKER="-- END J604 XDR"
 readonly GESTURES_BEGIN_MARKER="-- BEGIN J604 GESTURES"
 readonly GESTURES_END_MARKER="-- END J604 GESTURES"
 readonly BOUNDED_GESTURES_LUA="/usr/share/omarchy-j604/hypr/bounded-gestures.lua"
@@ -517,20 +519,67 @@ remove_pre_refresh_hooks() {
 }
 
 configure_hypr_j604() {
-  log "Configuring Hyprland fullscreen HDR (cm_auto_hdr = 1) and bounded touchpad gestures"
+  log "Configuring Hyprland always-on XDR (eDP-1 cm = hdr, 10-bit), fullscreen HDR (cm_auto_hdr = 1), and bounded touchpad gestures"
   local targets
   targets="$(resolve_hook_targets)"
   if [[ -z "$targets" ]]; then
-    warn "No non-root user home directory detected; skipping Hyprland looknfeel.lua / input.lua setup."
+    warn "No non-root user home directory detected; skipping Hyprland monitors.lua / looknfeel.lua / input.lua setup."
     return 0
   fi
 
-  local u g h hypr_dir looknfeel input_lua tmp_lua
+  local u g h hypr_dir monitors_lua looknfeel input_lua tmp_lua
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
     hypr_dir="${h}/.config/hypr"
+    monitors_lua="${hypr_dir}/monitors.lua"
     looknfeel="${hypr_dir}/looknfeel.lua"
     input_lua="${hypr_dir}/input.lua"
+
+    if [[ -f "$monitors_lua" ]] && grep -Fxq -e "$XDR_BEGIN_MARKER" "$monitors_lua"; then
+      info "$monitors_lua already contains J604 XDR block (untouched)"
+    elif [[ -f "$monitors_lua" ]] && awk '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (line ~ /eDP-1/ && line ~ /cm[[:space:]]*=[[:space:]]*["'\'']hdr["'\'']/) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$monitors_lua"; then
+      info "$monitors_lua already configures eDP-1 always-on XDR (untouched)"
+    elif [[ -f "$monitors_lua" ]] && awk '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (line ~ /eDP-1/ && line ~ /cm[[:space:]]*=/) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$monitors_lua"; then
+      warn "$monitors_lua already configures eDP-1 color management (untouched; set bitdepth = 10, cm = \"hdr\" for always-on XDR)"
+    else
+      ensure_user_dir "$hypr_dir" "${u}:${g}"
+      tmp_lua="$TMPDIR_WORK/monitors.lua.new"
+      : > "$tmp_lua"
+      if [[ -f "$monitors_lua" && -s "$monitors_lua" ]]; then
+        cat "$monitors_lua" > "$tmp_lua"
+        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+          printf '\n' >> "$tmp_lua"
+        fi
+        printf '\n' >> "$tmp_lua"
+      fi
+      cat >> "$tmp_lua" <<EOF
+${XDR_BEGIN_MARKER}
+-- Always-on 10-bit XDR (PQ HDR with dynamic EDR headroom) on the built-in panel.
+-- Aquamarine + Hyprland auto-default sdr_min_luminance=0.005 and sdr_max_luminance=100
+-- from Apple DCP PQ_REFERENCE_LUMINANCE.
+hl.monitor({ output = "eDP-1", bitdepth = 10, cm = "hdr" })
+${XDR_END_MARKER}
+EOF
+      install -m 0644 "$tmp_lua" "$monitors_lua"
+      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+        chown "${u}:${g}" "$monitors_lua"
+      fi
+      info "Configured always-on 10-bit XDR (eDP-1 cm = hdr) in $monitors_lua (owner ${u}:${g})"
+    fi
 
     if [[ -f "$looknfeel" ]] && awk '
       {
@@ -608,9 +657,34 @@ EOF
 unconfigure_hypr_j604() {
   local targets
   targets="$(resolve_hook_targets)"
-  local u g h looknfeel input_lua tmp_lua
+  local u g h monitors_lua looknfeel input_lua tmp_lua
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
+    monitors_lua="${h}/.config/hypr/monitors.lua"
+    if [[ -f "$monitors_lua" ]] && grep -Fxq -e "$XDR_BEGIN_MARKER" "$monitors_lua"; then
+      tmp_lua="$TMPDIR_WORK/monitors.lua.clean"
+      awk -v bmark="$XDR_BEGIN_MARKER" -v emark="$XDR_END_MARKER" '
+        BEGIN { in_block = 0; skip_one_blank = 0 }
+        $0 == bmark { in_block = 1; next }
+        in_block {
+          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
+          next
+        }
+        {
+          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
+          skip_one_blank = 0
+          print $0
+        }
+      ' "$monitors_lua" > "$tmp_lua"
+      if ! cmp -s "$tmp_lua" "$monitors_lua"; then
+        install -m 0644 "$tmp_lua" "$monitors_lua"
+        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+          chown "${u}:${g}" "$monitors_lua"
+        fi
+        info "Removed J604 XDR block from $monitors_lua"
+      fi
+    fi
+
     looknfeel="${h}/.config/hypr/looknfeel.lua"
     if [[ -f "$looknfeel" ]] && grep -Fxq -e "$HDR_BEGIN_MARKER" "$looknfeel"; then
       tmp_lua="$TMPDIR_WORK/looknfeel.lua.clean"

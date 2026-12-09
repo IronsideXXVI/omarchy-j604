@@ -1,0 +1,197 @@
+From 08207d23fd7b409e7fc665a045c04ebcb1275f96 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Wed, 9 Dec 2026 03:47:57 -0600
+Subject: [PATCH] renderer: compute dynamic HDR max_cll/max_fall from visible
+ surfaces
+
+On EDR panels that expose PQ_REFERENCE_LUMINANCE (such as Apple DCP
+always-on XDR panels), scan visible windows and layer surfaces on the
+monitor (including full subsurface trees of any size, so windowed and
+letterboxed video subsurfaces are detected) to determine the active HDR
+peak luminance each frame.
+
+When no visible HDR surface exceeds PQ_REFERENCE_LUMINANCE, advertise
+max_cll = max_fall = pqReferenceLuminance so the display stays at 1.0x
+SDR headroom. When visible HDR content is present, clamp max_cll and
+max_fall to [pqReferenceLuminance, monitor->maxCLL()] so the panel ramps
+EDR headroom only while HDR content is actually on screen.
+
+Also preserve configuredHDR when cm_auto_hdr is enabled and a fullscreen
+SDR surface advertises an image description, preventing a mismatch where
+PQ scanout buffers would be paired with SDR metadata.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ src/render/Renderer.cpp | 135 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 132 insertions(+), 3 deletions(-)
+
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..6ba74b6 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2586,6 +2586,122 @@ static bool hdrMetadataEqual(const hdr_output_metadata& a, const hdr_output_meta
+     return std::memcmp(&a.hdmi_metadata_type1, &b.hdmi_metadata_type1, sizeof(a.hdmi_metadata_type1)) == 0;
+ }
+ 
++static void computeVisibleHDRMetadata(PHLMONITOR pMonitor, uint32_t pqRef, uint32_t& outMaxCLL, uint32_t& outMaxFALL) {
++    const uint32_t monMaxCLL = std::max<uint32_t>(pqRef, sc<uint32_t>(std::round(std::max(0.0f, pMonitor->maxCLL()))));
++    uint32_t       maxPeak   = 0;
++    uint32_t       maxFall   = 0;
++
++    auto           scanSurfaceTree = [&](const SP<CWLSurfaceResource>& root) {
++        if (!root)
++            return;
++
++        root->breadthfirst(
++            [&](SP<CWLSurfaceResource> surf, const Vector2D&, void*) {
++                if (!surf || (!surf->m_current.texture && !surf->m_current.buffer) || surf->m_current.size.x <= 0 || surf->m_current.size.y <= 0)
++                    return;
++
++                if (!surf->m_colorManagement.valid() || !surf->m_colorManagement->hasImageDescription() || !surf->m_colorManagement->isHDR())
++                    return;
++
++                const auto& desc = surf->m_colorManagement->imageDescription();
++                uint32_t    peak = 0;
++                if (desc.maxCLL > 0)
++                    peak = desc.maxCLL;
++                else if (desc.masteringLuminances.max > 0)
++                    peak = desc.masteringLuminances.max;
++                else if (!desc.isWindows && desc.luminances.max > 0)
++                    peak = desc.luminances.max;
++                else
++                    peak = monMaxCLL;
++
++                const uint32_t fall = desc.maxFALL > 0 ? desc.maxFALL : peak;
++                maxPeak             = std::max(maxPeak, peak);
++                maxFall             = std::max(maxFall, fall);
++            },
++            nullptr);
++    };
++
++    auto scanWindow = [&](const PHLWINDOW& w) {
++        if (!w || !w->mapped() || w->isHidden() || !w->alphaNonZero() || !w->wlSurface())
++            return;
++        scanSurfaceTree(w->wlSurface()->resource());
++    };
++
++    auto scanLayer = [&](const PHLLS& ls, bool onlyAboveLock) {
++        if (!ls || !ls->mapped() || !ls->alphaNonZero() || !ls->wlSurface())
++            return;
++        if (onlyAboveLock && !ls->m_ruleApplicator->aboveLock().valueOrDefault())
++            return;
++        scanSurfaceTree(ls->wlSurface()->resource());
++    };
++
++    const bool locked = g_pSessionLockManager && g_pSessionLockManager->isSessionLocked();
++    if (locked) {
++        for (auto const& lsl : pMonitor->m_layerSurfaceLayers) {
++            for (auto const& lsRef : lsl) {
++                scanLayer(lsRef.lock(), true);
++            }
++        }
++    } else if (const auto COVERING_FS = Fullscreen::controller()->getFullscreenWindow(pMonitor, true); COVERING_FS) {
++        scanWindow(COVERING_FS);
++
++        for (auto const& w : Desktop::windowState()->windows()) {
++            if (!w || w == COVERING_FS)
++                continue;
++
++            const bool pinned = sc<bool>(w->m_state & WINDOW_STATE_PINNED);
++            if (!pinned && !w->isAllowedOverFullscreen())
++                continue;
++
++            if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                continue;
++
++            if (!pinned && w->m_workspace != COVERING_FS->m_workspace && (!pMonitor->m_activeSpecialWorkspace || w->m_workspace != pMonitor->m_activeSpecialWorkspace))
++                continue;
++
++            scanWindow(w);
++        }
++
++        for (auto const& lsRef : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_TOP]) {
++            scanLayer(lsRef.lock(), false);
++        }
++        for (auto const& lsRef : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY]) {
++            scanLayer(lsRef.lock(), false);
++        }
++    } else {
++        for (auto const& w : Desktop::windowState()->windows()) {
++            if (!w)
++                continue;
++
++            const bool pinned      = sc<bool>(w->m_state & WINDOW_STATE_PINNED);
++            const bool onActiveWS  = pMonitor->m_activeWorkspace && w->m_workspace == pMonitor->m_activeWorkspace;
++            const bool onSpecialWS = pMonitor->m_activeSpecialWorkspace && w->m_workspace == pMonitor->m_activeSpecialWorkspace;
++
++            if (!pinned && !onActiveWS && !onSpecialWS)
++                continue;
++
++            if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                continue;
++
++            scanWindow(w);
++        }
++
++        for (auto const& lsl : pMonitor->m_layerSurfaceLayers) {
++            for (auto const& lsRef : lsl) {
++                scanLayer(lsRef.lock(), false);
++            }
++        }
++    }
++
++    if (maxPeak > pqRef) {
++        outMaxCLL  = std::clamp(maxPeak, pqRef, monMaxCLL);
++        outMaxFALL = std::clamp(maxFall, pqRef, outMaxCLL);
++    } else {
++        outMaxCLL  = pqRef;
++        outMaxFALL = pqRef;
++    }
++}
++
+ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     static auto PCT        = CConfigValue<Config::INTEGER>("render:send_content_type");
+     static auto PAUTOHDR   = CConfigValue<Config::INTEGER>("render:cm_auto_hdr");
+@@ -2610,7 +2726,7 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+             // we have a surface with image description
+             if (SURF && SURF->m_colorManagement.valid() && SURF->m_colorManagement->hasImageDescription()) {
+                 const bool surfaceIsHDR = SURF->m_colorManagement->isHDR();
+-                wantHDR                 = *PAUTOHDR && surfaceIsHDR;
++                wantHDR                 = configuredHDR || (*PAUTOHDR && surfaceIsHDR);
+                 if (FULLSCREEN_WINDOW && FULLSCREEN_WINDOW->m_ruleApplicator->noAutoHDR().valueOrDefault())
+                     wantHDR = configuredHDR;
+                 if (surfaceIsHDR && !SURF->m_colorManagement->isWindowsScRGB() && !pMonitor->m_lastScanout.expired()) {
+@@ -2647,7 +2763,17 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+                 pMonitor->m_previousFSWindow.reset(); // trigger CTM update
+             }
+ 
+-            const auto WANTED  = wantHDR ? createHDRMetadata(pMonitor->m_imageDescription->value(), pMonitor) : NO_HDR_METADATA;
++            auto           WANTED     = wantHDR ? createHDRMetadata(pMonitor->m_imageDescription->value(), pMonitor) : NO_HDR_METADATA;
++            const uint32_t pqRef      = pMonitor->pqReferenceLuminance();
++            bool           dynamicHDR = false;
++            if (wantHDR && pqRef > 0) {
++                uint32_t dynMaxCLL  = pqRef;
++                uint32_t dynMaxFALL = pqRef;
++                computeVisibleHDRMetadata(pMonitor, pqRef, dynMaxCLL, dynMaxFALL);
++                WANTED.hdmi_metadata_type1.max_cll  = sc<uint16_t>(std::min<uint32_t>(dynMaxCLL, UINT16_MAX));
++                WANTED.hdmi_metadata_type1.max_fall = sc<uint16_t>(std::min<uint32_t>(dynMaxFALL, UINT16_MAX));
++                dynamicHDR                          = true;
++            }
+             const auto CURRENT = pMonitor->m_output->state->state().hdrMetadata;
+ 
+             // Required in order to clear stale HDR metadata
+@@ -2655,7 +2781,10 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+             const bool HDR_METADATA_CHANGED = wantHDR && !hdrMetadataEqual(WANTED, CURRENT);
+ 
+             if (HDR_CHANGED || INITIAL_SDR || pMonitor->m_hdrMetadataFromSurface || HDR_METADATA_CHANGED) {
+-                LOG(Log::INFO, wantHDR ? "[CM] Updating HDR metadata from monitor" : "[CM] Restoring SDR mode");
++                if (wantHDR && dynamicHDR)
++                    LOG(Log::INFO, "[CM] Dynamic HDR metadata: max_cll={} max_fall={}", WANTED.hdmi_metadata_type1.max_cll, WANTED.hdmi_metadata_type1.max_fall);
++                else
++                    LOG(Log::INFO, wantHDR ? "[CM] Updating HDR metadata from monitor" : "[CM] Restoring SDR mode");
+                 pMonitor->m_output->state->setHDRMetadata(WANTED);
+                 pMonitor->m_hdrMetadataFromSurface = false;
+             }
+-- 
+2.55.0
+
