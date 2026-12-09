@@ -2,7 +2,9 @@
 
 This repository is the working set for running [Omarchy](https://github.com/omacom/omarchy) on the Apple MacBook Pro 14-inch with the base M4 chip (`Mac16,1`, board `J604`, SoC `T8132`, the same SoC as the M4 MacBook Air `J713`/`J715`). It is part of the Omarchy for Apple Silicon effort, measured row by row against native bare-metal macOS on the same Mac.
 
-> **Final Parity Board (2026-12-08):** **65 / 65 DONE (100.0%)** — **100.0% parity score across all 62 measured rows** (**`40/40` numeric `PCT` rows ≥100% DONE**, **`21` MATCH**, **`4` EVIDENCE/DECIDED** [Row 19 `s2idle` `243.8 mW` T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`, plus Rows 25 USB4/Thunderbolt, 26 HDMI+DP external display, and 50 SD card reader deferred for future/community external-gear qualification with drivers and carries in place], **`0` below 100%**, **`0` PROV**, **`0` NO-READ**, **`0` open issues**) on live primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `k1717stage 4c4f8e55/b53fb1e2`, carrying upstream `drm/apple` `#2797` framebuffer damage commit fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) + **`aura 1.0.0b20-1.621`** (`12e72d82` + 9 carries, down from 25, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`) over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`). See the full row-by-row table and measurements in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+> **Final Parity Board (2026-12-08):** **65 / 65 DONE (100.0%)** — **100.0% parity score across all 62 measured rows** (**`40/40` numeric `PCT` rows ≥100% DONE**, **`21` MATCH**, **`4` EVIDENCE/DECIDED** [Row 19 `s2idle` `243.8 mW` T8132 non-S2R silicon floor vs `deep` Row 53 `64.7 mW = 166.6%`, plus Rows 25 USB4/Thunderbolt, 26 HDMI+DP external display, and 50 SD card reader deferred for future/community external-gear qualification with drivers and carries in place], **`0` below 100%**, **`0` PROV**, **`0` NO-READ**, **`0` open issues**) measured on primary-slot GOOD **`linux-aurora 1.1717`** (`6f9905626b48`, `set 1c74fcf3eeba0c85`, `boot a019a277`, `k1717stage 4c4f8e55/b53fb1e2`) + **`mesa-aurora 1.8327`** + **`aura 1.0.0b20-1.621`** over **`macOS 27.2.1 (26B131)`** System Firmware (`mBoot-20457.41.3`). See the full measured row-by-row table in **[`PARITY-NOW.md`](PARITY-NOW.md)** and the chronological release log in **[`STATUS.md`](STATUS.md)**.
+>
+> **Dec 8–9 `[j604]` In-Place Refresh:** The signed `[j604]` binary repository now serves **26 packages** rebased onto upstream `7.3.0.aurora11` and Dec 8 Aurora Mesa (`linux-aurora 7.3.0.aurora11-1.1721`, `mesa-aurora`/`vulkan-aurora 1:26.3.0_devel.20261208.236031.78d870ebcc3-1.8328`, `omarchy-j604-config 1.0.0-5`, `omarchy-mac 0.2.13-4.604`, `btop 1.4.8-1.604`, etc.) while keeping the historical `1.1717` / `1.8327` parity measurements below unchanged.
 
 ![Parity Graph](PARITY-NOW.png)
 
@@ -13,30 +15,37 @@ This repository is the working set for running [Omarchy](https://github.com/omac
    ```bash
    curl -fsSL https://raw.githubusercontent.com/IronsideXXVI/omarchy-j604/main/j604-setup.sh | sudo bash
    ```
-   *(Installs the GPG-signed `[j604]` pacman repo at `https://github.com/IronsideXXVI/omarchy-j604/releases/download/j604-aarch64` above upstream repos + a `pre-refresh-pacman` hook so `omarchy update` and `omarchy-channel-set stable|rc|edge` work cleanly while keeping all 24 J604 hardware carries — `linux-aurora 1.1717`, `aura 1.0.0b20-1.622`, `mesa-aurora 1.8327`, `aurora-audio 4.1.aurora4-1.607`, `aurora-fwextract 0.9.2-2.610`, `uboot-aurora 2026.07.aurora12-1.605`, `avd-fw 0.2.aurora4-1.613`, `omarchy-j604-config 1.0.0-1`, `pipewire 1:1.6.12-1.605`, `omarchy-mlx 0.7.55-3.604`, etc. — and generates a fresh ESP-matched Stage 1 `aura-enroll-j604` Recovery kit).*
-3. **Optional — switch channels anytime:** run `omarchy-channel-set stable` or `omarchy-channel-set rc` (the `pre-refresh-pacman` hook keeps `[j604]` above upstream).
-4. **Optional — 1-minute Recovery Stage 1 enroll:** boot macOS Recovery (`1TR`), open Terminal, and run:
+   *(Installs the GPG-signed `[j604]` pacman repo at `https://github.com/IronsideXXVI/omarchy-j604/releases/download/j604-aarch64` above upstream repos + a `pre-refresh-pacman` hook so `omarchy update` and `omarchy-channel-set stable|rc|edge` work cleanly while keeping all **26** J604 hardware packages — `linux-aurora 7.3.0.aurora11-1.1721`, `mesa-aurora`/`vulkan-aurora 1:26.3.0_devel.20261208.236031.78d870ebcc3-1.8328`, `aura 1.0.0b20-1.622`, `uboot-aurora 2026.07.aurora12-1.605`, `aurora-audio 4.1.aurora4-1.607`, `aurora-fwextract 0.9.2-2.610`, `avd-fw 0.2.aurora4-1.613`, `omarchy-j604-config 1.0.0-5`, `omarchy-mac 0.2.13-4.604`, `btop 1.4.8-1.604`, `pipewire 1:1.6.12-1.605` [8 split packages], `omarchy-mlx 0.7.55-3.604`, etc. — enables persistent LUKS2 discards and fullscreen HDR, and generates a fresh ESP-matched Stage 1 `aura-enroll-j604` Recovery kit).*
+3. **Verify the live install anytime (read-only):**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/IronsideXXVI/omarchy-j604/main/j604-verify.sh | sudo bash
+   ```
+4. **Optional — switch channels anytime:** run `omarchy-channel-set stable` or `omarchy-channel-set rc` (the `pre-refresh-pacman` hook keeps `[j604]` above upstream).
+5. **Optional — 1-minute Recovery Stage 1 enroll:** boot macOS Recovery (`1TR`), open Terminal, and run:
    ```bash
    diskutil mount "EFI - OMARC" && cd "/Volumes/EFI - OMARC/aura-enroll-j604" && bash go.sh
    ```
    *(Upgrades Stage 1 `aura` from `1.0.0b17` to `1.0.0b20-1.622` with the `#432` NVMe shutdown fix.)*
-5. **Uninstall cleanly anytime:**
+6. **Uninstall cleanly anytime:**
    ```bash
    curl -fsSL https://raw.githubusercontent.com/IronsideXXVI/omarchy-j604/main/j604-setup.sh | sudo bash -s -- --uninstall
    ```
 
-## Live Release Status (2026-12-08)
+## Active `[j604]` Repository Package Set (2026-12-08/09 Refresh)
 
-Installed package set `1c74fcf3eeba0c85` (956 packages on the official Omarchy **edge** channel, `boot a019a277`, paired with `macOS 27.2.1 (26B131)` Full Security on both macOS volumes and System Firmware `mBoot-20457.41.3`):
+The signed `[j604]` pacman repository (`j604-aarch64`, GPG key `7038E83F1B24AA711153F8DEE2AA6E088A9B78BC`) ships **26 packages** compatible with Omarchy `stable`, `rc`, and `edge`, paired with `macOS 27.2.1 (26B131)` Full Security and System Firmware `mBoot-20457.41.3`:
 
-- **Kernel (GOOD):** `linux-aurora` `7.3.0.aurora1-1.1717` (primary slot, commit `6f9905626b48`, tree `9527f29ce7a1`, 1,158 patches over `aurora-silicon/linux da8e1acf3656`; rollback `linux-aurora-next` alternate slot at `1.1707` `350ae0b59c77`)
-- **Graphics / Vulkan:** `mesa-aurora` & `vulkan-aurora` `1:26.3.0_devel.20261203.235005.4f2853ac825-1.8327` (21 patches over `aurora-silicon/mesa 4f2853ac8250`)
-- **Audio stack:** `pipewire` (8 split packages) `1:1.6.11-2.604`, `aurora-audio` `4.1.aurora3-6.606`, `alsa-ucm-conf-aurora` `10.aurora3-2.604`, `speakersafetyd` `2.0.1-2.604`, `triforce-lv2` `0.3.2-2.604`
-- **Boot, Platform, Firmware & ML:** `aura` `1.0.0b20-1.621` (`12e72d82` + 9 carries, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`), `asahi-fwextract` `0.9.2-1.610`, `omarchy-mac` `0.2.7-2.46`, `omarchy-mlx` & `omarchy-mlx-vulkan` `0.7.55-3.604`, `omarchy-power-profiles-daemon` `0.30-11.604`, `hyprland` `0.57.2-21.607`
+- **Kernel (2):** `linux-aurora` & `linux-aurora-headers` `7.3.0.aurora11-1.1721` (rebased onto upstream `7.3.0.aurora11` / `aurora-silicon/linux main` after 40+ J604 PRs merged upstream; retains the minimal J604 carries including T8132 R3 Touch ID profile, `ps_apcie_gp`/`ps_apcie_sys_gp` + GL9755 SD card DTs, 10-bit XR30/AR30 + 1600-nit XDR/HDR + 24–120 Hz ProMotion VRR + EDID/Hardware Replay display parity, and CLPC sustained performance cap lift)
+- **Graphics, Video & ML (5):** `mesa-aurora` & `vulkan-aurora` `1:26.3.0_devel.20261208.236031.78d870ebcc3-1.8328` (rebased onto Dec 8 `omacom/mesa` `78d870ebcc3` with 4 open J604 PRs: `#1560`, `#607`, `#604`, `#606`), `libva-v4l2_request-avd` `1.3.r11.r169.gc653eaa-2.637`, `omarchy-mlx` & `omarchy-mlx-vulkan` `0.7.55-3.604`
+- **Audio & PipeWire (10):** `aurora-audio` `4.1.aurora4-1.607`, `triforce-lv2` `0.3.2-2.604`, `pipewire` `1:1.6.12-1.605` (8 split packages: `alsa-card-profiles`, `gst-plugin-pipewire`, `libpipewire`, `pipewire`, `pipewire-alsa`, `pipewire-audio`, `pipewire-jack`, `pipewire-pulse`)
+- **Boot & Firmware (4):** `aura` `1.0.0b20-1.622` (`12e72d82` + 9 carries, ANS `#432`/`#593` fix + `BUILTIN_LOGO=omarchy` + quiet Limine `timeout: 1`, `quiet: yes`), `uboot-aurora` `2026.07.aurora12-1.605`, `aurora-fwextract` `0.9.2-2.610`, `avd-fw` `0.2.aurora4-1.613`
+- **Platform, Power, Config & Monitoring (5):** `omarchy-mac` `0.2.13-4.604`, `omarchy-j604-config` `1.0.0-5` (conflict-free J604 daemons, True Tone/ALS/keyboard backlight loops, power-profile uclamp/GPU boost monitor, speakersafetyd drop-in, and sysctl/udev/modprobe drop-ins), `omarchy-power-profiles-daemon` `0.30-11.604`, `btop` `1.4.8-1.604` (M4 `apple_pmp` + `CPU Die Hottest` AGX GPU collector fallback), `j604-keyring` `20261106-1`
 
-## Bare-Metal Parity Highlights (J604 Omarchy vs Native macOS)
+*Measured parity baseline note: the 65-row bare-metal parity table below (`PARITY-NOW.md`) was recorded on the `2026-12-08` primary-slot GOOD baseline (`linux-aurora 7.3.0.aurora1-1.1717`, `mesa-aurora 1.8327`, `aura 1.0.0b20-1.621`, `set 1c74fcf3eeba0c85`, `boot a019a277`). All benchmark numbers below are preserved verbatim from that measured `1.1717` / `1.8327` baseline rather than extrapolated for the Dec 8–9 in-place rebase.*
 
-All numbers below are measured like-for-like (`n=10` unless noted, screen unlocked and on) on the same J604 running Omarchy against its own bare-metal macOS install. Full methodology, sample spreads, and all 65 rows live in [`PARITY-NOW.md`](PARITY-NOW.md).
+## Bare-Metal Parity Highlights (J604 Omarchy vs Native macOS — Measured `1.1717` / `1.8327` Baseline)
+
+All numbers below are measured like-for-like (`n=10` unless noted, screen unlocked and on) on the same J604 running Omarchy (`linux-aurora 1.1717` + `mesa-aurora 1.8327`, `set 1c74fcf3eeba0c85`) against its own bare-metal macOS install. Full methodology, sample spreads, and all 65 rows live in [`PARITY-NOW.md`](PARITY-NOW.md).
 
 | Area | Row | Native macOS | Omarchy J604 | % of macOS | State |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -112,40 +121,37 @@ To rebuild any component from source:
 2. Copy the component's `recipe/` files over it (for `kernel/`, also place `kernel/patches/*.patch` alongside `kernel/recipe/PKGBUILD`).
 3. Run `makepkg`.
 
-## Carried Package Versions (Live GOOD `1c74fcf3eeba0c85`)
+## Active `[j604]` Carried Package Versions (26 Packages — 2026-12-08/09 Refresh)
 
 | Package | Official base | Local `pkgrel` | Summary of J604 carry |
 | --- | --- | --- | --- |
-| `linux-aurora`, `linux-aurora-headers` (live GOOD primary slot; rollback `linux-aurora-next` alternate slot at `1.1707`) | 7.3.0.aurora1, `aurora-silicon/linux` `integration/aurora` (`da8e1acf3656`) | `1.1717` | 1,158 patches (`0001`–`1158`) + `CONFIG_HZ=250`, `RCU_LAZY`, `WQ_POWER_EFFICIENT_DEFAULT`, `CPU_IDLE_GOV_TEO_DEFAULT`: atop `1.1716` (M4 resume 0-nit backlight `#5058`, AOP speaker/audio DMA `#3619`/`#2800`/`#4380`/`#4862`, CS42L84 post-sleep init-write/ring-detect/DCID `#5065`, Thunderbolt DP re-link `#3269`, Desk View/MLVNR `1137`–`1141`), adds upstream-merged `drm/apple` framebuffer damage commit (`1158`, `#2797`, `dcp_caches_scanout()` + `drm_gem_fb_create_with_dirty()` fixing Plymouth LUKS typing lag & fbcon under M4 DCP Hardware Replay) |
-| `mesa-aurora`, `vulkan-aurora` | `1:26.3.0_devel.20261203`, `aurora-silicon/mesa` `aurora-wip` (`4f2853ac8250`) | `1.8327` | 21 patches (`0001`–`0008`, `0010`–`0022`): P010/P012/P016 depth, scratch retain, flush release, Wayland idle buffer trim, `glFlush` validate, G16G fragment compiler (`#604`–`#607`), G16G compute loops/shared-store/occupancy scheduling (`#1470`, `#1498`, `#1559` merged, `#1560`, `#1595` merged), G16G write-combined command memory (`#1594`), 1D native compute launch (`#1593`), Gallium direct G16G context & Gen9 extended-compression scope (`#1596`, `#1597`), and `DRM_FORMAT_MOD_APPLE_INTERCHANGE` (`#1592` merged) |
-| `pipewire` (8 split pkgs) | `1:1.6.11`, Arch Linux `extra` | `2.604` | 1 patch (`0001`): preserve `SPA_PROP_softVolumes`/`softMute` on idempotent `channelVolumes` sets in `filter-graph.c` and emit `props_changed` |
-| `omarchy-mac` | `0.2.7`, `omacom/omarchy-mac-pkgs` (`35dc7edf69`) | `2.46` | 35 patches (`0001`–`0034`): J604 10-bit P3 + VRR + HDR defaults, Touch ID, Chromium/mpv HW video, True Tone + auto-brightness/keyboard zero-fork loops (`0027`/`0031`/`0034` always restoring `panel_adaptation` identity on `truetone-off`, `#259`), J604 5 s audio suspend (`#229` merged), hidden DSP mic unity gain, idle wakeup reduction (`vm.stat_interval=10`, `watchdog_thresh=30`, idle daemon uclamp floor exemption, 5 s ALS poll, `#235` merged; zero-fork audio watchdog `#239`), Apple ANS2 NVMe writeback/mq-deadline tuning (`0032`, `#250` merged), and Btrfs async discard + boot/daily `fstrim.timer` (`0033`, `#251`) |
-| `omarchy-mlx`, `omarchy-mlx-vulkan` | `0.7.55`, `joshuaswarren/omarchy-mlx` (`v0.7.55`) | `3.604` | 3 patches: gate bundled private ICD to mainline `asahi` M1/M2 so M4 uses system `vulkan-aurora`, plus G16G coalesced GDN, online-RoPE SDPA, fast Q4 decode, and greedy-prune word route (`#1448` merged) |
+| `linux-aurora`, `linux-aurora-headers` (2 pkgs) | `7.3.0.aurora11`, `aurora-silicon/linux` `main` | `1.1721` | Rebased onto `7.3.0.aurora11` (40+ merged J604 PRs dropped, incl. NVMe `#2989` `flush_interval=0`, `#2797` dirtyfb, `#5058`, `#4980`, `#5065`, `#4718`/`#4778` unconditional T8132 ANE MLVNR + Desk View, s2idle `#4393`–`#4396`); carries T8132 R3 Touch ID profile, `ps_apcie_gp`/`ps_apcie_sys_gp` + GL9755 SD card (`#1962`/`#1998`), 10-bit XR30/AR30 + 1600-nit XDR/HDR + 24–120 Hz ProMotion VRR + EDID/Hardware Replay display parity, CLPC sustained performance cap lift (`#3988`), TAS2764 amp dance (`#1894`), AVD P030/AXI2AF (`#1995`/`#2696`), ProRes PMC floor (`#3420`), misfit scheduling (`#2020`/`#4063`), and `shutdown_display_off` |
+| `mesa-aurora`, `vulkan-aurora` (2 pkgs) | `1:26.3.0_devel.20261208.236031.78d870ebcc3`, `omacom/mesa` (`78d870ebcc3`) | `1.8328` | Rebased onto Dec 8 Aurora Mesa (merged/superseded `1.8327` patches dropped); carries 4 open upstream PRs: `#1560` (disjoint shared-memory store interleaving), `#607` (per-layout lazy custom-border twins), `#604` (AGX3B uniform clamp `-0.0` sharing), and `#606` (per-draw uniform-only G16G fragment evaluation) |
+| `pipewire` (8 split pkgs: `alsa-card-profiles`, `gst-plugin-pipewire`, `libpipewire`, `pipewire`, `pipewire-alsa`, `pipewire-audio`, `pipewire-jack`, `pipewire-pulse`) | `1:1.6.12`, Arch Linux `extra` | `1.605` | Preserve `SPA_PROP_softVolumes`/`softMute` on idempotent `channelVolumes` sets in `filter-graph.c` and emit `props_changed` |
+| `omarchy-mac` | `0.2.13`, `omacom/omarchy-mac-pkgs` | `4.604` | J604 `displays.conf` 10-bit P3 + VRR + HDR defaults (`#134`), hidden DSP mic unity gain (`#230`), zero-fork audio watchdog (`#239`), and J604 Touch ID eligibility |
+| `omarchy-j604-config` | J604 local package (`1.0.0`) | `5` | Conflict-free J604 drop-ins & daemons: True Tone DCP `panel_adaptation`, ALS auto-brightness & keyboard backlight idle daemons, power-profile uclamp floor & `aurora.g16_submit_boost` monitor, `speakersafetyd` `CAP_SYS_ADMIN` + `Speaker Protection Interface=0` override, WirePlumber 5 s audio suspend, `shutdown_display_off` modprobe, BCM4388 Wi-Fi power-save, camera mains udev, `dwc3-apple` initcpio, Btrfs async discard, and idle sysctls |
+| `omarchy-mlx`, `omarchy-mlx-vulkan` (2 pkgs) | `0.7.55`, `joshuaswarren/omarchy-mlx` (`v0.7.55`) | `3.604` | Gate bundled private ICD to mainline `asahi` M1/M2 so M4 uses system `vulkan-aurora`, plus G16G coalesced GDN, online-RoPE SDPA, fast Q4 decode, and greedy-prune word route (`#1448` merged) |
 | `omarchy-power-profiles-daemon` | `0.30`, `upower/power-profiles-daemon` (`omacom/omarchy-pkgs`) | `11.604` | 2 J604 patches (`omacom/omarchy-pkgs#2758`): cap only the fastest Apple Silicon cluster at 47% in `power-saver` (matching macOS Low Power mode) and keep Apple Silicon on `schedutil` in `performance` on AC |
-| `aurora-audio` | `4.1.aurora3`, `aurora-silicon/asahi-audio` (`06aec67a8a`) | `6.606` | 11 patches (`0001`–`0008`, `0010`–`0012`): J604 speaker graph using upstream J314/J504 FIRs (matching `AID30 == AID24`), mic beamforming/EQ, WirePlumber jack defaults, and `0012` J604 mic unity-gain calibration (`boostInter`/`boostFinal` `7.6 -> 4.45`, `state.default-volume 1.00`, `aurora-silicon/asahi-audio#56`) |
-| `aura` | `1.0.0b20`, `aurora-silicon/aura` (`12e72d8212`) | `1.621` | 9 patches (`0001`–`0009`, down from 25 after upstream `v1.0.0b20` ANS `#432`/`#593` and bring-up merges): T8132 APCIe/SMC-GPIO/SMP/external-DCP/S2R/ATC-CIO hand-offs + 20 s NVMe-failure watchdog shorten & post-start ANS state log, built with `BUILTIN_LOGO=omarchy` (official `omacom/omarchy-pkgs` `bootlogo_{48,128,256}.bin`) paired with quiet Limine (`timeout: 1`, `quiet: yes`) |
-| `uboot-aurora` | `2026.07.aurora11`, `aurora-silicon/u-boot` (`250385f8c8`) | `1.604` | 1 patch: J604 board hand-over (keyboard at LUKS prompt, coprocessor helper, per-kernel DTB) |
-| `alsa-ucm-conf-aurora` | `10.aurora3`, `aurora-silicon/alsa-ucm-conf-asahi` (`b9b2d0c82c`) | `2.604` | J604 headphone jack, microphone, and speaker UCM profiles |
-| `speakersafetyd` | `2.0.1`, `omacom/omarchy-pkgs` | `2.604` | J604 speaker protection model and udev trigger |
+| `aurora-audio` | `4.1.aurora4`, `aurora-silicon/asahi-audio` | `1.607` | J604 speaker graph using upstream J314/J504 FIRs (matching `AID30 == AID24`), mic beamforming/EQ, WirePlumber jack defaults, and J604 mic unity-gain calibration (`aurora-silicon/asahi-audio#56`) |
 | `triforce-lv2` | `0.3.2`, `chadmed/triforce` | `2.604` | Steering vector phase fix (`chadmed/triforce#12` merged; packaging PR `omacom/omarchy-pkgs#4931`) |
+| `aura` | `1.0.0b20`, `aurora-silicon/aura` (`12e72d8212`) | `1.622` | 9 patches (`0001`–`0009`, down from 25 after upstream `v1.0.0b20` ANS `#432`/`#593` and bring-up merges): T8132 APCIe/SMC-GPIO/SMP/external-DCP/S2R/ATC-CIO hand-offs + 20 s NVMe-failure watchdog shorten & post-start ANS state log, built with `BUILTIN_LOGO=omarchy` paired with quiet Limine (`timeout: 1`, `quiet: yes`) |
+| `uboot-aurora` | `2026.07.aurora12`, `aurora-silicon/u-boot` | `1.605` | J604 board hand-over (keyboard at LUKS prompt, coprocessor helper, per-kernel DTB) |
+| `aurora-fwextract` | `0.9.2`, `aurora-silicon/aurora-installer` | `2.610` | H17 camera tuning extraction (`a88e1d1`), BCM4388 rev C2 Wi-Fi firmware retention (`34f90a5`), and local per-board camera ANE network extraction (`aurora-installer#360` → `/lib/firmware/apple/ispane-<board>.afpp`) |
+| `avd-fw` | `0.2.aurora4`, `aurora-silicon/avd-fw` | `1.613` | Aurora AVD v5 queue transport and T8132 SRAM aperture (`aurora-silicon/avd-fw#12` merged; all 15/15 patches upstream) |
 | `libva-v4l2_request-avd` | `1.3.r11.r169.gc653eaa`, `omacom/libva-v4l2_request` (`c653eaa623`) | `2.637` | H.264/HEVC/HEVC10 VA-API encode, spare-buffer rebind, unlocked `vaSyncSurface`, immediate AV1 frame submit |
-| `chromium` | `158.0.8127.36`, Arch Linux ARM | `2.609` | 9 patches: V4L2 10-bit P010, BT.709, HDR metadata, HEVC Annex-B, and V4L2 encoder support |
-| `avd-fw` | `0.1`, `AsahiLinux/avd-fw` | `1.612` | Aurora AVD queue transport and T8132 SRAM aperture (`aurora-silicon/avd-fw#12` merged; all 15/15 patches upstream) |
-| `gpu-screen-recorder` | `6.1.7`, Arch Linux | `1.604` | KMS-only capture support for the Apple display controller |
-| `asahi-fwextract` | `0.9.2`, `asahi-alarm/asahi-alarm-installer` | `1.610` | H17 camera tuning extraction (`a88e1d1`), BCM4388 rev C2 Wi-Fi firmware retention (`34f90a5`), and local per-board camera ANE network extraction (`aurora-installer#360` `71205759c028` → `/lib/firmware/apple/ispane-<board>.afpp`) |
-| `asahi-scripts` | `20261023`, `asahi-alarm/asahi-scripts` | `9.605` | Stage 2 trial guard timer + `apple_nvmem_spmi`/`dwc3-apple` initcpio modules |
-| `plymouth` | `26.134.222`, Arch Linux | `3.605` | SimpleDRM driver-name recognition and udev monitor teardown crash fix |
-| `omarchy-mac-boot` | `20261104`, `omacom/omarchy-mac-pkgs` | `1.616` | Running-Mac single-DTB selection in `update-m1n1` + `dtb-overlays` `pipefail` fix |
-| `omarchy-dev`, `omarchy-settings-dev` | `4.0.0.r8269.g94a8c3c` (edge `quattro`) | `1.9` / `1.6` | Keyboard backlight series, built-in panel defaults, bar blur region, zero depth/stencil shell buffers, NVMe `kyber` retry |
-| `hyprland` | `0.57.2`, `hyprwm/Hyprland` | `21.607` | Declared blur region, SDR 4-Bpp work buffers, 1-px groupbar gradients, post-pool flush, GLES 3.2 stencil-only blur |
+| `btop` | `1.4.8`, Arch Linux / `omacom/omarchy-pkgs` | `1.604` | Apple Silicon AGX GPU collector with M4 (`t8132`) SoC die temperature fallbacks (`apple_pmp` `PMP aggregate die hotspot` -> `macsmc_hwmon` `CPU Die Hottest`) |
+| `j604-keyring` | J604 local package (`20261106`) | `1` | Public GPG signing key (`7038E83F1B24AA711153F8DEE2AA6E088A9B78BC`) for `[j604]` package and database verification |
 
-*Stock official packages no longer carried locally: `libfprint-git` (Touch ID v5 interface merged upstream since 2026-11-24), the Neural Engine userland stack (`omarchy-ane`, `omarchy-ane-dkms`, `mil-hwx-compiler`, `omarchy-mac-ml`), and the rest of Omarchy edge.*
+*Stock official packages no longer carried locally in `[j604]`: `alsa-ucm-conf-aurora`, `speakersafetyd`, `aurora-scripts` (replaced `asahi-scripts`), `omarchy-mac-boot`, `plymouth`, `chromium`, `gpu-screen-recorder`, `hyprland`, `omarchy-dev`, `omarchy-settings-dev`, `libfprint-git` (Touch ID v5 interface merged upstream), the Neural Engine userland stack (`omarchy-ane`, `omarchy-ane-dkms`, `mil-hwx-compiler`, `omarchy-mac-ml`), and the rest of Omarchy.*
 
 ## Layout
 
+*Note: `j604-setup.sh` and `j604-verify.sh` track the live Dec 8–9 `[j604]` 26-package repository; the component recipe/patch subdirectories below preserve the `1.1717` / `1.8327` parity-baseline source tree.*
+
 | Directory / File | What | Upstream | License |
 | --- | --- | --- | --- |
-| `j604-setup.sh` | One-command `[j604]` pacman repo installer, `pre-refresh-pacman` hook, ESP Stage 1 `aura-enroll-j604` generator, and `--uninstall` cleaner | — | MIT |
+| `j604-setup.sh` | One-command `[j604]` pacman repo installer, `pre-refresh-pacman` hook, fullscreen HDR + LUKS2 discard helper, ESP Stage 1 `aura-enroll-j604` generator, and `--uninstall` cleaner | — | MIT |
+| `j604-verify.sh` | Read-only live installation & carry audit (kernel, `[j604]` package sync, camera/AVD/audio firmware, services/sysctls, LUKS/Touch ID/Limine, eDP-1 EDID + HDR/BT.2020/chroma/VRR capabilities) | — | MIT |
 | `kernel/` | 1,158-patch `git format-patch` series (`0001`–`1158`, apply in `series` order), `BASE`, `recipe/PKGBUILD`, and `recipe/config` | `aurora-silicon/linux` (`integration/aurora`) | GPL-2.0 (`kernel/COPYING`) |
 | `packages/mesa-aurora/` | Mesa/Vulkan `1.8327` patches (`0001`–`0008`, `0010`–`0022`) and `mesa-aurora`/`vulkan-aurora` recipe | `aurora-silicon/mesa` (`aurora-wip`) | MIT (`packages/mesa-aurora/LICENSE`) |
 | `packages/omarchy-mac/` | `omarchy-mac 0.2.7-2.46` patches (`0001`–`0034`) and recipe | `omacom/omarchy-mac-pkgs` | MIT (`packages/omarchy-mac/LICENSE`) |

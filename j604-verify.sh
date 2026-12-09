@@ -44,6 +44,21 @@ get_uclamp_min() {
   uclampset -p "$pid" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="min:") {print $(i+1); exit}}' || true
 }
 
+extract_mon_field() {
+  local block="$1" key="$2"
+  printf '%s\n' "$block" | awk -v k="$key" '
+    {
+      if (match($0, "(^|[^[:alnum:]_])" k ":[[:space:]]*[^[:space:],]+")) {
+        s = substr($0, RSTART, RLENGTH)
+        sub("^.*" k ":[[:space:]]*", "", s)
+        gsub(/\r/, "", s)
+        print s
+        exit
+      }
+    }
+  '
+}
+
 hdr "1. Hardware & Kernel"
 compat="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
 if [[ "$compat" == *apple,j604* ]]; then
@@ -410,8 +425,20 @@ else
 fi
 
 esp_dir=""
+esp_unreadable=""
 for d in /boot/efi /boot; do
-  if [[ -f "$d/limine.conf" ]]; then esp_dir="$d"; break; fi
+  if [[ -f "$d/limine.conf" ]]; then
+    if [[ -r "$d/limine.conf" ]]; then
+      esp_dir="$d"
+      break
+    elif [[ -z "$esp_unreadable" ]]; then
+      esp_unreadable="$d/limine.conf"
+    fi
+  elif [[ -d "$d" && ( ! -r "$d" || ! -x "$d" ) ]]; then
+    if [[ -z "$esp_unreadable" ]]; then
+      esp_unreadable="$d"
+    fi
+  fi
 done
 if [[ -n "$esp_dir" ]]; then
   if grep -Eq '^[[:space:]]*timeout:[[:space:]]*1[[:space:]]*$' "$esp_dir/limine.conf" && grep -Eq '^[[:space:]]*quiet:[[:space:]]*yes[[:space:]]*$' "$esp_dir/limine.conf"; then
@@ -419,6 +446,8 @@ if [[ -n "$esp_dir" ]]; then
   else
     warn "Limine config missing timeout: 1 or quiet: yes ($esp_dir/limine.conf)"
   fi
+elif [[ -n "$esp_unreadable" && "$EUID" -ne 0 ]]; then
+  printf '  [SKIP] Limine config check skipped (%s not readable as non-root; re-run with sudo to verify)\n' "$esp_unreadable"
 else
   warn "Could not find limine.conf in /boot or /boot/efi"
 fi
@@ -437,16 +466,44 @@ if [[ "$tt_found" -eq 0 ]]; then
   fail "True Tone DCP panel_adaptation missing, unreadable, or empty (/sys/bus/platform/drivers/apple-dcp/*/panel_adaptation)"
 fi
 
+edid_found=0
+for edid_path in /sys/class/drm/card*-eDP-1/edid; do
+  [[ -e "$edid_path" ]] || continue
+  edid_found=1
+  edid_bytes="$(wc -c < "$edid_path" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  if [[ "$edid_bytes" =~ ^[0-9]+$ && "$edid_bytes" -gt 0 ]]; then
+    ok "eDP-1 EDID populated ($edid_path: $edid_bytes bytes)"
+  else
+    fail "eDP-1 EDID is empty ($edid_path: ${edid_bytes:-0} bytes; HDR/VRR capabilities will be lost)"
+  fi
+  break
+done
+if [[ "$edid_found" -eq 0 ]]; then
+  fail "eDP-1 EDID sysfs node missing (/sys/class/drm/card*-eDP-1/edid)"
+fi
+
 if [[ -n "${REAL_USER:-}" ]]; then
   uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
   hsig="$(ls -1 "/run/user/$uid/hypr" 2>/dev/null | head -n1 || true)"
   if [[ -n "$hsig" ]]; then
-    mon_fmt="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors 2>/dev/null | awk '/Monitor eDP-1/{f=1} f && /currentFormat:/{print $2; exit}' || true)"
+    mon_all="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors all 2>/dev/null || true)"
+    edp_block="$(printf '%s\n' "$mon_all" | awk '/^Monitor eDP-1([[:space:]]|$)/{f=1; next} /^Monitor /{if (f) exit} f{print}')"
+
+    mon_fmt="$(extract_mon_field "$edp_block" currentFormat)"
     if [[ "$mon_fmt" == *2101010* || "$mon_fmt" == *16161616* ]]; then
       ok "eDP-1 running in 10-bit+ wide-gamut mode ($mon_fmt)"
     else
       warn "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; causes wide-gamut warning banner)"
     fi
+
+    for cap_key in hdr bt2020 chroma vrrCapable; do
+      cap_val="$(extract_mon_field "$edp_block" "$cap_key")"
+      if [[ "$cap_val" == "yes" ]]; then
+        ok "eDP-1 capability $cap_key: yes"
+      else
+        fail "eDP-1 capability $cap_key: ${cap_val:-missing} (expected yes; check EDID/DRM HDR & VRR state)"
+      fi
+    done
 
     auto_hdr="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl getoption render:cm_auto_hdr 2>/dev/null | awk '/^int:/{print $2; exit}' || true)"
     if [[ "$auto_hdr" == "1" ]]; then
@@ -455,7 +512,7 @@ if [[ -n "${REAL_USER:-}" ]]; then
       fail "Hyprland render:cm_auto_hdr = ${auto_hdr:-unknown} (expected 1; check ${REAL_HOME}/.config/hypr/looknfeel.lua)"
     fi
   else
-    warn "No active Hyprland session; skipping live eDP-1 format and render:cm_auto_hdr checks"
+    warn "No active Hyprland session; skipping live eDP-1 format, HDR/VRR capability, and render:cm_auto_hdr checks"
   fi
 fi
 
