@@ -23,6 +23,9 @@ readonly BEGIN_MARKER="# BEGIN J604 REPO"
 readonly END_MARKER="# END J604 REPO"
 readonly HDR_BEGIN_MARKER="-- BEGIN J604 HDR"
 readonly HDR_END_MARKER="-- END J604 HDR"
+readonly GESTURES_BEGIN_MARKER="-- BEGIN J604 GESTURES"
+readonly GESTURES_END_MARKER="-- END J604 GESTURES"
+readonly BOUNDED_GESTURES_LUA="/usr/share/omarchy-j604/hypr/bounded-gestures.lua"
 
 # Configurable paths (defaults are standard live-system locations)
 PACMAN_CONF="${J604_PACMAN_CONF:-/etc/pacman.conf}"
@@ -514,19 +517,20 @@ remove_pre_refresh_hooks() {
 }
 
 configure_hypr_j604() {
-  log "Configuring Hyprland fullscreen HDR (cm_auto_hdr = 1)"
+  log "Configuring Hyprland fullscreen HDR (cm_auto_hdr = 1) and bounded touchpad gestures"
   local targets
   targets="$(resolve_hook_targets)"
   if [[ -z "$targets" ]]; then
-    warn "No non-root user home directory detected; skipping Hyprland looknfeel.lua HDR setup."
+    warn "No non-root user home directory detected; skipping Hyprland looknfeel.lua / input.lua setup."
     return 0
   fi
 
-  local u g h hypr_dir looknfeel tmp_lua
+  local u g h hypr_dir looknfeel input_lua tmp_lua
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
     hypr_dir="${h}/.config/hypr"
     looknfeel="${hypr_dir}/looknfeel.lua"
+    input_lua="${hypr_dir}/input.lua"
 
     if [[ -f "$looknfeel" ]] && awk '
       {
@@ -537,21 +541,19 @@ configure_hypr_j604() {
       END { exit (found ? 0 : 1) }
     ' "$looknfeel"; then
       info "$looknfeel already configures cm_auto_hdr (untouched)"
-      continue
-    fi
-
-    ensure_user_dir "$hypr_dir" "${u}:${g}"
-    tmp_lua="$TMPDIR_WORK/looknfeel.lua.new"
-    : > "$tmp_lua"
-    if [[ -f "$looknfeel" && -s "$looknfeel" ]]; then
-      cat "$looknfeel" > "$tmp_lua"
-      # Ensure existing content ends with a newline and blank separator line
-      if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+    else
+      ensure_user_dir "$hypr_dir" "${u}:${g}"
+      tmp_lua="$TMPDIR_WORK/looknfeel.lua.new"
+      : > "$tmp_lua"
+      if [[ -f "$looknfeel" && -s "$looknfeel" ]]; then
+        cat "$looknfeel" > "$tmp_lua"
+        # Ensure existing content ends with a newline and blank separator line
+        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+          printf '\n' >> "$tmp_lua"
+        fi
         printf '\n' >> "$tmp_lua"
       fi
-      printf '\n' >> "$tmp_lua"
-    fi
-    cat >> "$tmp_lua" <<EOF
+      cat >> "$tmp_lua" <<EOF
 ${HDR_BEGIN_MARKER}
 -- Enable automatic fullscreen HDR on the J604 always-XDR panel.
 hl.config({
@@ -561,43 +563,102 @@ hl.config({
 })
 ${HDR_END_MARKER}
 EOF
-    install -m 0644 "$tmp_lua" "$looknfeel"
-    if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-      chown "${u}:${g}" "$looknfeel"
+      install -m 0644 "$tmp_lua" "$looknfeel"
+      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+        chown "${u}:${g}" "$looknfeel"
+      fi
+      info "Configured fullscreen HDR (cm_auto_hdr = 1) in $looknfeel (owner ${u}:${g})"
     fi
-    info "Configured fullscreen HDR (cm_auto_hdr = 1) in $looknfeel (owner ${u}:${g})"
+
+    if [[ -f "$input_lua" ]] && awk -v path="$BOUNDED_GESTURES_LUA" '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (index(line, path) > 0) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$input_lua"; then
+      info "$input_lua already loads $BOUNDED_GESTURES_LUA (untouched)"
+    else
+      ensure_user_dir "$hypr_dir" "${u}:${g}"
+      tmp_lua="$TMPDIR_WORK/input.lua.new"
+      : > "$tmp_lua"
+      if [[ -f "$input_lua" && -s "$input_lua" ]]; then
+        cat "$input_lua" > "$tmp_lua"
+        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+          printf '\n' >> "$tmp_lua"
+        fi
+        printf '\n' >> "$tmp_lua"
+      fi
+      cat >> "$tmp_lua" <<EOF
+${GESTURES_BEGIN_MARKER}
+-- Bounded per-monitor 3-finger and 4-finger touchpad gestures.
+pcall(dofile, "${BOUNDED_GESTURES_LUA}")
+${GESTURES_END_MARKER}
+EOF
+      install -m 0644 "$tmp_lua" "$input_lua"
+      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+        chown "${u}:${g}" "$input_lua"
+      fi
+      info "Configured bounded touchpad gestures in $input_lua (owner ${u}:${g})"
+    fi
   done <<< "$targets"
 }
 
 unconfigure_hypr_j604() {
   local targets
   targets="$(resolve_hook_targets)"
-  local u g h looknfeel tmp_lua
+  local u g h looknfeel input_lua tmp_lua
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
     looknfeel="${h}/.config/hypr/looknfeel.lua"
-    [[ -f "$looknfeel" ]] || continue
-    grep -Fxq -e "$HDR_BEGIN_MARKER" "$looknfeel" || continue
-    tmp_lua="$TMPDIR_WORK/looknfeel.lua.clean"
-    awk -v bmark="$HDR_BEGIN_MARKER" -v emark="$HDR_END_MARKER" '
-      BEGIN { in_block = 0; skip_one_blank = 0 }
-      $0 == bmark { in_block = 1; next }
-      in_block {
-        if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
-        next
-      }
-      {
-        if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
-        skip_one_blank = 0
-        print $0
-      }
-    ' "$looknfeel" > "$tmp_lua"
-    if ! cmp -s "$tmp_lua" "$looknfeel"; then
-      install -m 0644 "$tmp_lua" "$looknfeel"
-      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-        chown "${u}:${g}" "$looknfeel"
+    if [[ -f "$looknfeel" ]] && grep -Fxq -e "$HDR_BEGIN_MARKER" "$looknfeel"; then
+      tmp_lua="$TMPDIR_WORK/looknfeel.lua.clean"
+      awk -v bmark="$HDR_BEGIN_MARKER" -v emark="$HDR_END_MARKER" '
+        BEGIN { in_block = 0; skip_one_blank = 0 }
+        $0 == bmark { in_block = 1; next }
+        in_block {
+          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
+          next
+        }
+        {
+          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
+          skip_one_blank = 0
+          print $0
+        }
+      ' "$looknfeel" > "$tmp_lua"
+      if ! cmp -s "$tmp_lua" "$looknfeel"; then
+        install -m 0644 "$tmp_lua" "$looknfeel"
+        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+          chown "${u}:${g}" "$looknfeel"
+        fi
+        info "Removed J604 HDR block from $looknfeel"
       fi
-      info "Removed J604 HDR block from $looknfeel"
+    fi
+
+    input_lua="${h}/.config/hypr/input.lua"
+    if [[ -f "$input_lua" ]] && grep -Fxq -e "$GESTURES_BEGIN_MARKER" "$input_lua"; then
+      tmp_lua="$TMPDIR_WORK/input.lua.clean"
+      awk -v bmark="$GESTURES_BEGIN_MARKER" -v emark="$GESTURES_END_MARKER" '
+        BEGIN { in_block = 0; skip_one_blank = 0 }
+        $0 == bmark { in_block = 1; next }
+        in_block {
+          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
+          next
+        }
+        {
+          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
+          skip_one_blank = 0
+          print $0
+        }
+      ' "$input_lua" > "$tmp_lua"
+      if ! cmp -s "$tmp_lua" "$input_lua"; then
+        install -m 0644 "$tmp_lua" "$input_lua"
+        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+          chown "${u}:${g}" "$input_lua"
+        fi
+        info "Removed J604 gestures block from $input_lua"
+      fi
     fi
   done <<< "$targets"
 }

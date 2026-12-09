@@ -376,13 +376,28 @@ for cfg in \
   /etc/mkinitcpio.conf.d/95-j604-dwc3.conf \
   /usr/lib/modprobe.d/90-j604-shutdown-display-off.conf \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
-  /usr/lib/udev/rules.d/94-j604-camera-mains.rules; do
+  /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
+  /usr/share/omarchy-j604/hypr/bounded-gestures.lua; do
   if [[ -f "$cfg" ]]; then
     ok "Config present: $cfg"
   else
     fail "Missing config: $cfg"
   fi
 done
+
+input_lua="${REAL_HOME}/.config/hypr/input.lua"
+if [[ -f "$input_lua" ]] && awk '
+  {
+    line = $0
+    sub(/--.*/, "", line)
+    if (index(line, "/usr/share/omarchy-j604/hypr/bounded-gestures.lua") > 0) { found = 1; exit 0 }
+  }
+  END { exit (found ? 0 : 1) }
+' "$input_lua"; then
+  ok "Bounded touchpad gestures hook present: $input_lua"
+else
+  fail "Missing bounded touchpad gestures hook in $input_lua (expected pcall(dofile, \"/usr/share/omarchy-j604/hypr/bounded-gestures.lua\"))"
+fi
 
 hdr "6. Bootloader, LUKS, Touch ID & Display"
 if grep -qs 'root\.key' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
