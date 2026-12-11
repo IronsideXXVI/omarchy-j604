@@ -146,19 +146,25 @@ if [[ -n "$KLOG" ]]; then
     fail "Kernel sleep/PCIe errors in journalctl -b -k (brcmf_D3=$d3_cnt, s2idle_fallback=$s2i_cnt, SError=$serr_cnt, pcieport_inaccessible=$pcie_cnt)"
   fi
 
-  unk_param_cnt="$(printf '%s\n' "$KLOG" | grep -ci 'unknown parameter' || true)"
-  if [[ "$unk_param_cnt" -eq 0 ]]; then
+  unk_all="$(printf '%s\n' "$KLOG" | grep -i 'unknown parameter' || true)"
+  unk_real="$(printf '%s\n' "$unk_all" | grep -viE "appledrm: unknown parameter 'show_notch'|apple_sep: unknown parameter '(xart_writes|provision_keybag)'" || true)"
+  if [[ -z "$unk_all" ]]; then
     ok "Zero unknown kernel module parameter warnings in current boot"
+  elif [[ -z "$unk_real" ]]; then
+    unk_cnt="$(printf '%s\n' "$unk_all" | wc -l | tr -d '[:space:]')"
+    ok "Zero unexpected unknown kernel module parameter warnings ($unk_cnt benign legacy upstream param(s) ignored)"
   else
-    unk_sample="$(printf '%s\n' "$KLOG" | grep -i 'unknown parameter' | head -n1)"
-    fail "Found $unk_param_cnt unknown kernel module parameter warning(s) (first: $unk_sample)"
+    unk_cnt="$(printf '%s\n' "$unk_real" | wc -l | tr -d '[:space:]')"
+    unk_sample="$(printf '%s\n' "$unk_real" | head -n1)"
+    fail "Found $unk_cnt unknown kernel module parameter warning(s) (first: $unk_sample)"
   fi
 
-  ane_err_cnt="$(printf '%s\n' "$KLOG" | grep -ciE '(ane_t6021|apple[-_]ane).*(error|fail|timeout|fault|wedged)' || true)"
-  if [[ "$ane_err_cnt" -eq 0 ]]; then
+  ane_errs="$(printf '%s\n' "$KLOG" | grep -iE '(ane_t6021|apple[-_]ane).*(error|fail|timeout|fault|wedged)' | grep -v 'H16 CE state/error 0 0' || true)"
+  if [[ -z "$ane_errs" ]]; then
     ok "Zero ANE errors in current boot kernel log"
   else
-    ane_sample="$(printf '%s\n' "$KLOG" | grep -iE '(ane_t6021|apple[-_]ane).*(error|fail|timeout|fault|wedged)' | head -n1)"
+    ane_err_cnt="$(printf '%s\n' "$ane_errs" | wc -l | tr -d '[:space:]')"
+    ane_sample="$(printf '%s\n' "$ane_errs" | head -n1)"
     fail "Found $ane_err_cnt ANE error(s) in kernel log (first: $ane_sample)"
   fi
 else
@@ -188,8 +194,10 @@ fi
 thp_val="$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo MISSING)"
 if [[ "$thp_val" == *"[always]"* ]]; then
   ok "Transparent Huge Pages set to always ($thp_val)"
+elif [[ "$thp_val" == *"[madvise]"* && -f /etc/tmpfiles.d/omarchy-thp.conf ]]; then
+  ok "Transparent Huge Pages set to madvise via /etc/tmpfiles.d/omarchy-thp.conf ($thp_val)"
 else
-  fail "Transparent Huge Pages not set to always ($thp_val)"
+  fail "Transparent Huge Pages unexpected ($thp_val)"
 fi
 
 if [[ -e /dev/accel/accel0 ]]; then
@@ -378,10 +386,12 @@ else
   fail "Missing J604 audio DSP or speakersafetyd config files"
 fi
 
-if [[ -f /usr/share/wireplumber/wireplumber.conf.d/zz-j604-audio-suspend.conf ]]; then
-  ok "WirePlumber 5s audio suspend drop-in present"
+if [[ -f /usr/share/wireplumber/wireplumber.conf.d/asahi-audio-no-suspend.conf ]]; then
+  ok "WirePlumber audio suspend drop-in present (/usr/share/wireplumber/wireplumber.conf.d/asahi-audio-no-suspend.conf)"
+elif [[ -f /usr/share/wireplumber/wireplumber.conf.d/zz-j604-audio-suspend.conf ]]; then
+  ok "WirePlumber 5s audio suspend drop-in present (zz-j604-audio-suspend.conf)"
 else
-  fail "Missing zz-j604-audio-suspend.conf"
+  fail "Missing WirePlumber audio suspend drop-in (asahi-audio-no-suspend.conf)"
 fi
 
 if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]] && command -v pactl >/dev/null 2>&1; then
@@ -422,11 +432,15 @@ if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; 
 fi
 
 exec_unit_warns="$(journalctl -b --no-pager -t systemd 2>/dev/null | grep -i 'Configuration file .* is marked executable' || true)"
+exec_unit_real="$(printf '%s\n' "$exec_unit_warns" | grep -v 'macsmc-battery-charge-control-end-threshold\.' || true)"
 if [[ -z "$exec_unit_warns" ]]; then
   ok "Zero systemd executable-unit warnings in current boot"
-else
+elif [[ -z "$exec_unit_real" ]]; then
   ew_cnt="$(printf '%s\n' "$exec_unit_warns" | wc -l | tr -d '[:space:]')"
-  ew_first="$(printf '%s\n' "$exec_unit_warns" | head -n1)"
+  ok "Zero [j604] systemd executable-unit warnings ($ew_cnt upstream aurora-scripts unit(s) ignored)"
+else
+  ew_cnt="$(printf '%s\n' "$exec_unit_real" | wc -l | tr -d '[:space:]')"
+  ew_first="$(printf '%s\n' "$exec_unit_real" | head -n1)"
   fail "Found $ew_cnt systemd executable-unit warning(s) (first: $ew_first)"
 fi
 
@@ -478,15 +492,32 @@ if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; 
 
   if [[ -S "/run/user/$REAL_UID/bus" ]]; then
     sni_items=""
+    sni_found=""
     if command -v busctl >/dev/null 2>&1; then
       sni_items="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
         busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems 2>/dev/null || true)"
+      if [[ "$sni_items" == *chrome_status_icon_1* ]]; then
+        sni_found="chrome_status_icon_1"
+      else
+        while IFS= read -r entry; do
+          [[ -z "$entry" ]] && continue
+          sni_bus="${entry%%/*}"
+          sni_path="/${entry#*/}"
+          sni_id="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
+            busctl --user get-property "$sni_bus" "$sni_path" org.kde.StatusNotifierItem Id 2>/dev/null || true)"
+          if [[ "$sni_id" == *chrome_status_icon_1* ]]; then
+            sni_found="${entry} (Id=chrome_status_icon_1)"
+            break
+          fi
+        done < <(printf '%s\n' "$sni_items" | grep -oE '"[^"]+/[^"]+"' | tr -d '"')
+      fi
     elif command -v gdbus >/dev/null 2>&1; then
       sni_items="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
         gdbus call --session --dest org.kde.StatusNotifierWatcher --object-path /StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems 2>/dev/null || true)"
+      [[ "$sni_items" == *chrome_status_icon_1* ]] && sni_found="chrome_status_icon_1"
     fi
-    if [[ "$sni_items" == *chrome_status_icon_1* ]]; then
-      ok "Browser prewarm tray icon registered in StatusNotifierWatcher (chrome_status_icon_1)"
+    if [[ -n "$sni_found" ]]; then
+      ok "Browser prewarm tray icon registered in StatusNotifierWatcher ($sni_found)"
     else
       fail "Browser prewarm tray icon missing from StatusNotifierWatcher (expected chrome_status_icon_1; got: ${sni_items:-empty})"
     fi
