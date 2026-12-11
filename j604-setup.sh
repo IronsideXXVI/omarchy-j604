@@ -27,7 +27,14 @@ readonly XDR_BEGIN_MARKER="-- BEGIN J604 XDR"
 readonly XDR_END_MARKER="-- END J604 XDR"
 readonly GESTURES_BEGIN_MARKER="-- BEGIN J604 GESTURES"
 readonly GESTURES_END_MARKER="-- END J604 GESTURES"
+readonly KEEP_AWAKE_BEGIN_MARKER="-- BEGIN J604 KEEP-AWAKE-LID"
+readonly KEEP_AWAKE_END_MARKER="-- END J604 KEEP-AWAKE-LID"
+readonly KBD_UNBINDS_BEGIN_MARKER="-- BEGIN J604 KBD UNBINDS"
+readonly KBD_UNBINDS_END_MARKER="-- END J604 KBD UNBINDS"
+readonly CHROME_AVD_BEGIN_MARKER="# BEGIN J604 CHROME AVD"
+readonly CHROME_AVD_END_MARKER="# END J604 CHROME AVD"
 readonly BOUNDED_GESTURES_LUA="/usr/share/omarchy-j604/hypr/bounded-gestures.lua"
+readonly KEEP_AWAKE_LID_LUA="/usr/share/omarchy-j604/hypr/keep-awake-lid.lua"
 
 # Configurable paths (defaults are standard live-system locations)
 PACMAN_CONF="${J604_PACMAN_CONF:-/etc/pacman.conf}"
@@ -518,35 +525,100 @@ remove_pre_refresh_hooks() {
   done <<< "$targets"
 }
 
+# Idempotently replace a marker-delimited block in place, or append it if absent.
+upsert_marked_block() {
+  local target_file="$1" bmark="$2" emark="$3" block_file="$4" owner="$5"
+  local tmp_out="$TMPDIR_WORK/marked.$(basename "$target_file").new"
+
+  if [[ -f "$target_file" && -s "$target_file" ]]; then
+    if grep -Fxq -e "$bmark" "$target_file"; then
+      awk -v bmark="$bmark" -v emark="$emark" -v bfile="$block_file" '
+        BEGIN { in_block = 0; replaced = 0 }
+        $0 == bmark {
+          in_block = 1
+          if (!replaced) {
+            while ((getline bline < bfile) > 0) print bline
+            close(bfile)
+            replaced = 1
+          }
+          next
+        }
+        in_block {
+          if ($0 == emark) in_block = 0
+          next
+        }
+        { print $0 }
+      ' "$target_file" > "$tmp_out"
+    else
+      cat "$target_file" > "$tmp_out"
+      if [[ "$(tail -c 1 "$tmp_out" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
+        printf '\n' >> "$tmp_out"
+      fi
+      printf '\n' >> "$tmp_out"
+      cat "$block_file" >> "$tmp_out"
+    fi
+  else
+    cat "$block_file" > "$tmp_out"
+  fi
+
+  if [[ -f "$target_file" ]] && cmp -s "$tmp_out" "$target_file"; then
+    return 1
+  fi
+  install -m 0644 "$tmp_out" "$target_file"
+  if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+    chown "$owner" "$target_file"
+  fi
+  return 0
+}
+
+remove_marked_block() {
+  local target_file="$1" bmark="$2" emark="$3" owner="$4"
+  [[ -f "$target_file" ]] && grep -Fxq -e "$bmark" "$target_file" || return 1
+  local tmp_out="$TMPDIR_WORK/marked.$(basename "$target_file").clean"
+  awk -v bmark="$bmark" -v emark="$emark" '
+    BEGIN { in_block = 0; skip_one_blank = 0 }
+    $0 == bmark { in_block = 1; next }
+    in_block {
+      if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
+      next
+    }
+    {
+      if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
+      skip_one_blank = 0
+      print $0
+    }
+  ' "$target_file" > "$tmp_out"
+  if ! cmp -s "$tmp_out" "$target_file"; then
+    install -m 0644 "$tmp_out" "$target_file"
+    if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+      chown "$owner" "$target_file"
+    fi
+    return 0
+  fi
+  return 1
+}
+
 configure_hypr_j604() {
-  log "Configuring Hyprland always-on XDR (eDP-1 cm = hdr, 10-bit), fullscreen HDR (cm_auto_hdr = 1), and bounded touchpad gestures"
+  log "Configuring Hyprland eDP-1 XDR/VRR, fullscreen HDR, bounded gestures, keep-awake lid, and dead XF86Kbd unbinds"
   local targets
   targets="$(resolve_hook_targets)"
   if [[ -z "$targets" ]]; then
-    warn "No non-root user home directory detected; skipping Hyprland monitors.lua / looknfeel.lua / input.lua setup."
+    warn "No non-root user home directory detected; skipping Hyprland setup."
     return 0
   fi
 
-  local u g h hypr_dir monitors_lua looknfeel input_lua tmp_lua
+  local u g h hypr_dir monitors_lua looknfeel input_lua bindings_lua block_file
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
     hypr_dir="${h}/.config/hypr"
     monitors_lua="${hypr_dir}/monitors.lua"
     looknfeel="${hypr_dir}/looknfeel.lua"
     input_lua="${hypr_dir}/input.lua"
+    bindings_lua="${hypr_dir}/bindings.lua"
+    ensure_user_dir "$hypr_dir" "${u}:${g}"
 
-    if [[ -f "$monitors_lua" ]] && grep -Fxq -e "$XDR_BEGIN_MARKER" "$monitors_lua"; then
-      info "$monitors_lua already contains J604 XDR block (untouched)"
-    elif [[ -f "$monitors_lua" ]] && awk '
-      {
-        line = $0
-        sub(/--.*/, "", line)
-        if (line ~ /eDP-1/ && line ~ /cm[[:space:]]*=[[:space:]]*["'\'']hdr["'\'']/) { found = 1; exit 0 }
-      }
-      END { exit (found ? 0 : 1) }
-    ' "$monitors_lua"; then
-      info "$monitors_lua already configures eDP-1 always-on XDR (untouched)"
-    elif [[ -f "$monitors_lua" ]] && awk '
+    # 1. monitors.lua: scope XDR strictly to rule.output == "eDP-1" (never output == "") + misc.vrr = 2
+    if [[ -f "$monitors_lua" ]] && ! grep -Fxq -e "$XDR_BEGIN_MARKER" "$monitors_lua" && awk '
       {
         line = $0
         sub(/--.*/, "", line)
@@ -554,33 +626,37 @@ configure_hypr_j604() {
       }
       END { exit (found ? 0 : 1) }
     ' "$monitors_lua"; then
-      warn "$monitors_lua already configures eDP-1 color management (untouched; set bitdepth = 10, cm = \"hdr\" for always-on XDR)"
+      info "$monitors_lua already has custom eDP-1 color management (untouched)"
     else
-      ensure_user_dir "$hypr_dir" "${u}:${g}"
-      tmp_lua="$TMPDIR_WORK/monitors.lua.new"
-      : > "$tmp_lua"
-      if [[ -f "$monitors_lua" && -s "$monitors_lua" ]]; then
-        cat "$monitors_lua" > "$tmp_lua"
-        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
-          printf '\n' >> "$tmp_lua"
-        fi
-        printf '\n' >> "$tmp_lua"
-      fi
-      cat >> "$tmp_lua" <<EOF
+      block_file="$TMPDIR_WORK/block.monitors.lua"
+      cat > "$block_file" <<EOF
 ${XDR_BEGIN_MARKER}
--- Always-on 10-bit XDR (PQ HDR with dynamic EDR headroom) on the built-in panel.
+-- Always-on 10-bit XDR (PQ HDR with dynamic EDR headroom) scoped strictly to
+-- the built-in eDP-1 panel so external displays keep their own color rules.
 -- Aquamarine + Hyprland auto-default sdr_min_luminance=0.005 and sdr_max_luminance=100
 -- from Apple DCP PQ_REFERENCE_LUMINANCE.
+do
+  local prev_monitor = hl.monitor
+  hl.monitor = function(rule)
+    if type(rule) == "table" and rule.output == "eDP-1" then
+      if rule.bitdepth == nil then rule.bitdepth = 10 end
+      if rule.cm == nil then rule.cm = "hdr" end
+    end
+    return prev_monitor(rule)
+  end
+end
 hl.monitor({ output = "eDP-1", bitdepth = 10, cm = "hdr" })
+hl.config({ misc = { vrr = 2 } })
 ${XDR_END_MARKER}
 EOF
-      install -m 0644 "$tmp_lua" "$monitors_lua"
-      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-        chown "${u}:${g}" "$monitors_lua"
+      if upsert_marked_block "$monitors_lua" "$XDR_BEGIN_MARKER" "$XDR_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Configured eDP-1-scoped 10-bit XDR and misc:vrr = 2 in $monitors_lua (owner ${u}:${g})"
+      else
+        info "$monitors_lua already has current J604 XDR/VRR block (untouched)"
       fi
-      info "Configured always-on 10-bit XDR (eDP-1 cm = hdr) in $monitors_lua (owner ${u}:${g})"
     fi
 
+    # 2. looknfeel.lua: fullscreen auto-HDR
     if [[ -f "$looknfeel" ]] && awk '
       {
         line = $0
@@ -591,18 +667,8 @@ EOF
     ' "$looknfeel"; then
       info "$looknfeel already configures cm_auto_hdr (untouched)"
     else
-      ensure_user_dir "$hypr_dir" "${u}:${g}"
-      tmp_lua="$TMPDIR_WORK/looknfeel.lua.new"
-      : > "$tmp_lua"
-      if [[ -f "$looknfeel" && -s "$looknfeel" ]]; then
-        cat "$looknfeel" > "$tmp_lua"
-        # Ensure existing content ends with a newline and blank separator line
-        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
-          printf '\n' >> "$tmp_lua"
-        fi
-        printf '\n' >> "$tmp_lua"
-      fi
-      cat >> "$tmp_lua" <<EOF
+      block_file="$TMPDIR_WORK/block.looknfeel.lua"
+      cat > "$block_file" <<EOF
 ${HDR_BEGIN_MARKER}
 -- Enable automatic fullscreen HDR on the J604 always-XDR panel.
 hl.config({
@@ -612,13 +678,12 @@ hl.config({
 })
 ${HDR_END_MARKER}
 EOF
-      install -m 0644 "$tmp_lua" "$looknfeel"
-      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-        chown "${u}:${g}" "$looknfeel"
+      if upsert_marked_block "$looknfeel" "$HDR_BEGIN_MARKER" "$HDR_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Configured fullscreen HDR (cm_auto_hdr = 1) in $looknfeel (owner ${u}:${g})"
       fi
-      info "Configured fullscreen HDR (cm_auto_hdr = 1) in $looknfeel (owner ${u}:${g})"
     fi
 
+    # 3. input.lua: bounded touchpad gestures
     if [[ -f "$input_lua" ]] && awk -v path="$BOUNDED_GESTURES_LUA" '
       {
         line = $0
@@ -629,27 +694,176 @@ EOF
     ' "$input_lua"; then
       info "$input_lua already loads $BOUNDED_GESTURES_LUA (untouched)"
     else
-      ensure_user_dir "$hypr_dir" "${u}:${g}"
-      tmp_lua="$TMPDIR_WORK/input.lua.new"
-      : > "$tmp_lua"
-      if [[ -f "$input_lua" && -s "$input_lua" ]]; then
-        cat "$input_lua" > "$tmp_lua"
-        if [[ "$(tail -c 1 "$tmp_lua" | wc -l | tr -d '[:space:]')" -eq 0 ]]; then
-          printf '\n' >> "$tmp_lua"
-        fi
-        printf '\n' >> "$tmp_lua"
-      fi
-      cat >> "$tmp_lua" <<EOF
+      block_file="$TMPDIR_WORK/block.gestures.lua"
+      cat > "$block_file" <<EOF
 ${GESTURES_BEGIN_MARKER}
 -- Bounded per-monitor 3-finger and 4-finger touchpad gestures.
 pcall(dofile, "${BOUNDED_GESTURES_LUA}")
 ${GESTURES_END_MARKER}
 EOF
-      install -m 0644 "$tmp_lua" "$input_lua"
-      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-        chown "${u}:${g}" "$input_lua"
+      if upsert_marked_block "$input_lua" "$GESTURES_BEGIN_MARKER" "$GESTURES_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Configured bounded touchpad gestures in $input_lua (owner ${u}:${g})"
       fi
-      info "Configured bounded touchpad gestures in $input_lua (owner ${u}:${g})"
+    fi
+
+    # 4. bindings.lua: keep-awake-lid.lua
+    if [[ -f "$bindings_lua" ]] && ! grep -Fxq -e "$KEEP_AWAKE_BEGIN_MARKER" "$bindings_lua" && awk -v path="$KEEP_AWAKE_LID_LUA" '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (index(line, path) > 0) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$bindings_lua"; then
+      info "$bindings_lua already loads $KEEP_AWAKE_LID_LUA (untouched)"
+    else
+      block_file="$TMPDIR_WORK/block.keep-awake-lid.lua"
+      cat > "$block_file" <<EOF
+${KEEP_AWAKE_BEGIN_MARKER}
+-- Rebind Lid Switch and Apple SMC power/lid events for stay-awake lid handling.
+pcall(dofile, "${KEEP_AWAKE_LID_LUA}")
+${KEEP_AWAKE_END_MARKER}
+EOF
+      if upsert_marked_block "$bindings_lua" "$KEEP_AWAKE_BEGIN_MARKER" "$KEEP_AWAKE_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Wired keep-awake-lid.lua in $bindings_lua (owner ${u}:${g})"
+      else
+        info "$bindings_lua already has current J604 keep-awake-lid block (untouched)"
+      fi
+    fi
+
+    # 5. bindings.lua: unbind dead XF86Kbd* keys that MacBooks lack
+    if [[ -f "$bindings_lua" ]] && ! grep -Fxq -e "$KBD_UNBINDS_BEGIN_MARKER" "$bindings_lua" && awk '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (line ~ /XF86KbdBrightnessUp/) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$bindings_lua"; then
+      info "$bindings_lua already handles XF86Kbd* unbinds (untouched)"
+    else
+      block_file="$TMPDIR_WORK/block.kbd-unbinds.lua"
+      cat > "$block_file" <<EOF
+${KBD_UNBINDS_BEGIN_MARKER}
+-- MacBooks lack dedicated XF86Kbd* keys (Ctrl+F1/F2 control keyboard backlight).
+hl.unbind("XF86KbdBrightnessUp")
+hl.unbind("XF86KbdBrightnessDown")
+hl.unbind("XF86KbdLightOnOff")
+${KBD_UNBINDS_END_MARKER}
+EOF
+      if upsert_marked_block "$bindings_lua" "$KBD_UNBINDS_BEGIN_MARKER" "$KBD_UNBINDS_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Configured dead XF86Kbd* unbinds in $bindings_lua (owner ${u}:${g})"
+      else
+        info "$bindings_lua already has current J604 XF86Kbd* unbinds (untouched)"
+      fi
+    fi
+  done <<< "$targets"
+}
+
+configure_chrome_j604() {
+  log "Configuring Chrome safe 8-bit AVD flags (~/.config/chrome-flags.conf)"
+  local targets
+  targets="$(resolve_hook_targets)"
+  if [[ -z "$targets" ]]; then
+    warn "No non-root user home directory detected; skipping Chrome flags setup."
+    return 0
+  fi
+
+  local u g h cfg_dir flags_file tmp_flags
+  while IFS=: read -r u g h; do
+    [[ -n "$h" ]] || continue
+    cfg_dir="${h}/.config"
+    flags_file="${cfg_dir}/chrome-flags.conf"
+    ensure_user_dir "$cfg_dir" "${u}:${g}"
+    tmp_flags="$TMPDIR_WORK/chrome-flags.conf.new"
+
+    if [[ -f "$flags_file" && -s "$flags_file" ]]; then
+      # Preserve existing user/Omarchy flags while ensuring safe 8-bit AVD:
+      # - Keep AcceleratedVideoDecodeLinuxGL enabled
+      # - Disable AcceleratedVideoDecodeLinuxZeroCopyGL (avoids green zero-copy frames)
+      # - Remove blanket AcceleratedVideoDecoder disable so 8-bit hardware decode works
+      awk -v bmark="$CHROME_AVD_BEGIN_MARKER" -v emark="$CHROME_AVD_END_MARKER" '
+        function filter_list(val, drop_a, drop_b,    n, arr, i, out) {
+          n = split(val, arr, ",")
+          out = ""
+          for (i = 1; i <= n; i++) {
+            if (arr[i] == "" || arr[i] == drop_a || arr[i] == drop_b) continue
+            out = (out == "" ? arr[i] : out "," arr[i])
+          }
+          return out
+        }
+        function has_item(val, item,    n, arr, i) {
+          n = split(val, arr, ",")
+          for (i = 1; i <= n; i++) if (arr[i] == item) return 1
+          return 0
+        }
+        BEGIN { in_block = 0; seen_enable = 0; seen_disable = 0; non_block = 0 }
+        $0 == bmark { in_block = 1; next }
+        in_block {
+          if ($0 == emark) in_block = 0
+          next
+        }
+        /^--enable-features=/ {
+          val = substr($0, 19)
+          val = filter_list(val, "AcceleratedVideoDecodeLinuxZeroCopyGL", "")
+          if (!has_item(val, "AcceleratedVideoDecodeLinuxGL")) {
+            val = (val == "" ? "AcceleratedVideoDecodeLinuxGL" : val ",AcceleratedVideoDecodeLinuxGL")
+          }
+          print "--enable-features=" val
+          seen_enable = 1
+          non_block++
+          next
+        }
+        /^--disable-features=/ {
+          val = substr($0, 20)
+          val = filter_list(val, "AcceleratedVideoDecoder", "")
+          if (!has_item(val, "AcceleratedVideoDecodeLinuxZeroCopyGL")) {
+            val = (val == "" ? "AcceleratedVideoDecodeLinuxZeroCopyGL" : val ",AcceleratedVideoDecodeLinuxZeroCopyGL")
+          }
+          print "--disable-features=" val
+          seen_disable = 1
+          non_block++
+          next
+        }
+        {
+          if ($0 != "") non_block++
+          print $0
+        }
+        END {
+          if (non_block == 0) {
+            print bmark
+            print "--ozone-platform=wayland"
+            print "--ozone-platform-hint=wayland"
+            print "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoEncoder"
+            print "--disable-features=AcceleratedVideoDecodeLinuxZeroCopyGL"
+            print emark
+          } else if (!seen_enable || !seen_disable) {
+            print bmark
+            if (!seen_enable)  print "--enable-features=AcceleratedVideoDecodeLinuxGL"
+            if (!seen_disable) print "--disable-features=AcceleratedVideoDecodeLinuxZeroCopyGL"
+            print emark
+          }
+        }
+      ' "$flags_file" > "$tmp_flags"
+    else
+      cat > "$tmp_flags" <<EOF
+${CHROME_AVD_BEGIN_MARKER}
+--ozone-platform=wayland
+--ozone-platform-hint=wayland
+--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoEncoder
+--disable-features=AcceleratedVideoDecodeLinuxZeroCopyGL
+${CHROME_AVD_END_MARKER}
+EOF
+    fi
+
+    if [[ -f "$flags_file" ]] && cmp -s "$tmp_flags" "$flags_file"; then
+      info "$flags_file already has safe 8-bit AVD flags (untouched)"
+    else
+      install -m 0644 "$tmp_flags" "$flags_file"
+      if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
+        chown "${u}:${g}" "$flags_file"
+      fi
+      info "Configured Chrome safe 8-bit AVD flags in $flags_file (owner ${u}:${g})"
     fi
   done <<< "$targets"
 }
@@ -657,82 +871,35 @@ EOF
 unconfigure_hypr_j604() {
   local targets
   targets="$(resolve_hook_targets)"
-  local u g h monitors_lua looknfeel input_lua tmp_lua
+  local u g h monitors_lua looknfeel input_lua bindings_lua flags_file
   while IFS=: read -r u g h; do
     [[ -n "$h" ]] || continue
     monitors_lua="${h}/.config/hypr/monitors.lua"
-    if [[ -f "$monitors_lua" ]] && grep -Fxq -e "$XDR_BEGIN_MARKER" "$monitors_lua"; then
-      tmp_lua="$TMPDIR_WORK/monitors.lua.clean"
-      awk -v bmark="$XDR_BEGIN_MARKER" -v emark="$XDR_END_MARKER" '
-        BEGIN { in_block = 0; skip_one_blank = 0 }
-        $0 == bmark { in_block = 1; next }
-        in_block {
-          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
-          next
-        }
-        {
-          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
-          skip_one_blank = 0
-          print $0
-        }
-      ' "$monitors_lua" > "$tmp_lua"
-      if ! cmp -s "$tmp_lua" "$monitors_lua"; then
-        install -m 0644 "$tmp_lua" "$monitors_lua"
-        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-          chown "${u}:${g}" "$monitors_lua"
-        fi
-        info "Removed J604 XDR block from $monitors_lua"
-      fi
+    if remove_marked_block "$monitors_lua" "$XDR_BEGIN_MARKER" "$XDR_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 XDR block from $monitors_lua"
     fi
 
     looknfeel="${h}/.config/hypr/looknfeel.lua"
-    if [[ -f "$looknfeel" ]] && grep -Fxq -e "$HDR_BEGIN_MARKER" "$looknfeel"; then
-      tmp_lua="$TMPDIR_WORK/looknfeel.lua.clean"
-      awk -v bmark="$HDR_BEGIN_MARKER" -v emark="$HDR_END_MARKER" '
-        BEGIN { in_block = 0; skip_one_blank = 0 }
-        $0 == bmark { in_block = 1; next }
-        in_block {
-          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
-          next
-        }
-        {
-          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
-          skip_one_blank = 0
-          print $0
-        }
-      ' "$looknfeel" > "$tmp_lua"
-      if ! cmp -s "$tmp_lua" "$looknfeel"; then
-        install -m 0644 "$tmp_lua" "$looknfeel"
-        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-          chown "${u}:${g}" "$looknfeel"
-        fi
-        info "Removed J604 HDR block from $looknfeel"
-      fi
+    if remove_marked_block "$looknfeel" "$HDR_BEGIN_MARKER" "$HDR_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 HDR block from $looknfeel"
     fi
 
     input_lua="${h}/.config/hypr/input.lua"
-    if [[ -f "$input_lua" ]] && grep -Fxq -e "$GESTURES_BEGIN_MARKER" "$input_lua"; then
-      tmp_lua="$TMPDIR_WORK/input.lua.clean"
-      awk -v bmark="$GESTURES_BEGIN_MARKER" -v emark="$GESTURES_END_MARKER" '
-        BEGIN { in_block = 0; skip_one_blank = 0 }
-        $0 == bmark { in_block = 1; next }
-        in_block {
-          if ($0 == emark) { in_block = 0; skip_one_blank = 1 }
-          next
-        }
-        {
-          if (skip_one_blank && $0 == "") { skip_one_blank = 0; next }
-          skip_one_blank = 0
-          print $0
-        }
-      ' "$input_lua" > "$tmp_lua"
-      if ! cmp -s "$tmp_lua" "$input_lua"; then
-        install -m 0644 "$tmp_lua" "$input_lua"
-        if [[ "${J604_SKIP_CHOWN:-0}" != "1" ]]; then
-          chown "${u}:${g}" "$input_lua"
-        fi
-        info "Removed J604 gestures block from $input_lua"
-      fi
+    if remove_marked_block "$input_lua" "$GESTURES_BEGIN_MARKER" "$GESTURES_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 gestures block from $input_lua"
+    fi
+
+    bindings_lua="${h}/.config/hypr/bindings.lua"
+    if remove_marked_block "$bindings_lua" "$KEEP_AWAKE_BEGIN_MARKER" "$KEEP_AWAKE_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 keep-awake-lid block from $bindings_lua"
+    fi
+    if remove_marked_block "$bindings_lua" "$KBD_UNBINDS_BEGIN_MARKER" "$KBD_UNBINDS_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 XF86Kbd* unbinds block from $bindings_lua"
+    fi
+
+    flags_file="${h}/.config/chrome-flags.conf"
+    if remove_marked_block "$flags_file" "$CHROME_AVD_BEGIN_MARKER" "$CHROME_AVD_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 Chrome AVD block from $flags_file"
     fi
   done <<< "$targets"
 }
@@ -1345,6 +1512,7 @@ main() {
   install_pre_refresh_hook
   install_j604_packages
   configure_hypr_j604
+  configure_chrome_j604
   verify_vendor_firmware
   enable_luks_discards
   rebuild_initramfs_uki

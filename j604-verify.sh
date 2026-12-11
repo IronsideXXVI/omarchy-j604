@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # J604 (MacBook Pro 14", M4 / T8132) live installation & carry audit.
 # Read-only: checks every carried package, firmware blob, kernel parameter,
-# service, audio/camera/GPU/AVD/ANE subsystem, and update-safety hook.
+# service, audio/camera/GPU/AVD/ProRes/ANE/display/sleep subsystem, and
+# update-safety hook.
 
 set -u
 
@@ -18,6 +19,7 @@ hdr()  { printf '\n=== %s ===\n' "$*"; }
 # Resolve real user home even under sudo
 REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6 || echo "$HOME")"
+REAL_UID="$(id -u "$REAL_USER" 2>/dev/null || true)"
 
 run_as_user() {
   if [[ "$(id -un 2>/dev/null || true)" == "$REAL_USER" ]]; then
@@ -59,7 +61,10 @@ extract_mon_field() {
   '
 }
 
-hdr "1. Hardware & Kernel"
+# Capture current-boot kernel log once for log-based invariant checks
+KLOG="$(journalctl -b -k --no-pager 2>/dev/null || dmesg 2>/dev/null || true)"
+
+hdr "1. Hardware, Kernel, Sleep & Power"
 compat="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
 if [[ "$compat" == *apple,j604* ]]; then
   ok "Hardware compatible: apple,j604"
@@ -130,10 +135,90 @@ else
   fail "Deep sleep not default: $mem_sleep"
 fi
 
+if [[ -n "$KLOG" ]]; then
+  d3_cnt="$(printf '%s\n' "$KLOG" | grep -ci 'brcmf_pcie_pm_enter_D3' || true)"
+  s2i_cnt="$(printf '%s\n' "$KLOG" | grep -ciE 'falling back to s2idle|s2idle fallback|PM: suspend entry \(s2idle\)' || true)"
+  serr_cnt="$(printf '%s\n' "$KLOG" | grep -ciE '\bSError\b' || true)"
+  pcie_cnt="$(printf '%s\n' "$KLOG" | grep -ciE 'pcieport.*inaccessible|not accessible after resume|PCIe.*inaccessible' || true)"
+  if [[ "$d3_cnt" -eq 0 && "$s2i_cnt" -eq 0 && "$serr_cnt" -eq 0 && "$pcie_cnt" -eq 0 ]]; then
+    ok "Kernel sleep/PCIe log clean (0 brcmf D3 timeouts, 0 s2idle fallbacks, 0 SError, 0 pcieport inaccessible)"
+  else
+    fail "Kernel sleep/PCIe errors in journalctl -b -k (brcmf_D3=$d3_cnt, s2idle_fallback=$s2i_cnt, SError=$serr_cnt, pcieport_inaccessible=$pcie_cnt)"
+  fi
+
+  unk_param_cnt="$(printf '%s\n' "$KLOG" | grep -ci 'unknown parameter' || true)"
+  if [[ "$unk_param_cnt" -eq 0 ]]; then
+    ok "Zero unknown kernel module parameter warnings in current boot"
+  else
+    unk_sample="$(printf '%s\n' "$KLOG" | grep -i 'unknown parameter' | head -n1)"
+    fail "Found $unk_param_cnt unknown kernel module parameter warning(s) (first: $unk_sample)"
+  fi
+
+  ane_err_cnt="$(printf '%s\n' "$KLOG" | grep -ciE '(ane_t6021|apple[-_]ane).*(error|fail|timeout|fault|wedged)' || true)"
+  if [[ "$ane_err_cnt" -eq 0 ]]; then
+    ok "Zero ANE errors in current boot kernel log"
+  else
+    ane_sample="$(printf '%s\n' "$KLOG" | grep -iE '(ane_t6021|apple[-_]ane).*(error|fail|timeout|fault|wedged)' | head -n1)"
+    fail "Found $ane_err_cnt ANE error(s) in kernel log (first: $ane_sample)"
+  fi
+else
+  warn "Unable to read kernel log (journalctl -b -k / dmesg empty); skipping boot log error checks"
+fi
+
+radio_link_dir="/sys/bus/pci/devices/0000:01:00.0/link"
+if [[ -d "$radio_link_dir" ]]; then
+  radio_bad=()
+  radio_vals=()
+  for attr in clkpm l1_aspm l1_1_aspm l1_2_aspm; do
+    val="$(tr -d '[:space:]' < "$radio_link_dir/$attr" 2>/dev/null || echo MISSING)"
+    radio_vals+=("${attr}=${val}")
+    if [[ "$val" != "1" ]]; then
+      radio_bad+=("${attr}=${val}")
+    fi
+  done
+  if [[ ${#radio_bad[@]} -eq 0 ]]; then
+    ok "Radio PCIe ASPM + Clock PM enabled on 0000:01:00.0 (${radio_vals[*]})"
+  else
+    fail "Radio PCIe ASPM/Clock PM incomplete on 0000:01:00.0 (${radio_vals[*]}; expected all 1)"
+  fi
+else
+  fail "Radio PCIe link sysfs directory missing: $radio_link_dir"
+fi
+
+thp_val="$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo MISSING)"
+if [[ "$thp_val" == *"[always]"* ]]; then
+  ok "Transparent Huge Pages set to always ($thp_val)"
+else
+  fail "Transparent Huge Pages not set to always ($thp_val)"
+fi
+
 if [[ -e /dev/accel/accel0 ]]; then
   ok "ANE accelerator node present: /dev/accel/accel0"
 else
   fail "ANE accelerator node missing: /dev/accel/accel0"
+fi
+
+g16_poll_cls="$(ps -eo cls=,comm= 2>/dev/null | awk '$2 == "aurora-g16-poll" {print $1; exit}' || true)"
+if [[ "$g16_poll_cls" == "FF" ]]; then
+  ok "aurora-g16-poll running under SCHED_FIFO (cls=$g16_poll_cls)"
+else
+  fail "aurora-g16-poll scheduling class is ${g16_poll_cls:-missing} (expected FF / SCHED_FIFO)"
+fi
+
+for gparam in g16_rt_poll g16_s2idle; do
+  gp_path="/sys/module/aurora/parameters/$gparam"
+  gp_val="$(tr -d '[:space:]' < "$gp_path" 2>/dev/null || echo MISSING)"
+  if [[ "$gp_val" == "1" || "$gp_val" == "Y" ]]; then
+    ok "Aurora GPU parameter $gparam = $gp_val"
+  else
+    fail "Aurora GPU parameter $gparam = $gp_val (expected 1)"
+  fi
+done
+
+if [[ ! -e /sys/module/aurora/parameters/idle_replay_boost_drop ]]; then
+  ok "Legacy aurora.idle_replay_boost_drop parameter absent"
+else
+  fail "Unexpected legacy parameter present: /sys/module/aurora/parameters/idle_replay_boost_drop"
 fi
 
 hdr "2. [j604] Repo & All Carried Packages"
@@ -179,7 +264,7 @@ else
   for m in "${mismatch_j604[@]}"; do fail "Version mismatch vs [j604]: $m"; done
 fi
 
-hdr "3. Camera Firmware (ISP Sensor Tuning + ANE MLVNR)"
+hdr "3. Camera Stack (ISP Firmware, ANE MLVNR, j604-camerad & Hinge)"
 have_setfile=0
 for p in /lib/firmware/vendor/apple/isp_2224_01XX.dat /lib/firmware/apple/isp_2224_01XX.dat; do
   if [[ -f "$p" ]]; then
@@ -206,7 +291,7 @@ if [[ "$have_afpp" -eq 0 ]]; then
   fail "MISSING apple/ispane-j604.afpp (ANE MLVNR neural denoiser disabled)"
 fi
 
-isp_dmesg="$(dmesg 2>/dev/null | grep -i "apple-isp" || true)"
+isp_dmesg="$(printf '%s\n' "$KLOG" | grep -i "apple-isp" || true)"
 if [[ "$isp_dmesg" == *"streaming without sensor tuning"* ]]; then
   fail "dmesg reports: streaming without sensor tuning"
 fi
@@ -214,11 +299,77 @@ if [[ "$isp_dmesg" == *"no ANE endpoint, no MLVNR"* ]]; then
   fail "dmesg reports: no ANE endpoint, no MLVNR"
 fi
 
-hdr "4. Video Decode (AVD), GPU & Audio Carries"
+camd_state="$(systemctl is-active j604-camerad.service 2>/dev/null || true)"
+if [[ "$camd_state" == "active" ]]; then
+  ok "Service active: j604-camerad.service"
+else
+  fail "Service NOT active: j604-camerad.service (state=${camd_state:-unknown})"
+fi
+
+check_vcam_fmt() {
+  local dev="$1" exp_wh="$2" label="$3"
+  if [[ ! -c "$dev" ]]; then
+    fail "Virtual camera device missing: $dev ($label)"
+    return
+  fi
+  if command -v v4l2-ctl >/dev/null 2>&1; then
+    local fmt wh cs
+    fmt="$(v4l2-ctl -d "$dev" --get-fmt-video 2>/dev/null || true)"
+    wh="$(printf '%s\n' "$fmt" | awk -F: '/Width\/Height/{gsub(/[[:space:]]/,"",$2); print $2; exit}')"
+    cs="$(printf '%s\n' "$fmt" | awk -F: '/Colorspace/{sub(/^[[:space:]]+/,"",$2); print $2; exit}')"
+    if [[ "$wh" == "$exp_wh" && "$cs" =~ Rec\.[[:space:]]*709 ]]; then
+      ok "$label ($dev): ${wh} ${cs}"
+    else
+      fail "$label ($dev) format mismatch (got ${wh:-unknown} / ${cs:-unknown}; expected ${exp_wh} Rec. 709)"
+    fi
+  else
+    warn "v4l2-ctl not installed; $dev exists but cannot verify ${exp_wh} Rec. 709 format"
+  fi
+}
+
+check_vcam_fmt /dev/video20 "1920/1080" "MacBook Pro Camera"
+check_vcam_fmt /dev/video21 "1920/1440" "Desk View Camera"
+
+hinge_found=0
+for iio in /sys/bus/iio/devices/iio:device*; do
+  [[ -r "$iio/name" ]] || continue
+  if [[ "$(tr -d '[:space:]' < "$iio/name" 2>/dev/null || true)" == "aop-sensors-las" ]]; then
+    hinge_found=1
+    hinge_file=""
+    for hf in "$iio"/in_angl_raw "$iio"/in_angl*; do
+      if [[ -r "$hf" ]]; then
+        hinge_file="$hf"
+        break
+      fi
+    done
+    if [[ -n "$hinge_file" ]]; then
+      hinge_val="$(tr -d '[:space:]' < "$hinge_file" 2>/dev/null || true)"
+      if [[ "$hinge_val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+        ok "Lid angle sensor (aop-sensors-las) readable: $hinge_file = $hinge_val"
+      else
+        fail "Lid angle sensor (aop-sensors-las) returned non-numeric value: ${hinge_val:-empty} ($hinge_file)"
+      fi
+    else
+      fail "Lid angle sensor (aop-sensors-las) found at $iio but no readable in_angl* attribute"
+    fi
+    break
+  fi
+done
+if [[ "$hinge_found" -eq 0 ]]; then
+  fail "Lid angle sensor (aop-sensors-las) IIO device missing"
+fi
+
+hdr "4. Video Decode (AVD), ProRes, GPU & Audio Carries"
 if [[ -f /usr/lib/firmware/apple/avd-fw-v5-t0.bin ]]; then
   ok "AVD v5 firmware present: /usr/lib/firmware/apple/avd-fw-v5-t0.bin"
 else
   fail "Missing /usr/lib/firmware/apple/avd-fw-v5-t0.bin"
+fi
+
+if [[ -c /dev/video10 && -c /dev/video11 ]]; then
+  ok "ProRes V4L2 nodes present: /dev/video10 and /dev/video11"
+else
+  fail "ProRes V4L2 nodes missing (video10=$([[ -c /dev/video10 ]] && echo ok || echo missing), video11=$([[ -c /dev/video11 ]] && echo ok || echo missing))"
 fi
 
 if [[ -f /usr/share/asahi-audio/j604/graph.json && -f /usr/share/asahi-audio/j604/mic.json && -f /usr/share/speakersafetyd/apple/j604.conf ]]; then
@@ -233,30 +384,52 @@ else
   fail "Missing zz-j604-audio-suspend.conf"
 fi
 
-if [[ -n "${REAL_USER:-}" ]]; then
-  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
-  if [[ -n "$uid" && -d "/run/user/$uid" ]] && command -v pactl >/dev/null 2>&1; then
-    pw_sources="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl list short sources 2>/dev/null || true)"
-    pw_def_src="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl get-default-source 2>/dev/null || true)"
-    if printf '%s\n' "$pw_sources" | awk '{print $2}' | grep -Fxq 'effect_output.j604-mic' &&
-       [[ "$pw_def_src" == "omarchy_asahi_mic" ]]; then
-      dsp_vol_line="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" pactl get-source-volume effect_output.j604-mic 2>/dev/null | head -n1 || true)"
-      dsp_raw="$(printf '%s\n' "$dsp_vol_line" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {print $i; exit}}')"
-      if [[ -n "$dsp_raw" ]]; then
-        dsp_vol="$(awk -v v="$dsp_raw" 'BEGIN {printf "%.2f", v / 65536.0}')"
-        if awk -v v="$dsp_raw" 'BEGIN {exit !(v / 65536.0 >= 0.99)}'; then
-          ok "Hidden DSP mic (effect_output.j604-mic) at unity volume ($dsp_vol)"
-        else
-          warn "Hidden DSP mic (effect_output.j604-mic) volume below unity ($dsp_vol < 0.99; expected 1.00)"
-        fi
+if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]] && command -v pactl >/dev/null 2>&1; then
+  pw_sources="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" pactl list short sources 2>/dev/null || true)"
+  pw_def_src="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" pactl get-default-source 2>/dev/null || true)"
+  if printf '%s\n' "$pw_sources" | awk '{print $2}' | grep -Fxq 'effect_output.j604-mic' &&
+     [[ "$pw_def_src" == "omarchy_asahi_mic" ]]; then
+    dsp_vol_line="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" pactl get-source-volume effect_output.j604-mic 2>/dev/null | head -n1 || true)"
+    dsp_raw="$(printf '%s\n' "$dsp_vol_line" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/ && $(i+1) == "/") {print $i; exit}}')"
+    if [[ -n "$dsp_raw" ]]; then
+      dsp_vol="$(awk -v v="$dsp_raw" 'BEGIN {printf "%.2f", v / 65536.0}')"
+      if awk -v v="$dsp_raw" 'BEGIN {exit !(v / 65536.0 >= 0.99)}'; then
+        ok "Hidden DSP mic (effect_output.j604-mic) at unity volume ($dsp_vol)"
       else
-        warn "Could not parse volume for effect_output.j604-mic (${dsp_vol_line:-empty})"
+        warn "Hidden DSP mic (effect_output.j604-mic) volume below unity ($dsp_vol < 0.99; expected 1.00)"
       fi
+    else
+      warn "Could not parse volume for effect_output.j604-mic (${dsp_vol_line:-empty})"
     fi
   fi
 fi
 
-hdr "5. System Services, Sysctls & Config Drop-ins"
+hdr "5. System Services, Keep-Awake Lid, Tray, Sysctls & Drop-ins"
+sys_failed="$(systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF{print $1}' || true)"
+if [[ -z "$sys_failed" ]]; then
+  ok "Zero failed systemd system units"
+else
+  fail "Failed systemd system unit(s): $(printf '%s' "$sys_failed" | tr '\n' ' ')"
+fi
+
+if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; then
+  usr_failed="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" systemctl --user --failed --no-legend --plain 2>/dev/null | awk 'NF{print $1}' || true)"
+  if [[ -z "$usr_failed" ]]; then
+    ok "Zero failed systemd user units ($REAL_USER)"
+  else
+    fail "Failed systemd user unit(s) ($REAL_USER): $(printf '%s' "$usr_failed" | tr '\n' ' ')"
+  fi
+fi
+
+exec_unit_warns="$(journalctl -b --no-pager -t systemd 2>/dev/null | grep -i 'Configuration file .* is marked executable' || true)"
+if [[ -z "$exec_unit_warns" ]]; then
+  ok "Zero systemd executable-unit warnings in current boot"
+else
+  ew_cnt="$(printf '%s\n' "$exec_unit_warns" | wc -l | tr -d '[:space:]')"
+  ew_first="$(printf '%s\n' "$exec_unit_warns" | head -n1)"
+  fail "Found $ew_cnt systemd executable-unit warning(s) (first: $ew_first)"
+fi
+
 for svc in speakersafetyd.service power-profiles-daemon.service omarchy-mac-truetone.service omarchy-mac-btrfs-discard.service omarchy-mac-powerprofiles-floor.service; do
   state="$(systemctl is-active "$svc" 2>/dev/null || true)"
   if [[ "$state" == "active" ]]; then
@@ -274,17 +447,51 @@ for svc in speakersafetyd.service power-profiles-daemon.service omarchy-mac-true
   fi
 done
 
-if [[ -n "${REAL_USER:-}" ]]; then
-  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
-  if [[ -n "$uid" && -d "/run/user/$uid" ]]; then
-    for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service omarchy-kbd-backlight-idle.service; do
-      ustate="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$usvc" 2>/dev/null || true)"
-      if [[ "$ustate" == "active" ]]; then
-        ok "User service active: $usvc"
-      else
-        warn "User service NOT active: $usvc (state=${ustate:-unknown})"
-      fi
-    done
+lid_svc_active=""
+for lid_svc in omarchy-j604-stay-awake-lid.service omarchy-stay-awake-lid.service; do
+  if [[ "$(systemctl is-active "$lid_svc" 2>/dev/null || true)" == "active" ]]; then
+    lid_svc_active="system:$lid_svc"
+    break
+  fi
+  if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; then
+    if [[ "$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" systemctl --user is-active "$lid_svc" 2>/dev/null || true)" == "active" ]]; then
+      lid_svc_active="user:$lid_svc"
+      break
+    fi
+  fi
+done
+if [[ -n "$lid_svc_active" ]]; then
+  ok "Keep-awake lid service active ($lid_svc_active)"
+else
+  fail "Keep-awake lid service NOT active (checked omarchy-j604-stay-awake-lid.service and omarchy-stay-awake-lid.service)"
+fi
+
+if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; then
+  for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service omarchy-kbd-backlight-idle.service omarchy-browser-prewarm.service; do
+    ustate="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" systemctl --user is-active "$usvc" 2>/dev/null || true)"
+    if [[ "$ustate" == "active" ]]; then
+      ok "User service active: $usvc"
+    else
+      fail "User service NOT active: $usvc (state=${ustate:-unknown})"
+    fi
+  done
+
+  if [[ -S "/run/user/$REAL_UID/bus" ]]; then
+    sni_items=""
+    if command -v busctl >/dev/null 2>&1; then
+      sni_items="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
+        busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems 2>/dev/null || true)"
+    elif command -v gdbus >/dev/null 2>&1; then
+      sni_items="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$REAL_UID/bus" \
+        gdbus call --session --dest org.kde.StatusNotifierWatcher --object-path /StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems 2>/dev/null || true)"
+    fi
+    if [[ "$sni_items" == *chrome_status_icon_1* ]]; then
+      ok "Browser prewarm tray icon registered in StatusNotifierWatcher (chrome_status_icon_1)"
+    else
+      fail "Browser prewarm tray icon missing from StatusNotifierWatcher (expected chrome_status_icon_1; got: ${sni_items:-empty})"
+    fi
+  else
+    warn "No user D-Bus session bus at /run/user/$REAL_UID/bus; skipping StatusNotifierWatcher check"
   fi
 fi
 
@@ -406,11 +613,24 @@ else
   fail "Missing bounded touchpad gestures hook in $input_lua (expected pcall(dofile, \"/usr/share/omarchy-j604/hypr/bounded-gestures.lua\"))"
 fi
 
-hdr "6. Bootloader, LUKS, Touch ID & Display"
+hdr "6. Bootloader, Plymouth, Storage, LUKS, Touch ID & Display"
 if grep -qs 'root\.key' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
   fail "Found unexpected root.key in mkinitcpio config!"
 else
   ok "No LUKS auto-unlock keyfile in mkinitcpio"
+fi
+
+ply_theme=""
+if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+  ply_theme="$(plymouth-set-default-theme 2>/dev/null | tr -d '[:space:]' || true)"
+fi
+if [[ -z "$ply_theme" && -r /etc/plymouth/plymouthd.conf ]]; then
+  ply_theme="$(awk -F= '/^[[:space:]]*Theme[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' /etc/plymouth/plymouthd.conf 2>/dev/null || true)"
+fi
+if [[ "$ply_theme" == "omarchy" ]]; then
+  ok "Plymouth theme configured: $ply_theme"
+else
+  fail "Plymouth theme is '${ply_theme:-missing}' (expected omarchy)"
 fi
 
 if [[ -b /dev/mapper/root ]]; then
@@ -474,13 +694,68 @@ else
   warn "Could not find limine.conf in /boot or /boot/efi"
 fi
 
+efi_mp="/boot/efi"
+[[ -d "$efi_mp" ]] || efi_mp="${esp_dir:-}"
+if [[ -n "$efi_mp" && -d "$efi_mp" ]]; then
+  efi_pct="$(df -P "$efi_mp" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
+  if [[ "$efi_pct" =~ ^[0-9]+$ ]]; then
+    if (( efi_pct < 80 )); then
+      ok "ESP usage healthy ($efi_mp: ${efi_pct}% < 80%)"
+    else
+      fail "ESP usage high ($efi_mp: ${efi_pct}% >= 80%)"
+    fi
+  else
+    warn "Could not determine disk usage for $efi_mp"
+  fi
+else
+  warn "ESP mountpoint /boot/efi not present; skipping ESP usage check"
+fi
+
 tt_found=0
 for tt_node in /sys/bus/platform/drivers/apple-dcp/*/panel_adaptation; do
   [[ -r "$tt_node" ]] || continue
-  tt_val="$(tr -d '\0' < "$tt_node" 2>/dev/null | head -c 200 || true)"
+  tt_val="$(tr -d '\0' < "$tt_node" 2>/dev/null | head -c 256 || true)"
   if [[ -n "${tt_val//[[:space:]]/}" ]]; then
-    ok "True Tone DCP panel_adaptation readable & active ($tt_node)"
     tt_found=1
+    tt_is_identity="$(printf '%s\n' "$tt_val" | awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^-?[0-9]+(\.[0-9]+)?$/) vals[++n] = $i + 0
+        }
+      }
+      END {
+        if (n == 9) {
+          # 3x3 identity matrix: [1,0,0, 0,1,0, 0,0,1]
+          eps = 0.0005
+          id = 1
+          for (k = 1; k <= 9; k++) {
+            expv = (k == 1 || k == 5 || k == 9) ? 1.0 : 0.0
+            d = vals[k] - expv
+            if (d < 0) d = -d
+            if (d > eps) { id = 0; break }
+          }
+          print id
+        } else if (n == 3) {
+          eps = 0.0005
+          id = 1
+          for (k = 1; k <= 3; k++) {
+            d = vals[k] - 1.0
+            if (d < 0) d = -d
+            if (d > eps) { id = 0; break }
+          }
+          print id
+        } else {
+          print -1
+        }
+      }
+    ')"
+    if [[ "$tt_is_identity" == "0" ]]; then
+      ok "True Tone DCP panel_adaptation active & non-identity ($tt_node)"
+    elif [[ -e /etc/omarchy-mac/truetone-off ]]; then
+      warn "True Tone DCP panel_adaptation is identity (disabled by /etc/omarchy-mac/truetone-off)"
+    else
+      fail "True Tone DCP panel_adaptation is identity or unparsed ($tt_node: $tt_val)"
+    fi
     break
   fi
 done
@@ -504,11 +779,10 @@ if [[ "$edid_found" -eq 0 ]]; then
   fail "eDP-1 EDID sysfs node missing (/sys/class/drm/card*-eDP-1/edid)"
 fi
 
-if [[ -n "${REAL_USER:-}" ]]; then
-  uid="$(id -u "$REAL_USER" 2>/dev/null || true)"
-  hsig="$(ls -1 "/run/user/$uid/hypr" 2>/dev/null | head -n1 || true)"
+if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" ]]; then
+  hsig="$(ls -1 "/run/user/$REAL_UID/hypr" 2>/dev/null | head -n1 || true)"
   if [[ -n "$hsig" ]]; then
-    mon_all="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors all 2>/dev/null || true)"
+    mon_all="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl monitors all 2>/dev/null || true)"
     edp_block="$(printf '%s\n' "$mon_all" | awk '/^Monitor eDP-1([[:space:]]|$)/{f=1; next} /^Monitor /{if (f) exit} f{print}')"
 
     mon_fmt="$(extract_mon_field "$edp_block" currentFormat)"
@@ -516,6 +790,13 @@ if [[ -n "${REAL_USER:-}" ]]; then
       ok "eDP-1 running in 10-bit+ wide-gamut mode ($mon_fmt)"
     else
       fail "eDP-1 not in 10-bit mode (currentFormat=${mon_fmt:-unknown}; required for always-on PQ XDR)"
+    fi
+
+    mon_hz="$(printf '%s\n' "$edp_block" | awk 'match($0, /[0-9]+x[0-9]+@[0-9]+(\.[0-9]+)?/) { s = substr($0, RSTART, RLENGTH); sub(/^.*@/, "", s); print s; exit }')"
+    if [[ -n "$mon_hz" ]] && awk -v hz="$mon_hz" 'BEGIN { exit !(hz + 0 >= 119.0 && hz + 0 <= 121.0) }'; then
+      ok "eDP-1 refresh rate: ${mon_hz} Hz (120 Hz ProMotion)"
+    else
+      fail "eDP-1 refresh rate: ${mon_hz:-unknown} Hz (expected ~120 Hz)"
     fi
 
     mon_cm="$(extract_mon_field "$edp_block" colorManagementPreset)"
@@ -548,14 +829,32 @@ if [[ -n "${REAL_USER:-}" ]]; then
       fi
     done
 
-    auto_hdr="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$uid" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl getoption render:cm_auto_hdr 2>/dev/null | awk '/^int:/{print $2; exit}' || true)"
+    vrr_opt="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl getoption misc:vrr 2>/dev/null | awk '/^int:/{print $2; exit}' || true)"
+    if [[ "$vrr_opt" == "2" ]]; then
+      ok "Hyprland VRR active (misc:vrr = 2)"
+    else
+      fail "Hyprland misc:vrr = ${vrr_opt:-unknown} (expected 2; check ${REAL_HOME}/.config/hypr/monitors.lua)"
+    fi
+
+    auto_hdr="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl getoption render:cm_auto_hdr 2>/dev/null | awk '/^int:/{print $2; exit}' || true)"
     if [[ "$auto_hdr" == "1" ]]; then
       ok "Hyprland fullscreen auto-HDR active (render:cm_auto_hdr = 1)"
     else
       fail "Hyprland render:cm_auto_hdr = ${auto_hdr:-unknown} (expected 1; check ${REAL_HOME}/.config/hypr/looknfeel.lua)"
     fi
+
+    hypr_binds="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" HYPRLAND_INSTANCE_SIGNATURE="$hsig" hyprctl binds 2>/dev/null || true)"
+    have_lid_sw=0
+    have_smc_lid=0
+    printf '%s\n' "$hypr_binds" | grep -Fq 'Lid Switch' && have_lid_sw=1
+    printf '%s\n' "$hypr_binds" | grep -Fq 'Apple SMC power/lid events' && have_smc_lid=1
+    if [[ "$have_lid_sw" -eq 1 && "$have_smc_lid" -eq 1 ]]; then
+      ok "Keep-awake lid switch bindings active (both 'Lid Switch' and 'Apple SMC power/lid events' rebound)"
+    else
+      fail "Keep-awake lid switch bindings incomplete (Lid Switch=$have_lid_sw, Apple SMC power/lid events=$have_smc_lid)"
+    fi
   else
-    warn "No active Hyprland session; skipping live eDP-1 format, always-on XDR preset/luminances, HDR/VRR capability, and render:cm_auto_hdr checks"
+    warn "No active Hyprland session; skipping live eDP-1 format/120Hz/XDR/VRR/auto-HDR and lid-switch bind checks"
   fi
 fi
 
