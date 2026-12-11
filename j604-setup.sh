@@ -29,12 +29,15 @@ readonly GESTURES_BEGIN_MARKER="-- BEGIN J604 GESTURES"
 readonly GESTURES_END_MARKER="-- END J604 GESTURES"
 readonly KEEP_AWAKE_BEGIN_MARKER="-- BEGIN J604 KEEP-AWAKE-LID"
 readonly KEEP_AWAKE_END_MARKER="-- END J604 KEEP-AWAKE-LID"
+readonly KEYBINDINGS_MODS_BEGIN_MARKER="-- BEGIN J604 KEYBINDINGS-MODS"
+readonly KEYBINDINGS_MODS_END_MARKER="-- END J604 KEYBINDINGS-MODS"
 readonly KBD_UNBINDS_BEGIN_MARKER="-- BEGIN J604 KBD UNBINDS"
 readonly KBD_UNBINDS_END_MARKER="-- END J604 KBD UNBINDS"
 readonly CHROME_AVD_BEGIN_MARKER="# BEGIN J604 CHROME AVD"
 readonly CHROME_AVD_END_MARKER="# END J604 CHROME AVD"
 readonly BOUNDED_GESTURES_LUA="/usr/share/omarchy-j604/hypr/bounded-gestures.lua"
 readonly KEEP_AWAKE_LID_LUA="/usr/share/omarchy-j604/hypr/keep-awake-lid.lua"
+readonly KEYBINDINGS_MODS_LUA="/usr/share/omarchy-j604/hypr/keybindings-platform-mods.lua"
 
 # Configurable paths (defaults are standard live-system locations)
 PACMAN_CONF="${J604_PACMAN_CONF:-/etc/pacman.conf}"
@@ -731,6 +734,31 @@ EOF
       fi
     fi
 
+    # 4b. bindings.lua: keybindings-platform-mods.lua (Super+K ALT -> OPT on Macs)
+    if [[ -f "$bindings_lua" ]] && ! grep -Fxq -e "$KEYBINDINGS_MODS_BEGIN_MARKER" "$bindings_lua" && awk -v path="$KEYBINDINGS_MODS_LUA" '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (index(line, path) > 0) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$bindings_lua"; then
+      info "$bindings_lua already loads $KEYBINDINGS_MODS_LUA (untouched)"
+    else
+      block_file="$TMPDIR_WORK/block.keybindings-mods.lua"
+      cat > "$block_file" <<EOF
+${KEYBINDINGS_MODS_BEGIN_MARKER}
+-- Prepend J604 wrapper dir to Hyprland PATH so Super+K renders Mac OPT labels.
+pcall(dofile, "${KEYBINDINGS_MODS_LUA}")
+${KEYBINDINGS_MODS_END_MARKER}
+EOF
+      if upsert_marked_block "$bindings_lua" "$KEYBINDINGS_MODS_BEGIN_MARKER" "$KEYBINDINGS_MODS_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Wired keybindings-platform-mods.lua in $bindings_lua (owner ${u}:${g})"
+      else
+        info "$bindings_lua already has current J604 keybindings-mods block (untouched)"
+      fi
+    fi
+
     # 5. bindings.lua: unbind dead XF86Kbd* keys that MacBooks lack
     if [[ -f "$bindings_lua" ]] && ! grep -Fxq -e "$KBD_UNBINDS_BEGIN_MARKER" "$bindings_lua" && awk '
       {
@@ -892,6 +920,9 @@ unconfigure_hypr_j604() {
     bindings_lua="${h}/.config/hypr/bindings.lua"
     if remove_marked_block "$bindings_lua" "$KEEP_AWAKE_BEGIN_MARKER" "$KEEP_AWAKE_END_MARKER" "${u}:${g}"; then
       info "Removed J604 keep-awake-lid block from $bindings_lua"
+    fi
+    if remove_marked_block "$bindings_lua" "$KEYBINDINGS_MODS_BEGIN_MARKER" "$KEYBINDINGS_MODS_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 keybindings-mods block from $bindings_lua"
     fi
     if remove_marked_block "$bindings_lua" "$KBD_UNBINDS_BEGIN_MARKER" "$KBD_UNBINDS_END_MARKER" "${u}:${g}"; then
       info "Removed J604 XF86Kbd* unbinds block from $bindings_lua"

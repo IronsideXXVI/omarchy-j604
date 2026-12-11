@@ -616,7 +616,9 @@ for cfg in \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
   /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
   /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/10-j604-wait-tray.conf \
-  /usr/share/omarchy-j604/hypr/bounded-gestures.lua; do
+  /usr/share/omarchy-j604/hypr/bounded-gestures.lua \
+  /usr/share/omarchy-j604/hypr/keybindings-platform-mods.lua \
+  /etc/profile.d/zz-j604-bin.sh; do
   if [[ -f "$cfg" ]]; then
     ok "Config present: $cfg"
   else
@@ -628,6 +630,18 @@ if [[ -x /usr/libexec/omarchy-j604-wait-tray ]]; then
   ok "Browser prewarm tray readiness helper present: /usr/libexec/omarchy-j604-wait-tray"
 else
   fail "Missing executable /usr/libexec/omarchy-j604-wait-tray"
+fi
+
+if [[ -f /usr/share/omarchy-platform/key-names ]] && grep -Eq '^[[:space:]]*ALT[[:space:]]+OPT[[:space:]]*$' /usr/share/omarchy-platform/key-names; then
+  ok "Platform key-names maps ALT -> OPT (/usr/share/omarchy-platform/key-names)"
+else
+  fail "Missing 'ALT OPT' mapping in /usr/share/omarchy-platform/key-names"
+fi
+
+if [[ -x /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings ]]; then
+  ok "Keybindings platform modifier wrapper present: /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings"
+else
+  fail "Missing executable /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings"
 fi
 
 input_lua="${REAL_HOME}/.config/hypr/input.lua"
