@@ -27,6 +27,8 @@ readonly XDR_BEGIN_MARKER="-- BEGIN J604 XDR"
 readonly XDR_END_MARKER="-- END J604 XDR"
 readonly GESTURES_BEGIN_MARKER="-- BEGIN J604 GESTURES"
 readonly GESTURES_END_MARKER="-- END J604 GESTURES"
+readonly MACOS_TRACKPAD_BEGIN_MARKER="-- BEGIN J604 MACOS TRACKPAD"
+readonly MACOS_TRACKPAD_END_MARKER="-- END J604 MACOS TRACKPAD"
 readonly KEEP_AWAKE_BEGIN_MARKER="-- BEGIN J604 KEEP-AWAKE-LID"
 readonly KEEP_AWAKE_END_MARKER="-- END J604 KEEP-AWAKE-LID"
 readonly KEYBINDINGS_MODS_BEGIN_MARKER="-- BEGIN J604 KEYBINDINGS-MODS"
@@ -36,6 +38,7 @@ readonly KBD_UNBINDS_END_MARKER="-- END J604 KBD UNBINDS"
 readonly CHROME_AVD_BEGIN_MARKER="# BEGIN J604 CHROME AVD"
 readonly CHROME_AVD_END_MARKER="# END J604 CHROME AVD"
 readonly BOUNDED_GESTURES_LUA="/usr/share/omarchy-j604/hypr/bounded-gestures.lua"
+readonly MACOS_TRACKPAD_LUA="/usr/share/omarchy-j604/hypr/macos-trackpad.lua"
 readonly KEEP_AWAKE_LID_LUA="/usr/share/omarchy-j604/hypr/keep-awake-lid.lua"
 readonly KEYBINDINGS_MODS_LUA="/usr/share/omarchy-j604/hypr/keybindings-platform-mods.lua"
 
@@ -709,6 +712,31 @@ EOF
       fi
     fi
 
+    # 3b. input.lua: macos-trackpad.lua (macOS 27 pointer + scroll accel curves)
+    if [[ -f "$input_lua" ]] && ! grep -Fxq -e "$MACOS_TRACKPAD_BEGIN_MARKER" "$input_lua" && awk -v path="$MACOS_TRACKPAD_LUA" '
+      {
+        line = $0
+        sub(/--.*/, "", line)
+        if (index(line, path) > 0) { found = 1; exit 0 }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$input_lua"; then
+      info "$input_lua already loads $MACOS_TRACKPAD_LUA (untouched)"
+    else
+      block_file="$TMPDIR_WORK/block.macos-trackpad.lua"
+      cat > "$block_file" <<EOF
+${MACOS_TRACKPAD_BEGIN_MARKER}
+-- macOS 27 default pointer and two-finger scroll acceleration curves for apple-mtp-multi-touch.
+pcall(dofile, "${MACOS_TRACKPAD_LUA}")
+${MACOS_TRACKPAD_END_MARKER}
+EOF
+      if upsert_marked_block "$input_lua" "$MACOS_TRACKPAD_BEGIN_MARKER" "$MACOS_TRACKPAD_END_MARKER" "$block_file" "${u}:${g}"; then
+        info "Wired macos-trackpad.lua in $input_lua (owner ${u}:${g})"
+      else
+        info "$input_lua already has current J604 macOS trackpad block (untouched)"
+      fi
+    fi
+
     # 4. bindings.lua: keep-awake-lid.lua
     if [[ -f "$bindings_lua" ]] && ! grep -Fxq -e "$KEEP_AWAKE_BEGIN_MARKER" "$bindings_lua" && awk -v path="$KEEP_AWAKE_LID_LUA" '
       {
@@ -915,6 +943,9 @@ unconfigure_hypr_j604() {
     input_lua="${h}/.config/hypr/input.lua"
     if remove_marked_block "$input_lua" "$GESTURES_BEGIN_MARKER" "$GESTURES_END_MARKER" "${u}:${g}"; then
       info "Removed J604 gestures block from $input_lua"
+    fi
+    if remove_marked_block "$input_lua" "$MACOS_TRACKPAD_BEGIN_MARKER" "$MACOS_TRACKPAD_END_MARKER" "${u}:${g}"; then
+      info "Removed J604 macOS trackpad block from $input_lua"
     fi
 
     bindings_lua="${h}/.config/hypr/bindings.lua"

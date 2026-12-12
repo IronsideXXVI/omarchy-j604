@@ -617,6 +617,7 @@ for cfg in \
   /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
   /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/10-j604-wait-tray.conf \
   /usr/share/omarchy-j604/hypr/bounded-gestures.lua \
+  /usr/share/omarchy-j604/hypr/macos-trackpad.lua \
   /usr/share/omarchy-j604/hypr/keybindings-platform-mods.lua \
   /etc/profile.d/zz-j604-bin.sh; do
   if [[ -f "$cfg" ]]; then
