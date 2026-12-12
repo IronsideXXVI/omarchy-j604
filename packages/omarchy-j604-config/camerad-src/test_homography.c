@@ -1,0 +1,339 @@
+/* SPDX-License-Identifier: MIT */
+#include "camerad.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/*
+ * Offline verification of the J604 3D Desk View equidistant fisheye
+ * projection, 180-deg user-facing orientation, circular lens-circle guard,
+ * 115-deg sitting-angle sensor span, and Main Camera preset0 optical center.
+ */
+
+static void draw_dot_y(uint8_t *img, uint32_t w, uint32_t h,
+		       double cx, double cy, double sigma)
+{
+	int x0 = (int)floor(cx - 4.0 * sigma);
+	int x1 = (int)ceil(cx + 4.0 * sigma);
+	int y0 = (int)floor(cy - 4.0 * sigma);
+	int y1 = (int)ceil(cy + 4.0 * sigma);
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 >= (int)w) x1 = (int)w - 1;
+	if (y1 >= (int)h) y1 = (int)h - 1;
+
+	for (int y = y0; y <= y1; y++) {
+		for (int x = x0; x <= x1; x++) {
+			double dx = (x + 0.5) - cx;
+			double dy = (y + 0.5) - cy;
+			double g = exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma));
+			int v = (int)lround(16.0 + 219.0 * g);
+			if (v > img[(size_t)y * w + (size_t)x])
+				img[(size_t)y * w + (size_t)x] = (uint8_t)v;
+		}
+	}
+}
+
+static void find_centroid(const uint8_t *img, uint32_t w, uint32_t h,
+			  double approx_x, double approx_y, int radius,
+			  double *out_x, double *out_y)
+{
+	double sum_w = 0.0, sum_x = 0.0, sum_y = 0.0;
+	int x0 = (int)floor(approx_x) - radius;
+	int x1 = (int)ceil(approx_x) + radius;
+	int y0 = (int)floor(approx_y) - radius;
+	int y1 = (int)ceil(approx_y) + radius;
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 >= (int)w) x1 = (int)w - 1;
+	if (y1 >= (int)h) y1 = (int)h - 1;
+
+	for (int y = y0; y <= y1; y++) {
+		for (int x = x0; x <= x1; x++) {
+			double val = (double)img[(size_t)y * w + (size_t)x] - 16.0;
+			if (val > 25.0) {
+				sum_w += val;
+				sum_x += val * (x + 0.5);
+				sum_y += val * (y + 0.5);
+			}
+		}
+	}
+	*out_x = sum_w > 0.0 ? (sum_x / sum_w) : -1.0;
+	*out_y = sum_w > 0.0 ? (sum_y / sum_w) : -1.0;
+}
+
+static void forward_project_equidistant(double xw, double yw, double zw,
+					double cos_a, double sin_a,
+					double cx, double cy, double f_px,
+					double k1, double *sx_out, double *sy_out)
+{
+	double xc = xw;
+	double yc = cos_a * yw + sin_a * zw;
+	double zc = -sin_a * yw + cos_a * zw;
+	double r_xy = hypot(xc, yc);
+	double theta = atan2(r_xy, zc);
+	double r_px = f_px * theta * (1.0 + k1 * theta * theta);
+
+	*sx_out = cx + (r_xy > 1e-6 ? r_px * (xc / r_xy) : 0.0);
+	*sy_out = cy + (r_xy > 1e-6 ? r_px * (yc / r_xy) : 0.0);
+}
+
+int main(void)
+{
+	struct camerad_config cfg;
+	struct camerad_geom g;
+	struct cpu_pipe *cp;
+	const uint32_t sw = 3040u, sh = 2880u;
+	size_t src_sz = (size_t)sw * sh * 3u / 2u;
+	size_t dst_sz = (size_t)DESK_OUT_WIDTH * DESK_OUT_HEIGHT * 3u / 2u;
+	uint8_t *src = malloc(src_sz);
+	uint8_t *dst = malloc(dst_sz);
+	double max_err_px = 0.0;
+	double sum_err_px = 0.0;
+	int n_pts = 0;
+
+	if (!src || !dst) {
+		fprintf(stderr, "OOM\n");
+		return 1;
+	}
+
+	camerad_config_defaults(&cfg);
+	if (fabsf(cfg.main_k1) > 1e-6f) {
+		fprintf(stderr, "FAIL: default main_k1=%.4f (expected 0.0 for zero-copy passthrough)\n",
+			cfg.main_k1);
+		return 1;
+	}
+	cfg.desk_sharpen = 0.0f;
+	cfg.desk_lift = 0.0f; /* disable tone/sharpen for pure geometric centroid test */
+	cfg.desk_contrast = 0.0f;
+	camerad_compute_geom(&cfg, sw, sh, &g);
+
+	memset(src, 16, (size_t)sw * sh);
+	memset(src + (size_t)sw * sh, 128, (size_t)sw * sh / 2u);
+
+	/*
+	 * 1. Forward-project a 7x5 physical rectangular grid on the horizontal
+	 * desk plane directly from 3D world coordinates using an independent
+	 * double-precision equidistant fisheye model (cx=1520, cy=1360).
+	 */
+	double alpha = (double)cfg.pitch_deg * M_PI / 180.0;
+	double cos_a = cos(alpha), sin_a = sin(alpha);
+	double half_fov_rad = 0.5 * (double)cfg.fov_deg * M_PI / 180.0;
+	double f_px = (0.5 * (double)sw) / half_fov_rad;
+	double cx = 0.5 * (double)sw;
+	double cy = 1360.0;
+	double desk_w = (4.0 / 3.0) * ((double)cfg.desk_far - (double)cfg.desk_near);
+
+	printf("IMX958 3040x2880 equidistant fisheye: pitch=%.1f deg, fov=%.1f deg, k1=%.3f, cx=%.1f, cy=%.1f, f_px=%.2f\n",
+	       cfg.pitch_deg, cfg.fov_deg, cfg.k1, cx, cy, f_px);
+	printf("Desk plane window: Z in [%.2f, %.2f], W=%.3f (4:3 exact 1:1 physical aspect)\n",
+	       cfg.desk_near, cfg.desk_far, desk_w);
+
+	for (int iy = 0; iy < 5; iy++) {
+		double v = 0.1 + 0.2 * iy; /* 0.1 (keyboard) .. 0.9 (user) */
+		double zw = (1.0 - v) * cfg.desk_near + v * cfg.desk_far;
+		for (int ix = 0; ix < 7; ix++) {
+			double u = 0.08 + (0.84 / 6.0) * ix; /* 0.08 (user's left) .. 0.92 (user's right) */
+			double xw = (0.5 - u) * desk_w;
+			double sx = 0.0, sy = 0.0;
+
+			forward_project_equidistant(xw, 1.0, zw, cos_a, sin_a,
+						    cx, cy, f_px, cfg.k1,
+						    &sx, &sy);
+			if (sx < 8 || sx > sw - 8 || sy < 8 || sy > sh - 8) {
+				fprintf(stderr, "FAIL: grid (%d,%d) projected outside sensor (%.1f, %.1f)\n",
+					ix, iy, sx, sy);
+				return 1;
+			}
+			draw_dot_y(src, sw, sh, sx, sy, 1.2);
+		}
+	}
+
+	cp = cpu_pipe_create();
+	if (!cp || cpu_pipe_render_desk(cp, &g, src, sw, dst) < 0) {
+		fprintf(stderr, "FAIL: cpu_pipe_render_desk failed\n");
+		return 1;
+	}
+
+	for (int iy = 0; iy < 5; iy++) {
+		double v = 0.1 + 0.2 * iy;
+		double exp_y = v * DESK_OUT_HEIGHT;
+		for (int ix = 0; ix < 7; ix++) {
+			double u = 0.08 + (0.84 / 6.0) * ix;
+			double exp_x = u * DESK_OUT_WIDTH;
+			double got_x = 0.0, got_y = 0.0;
+			double err;
+
+			find_centroid(dst, DESK_OUT_WIDTH, DESK_OUT_HEIGHT,
+				      exp_x, exp_y, 24, &got_x, &got_y);
+			err = hypot(got_x - exp_x, got_y - exp_y);
+			if (err > max_err_px)
+				max_err_px = err;
+			sum_err_px += err;
+			n_pts++;
+		}
+	}
+	double mean_err_px = sum_err_px / n_pts;
+
+	/*
+	 * 2. Synthetic asymmetric "F" orientation test:
+	 * Place an upright "F" on the 3D desk in front of the user:
+	 *   - top bar near keyboard: z = near + 0.20 * (far - near)
+	 *   - bottom of stem near user: z = near + 0.80 * (far - near)
+	 *   - vertical stem on user's left (+X in camera coords): x = +0.25 * desk_w
+	 *   - top arm extending to user's right (-X): x = -0.25 * desk_w
+	 *   - mid arm extending to x = -0.10 * desk_w at z = near + 0.50 * (far - near)
+	 * Verify every landmark maps to exact right-side up output (u, v) AND
+	 * bottom-right empty quadrant (0.75, 0.80) stays dark (non-mirrored, 0/90/180/270 distinct).
+	 */
+	memset(src, 16, (size_t)sw * sh);
+	struct {
+		const char *name;
+		double xw;
+		double zw;
+		double exp_u;
+		double exp_v;
+	} f_pts[] = {
+		{ "F_TL (stem top, near kbd, user left)",   0.25 * desk_w, cfg.desk_near + 0.20 * (cfg.desk_far - cfg.desk_near), 0.25, 0.20 },
+		{ "F_TR (top arm tip, near kbd, user right)", -0.25 * desk_w, cfg.desk_near + 0.20 * (cfg.desk_far - cfg.desk_near), 0.75, 0.20 },
+		{ "F_MID (mid arm tip, mid depth)",        -0.10 * desk_w, cfg.desk_near + 0.50 * (cfg.desk_far - cfg.desk_near), 0.60, 0.50 },
+		{ "F_BL (stem base, near user, user left)", 0.25 * desk_w, cfg.desk_near + 0.80 * (cfg.desk_far - cfg.desk_near), 0.25, 0.80 },
+	};
+	for (size_t i = 0; i < sizeof(f_pts) / sizeof(f_pts[0]); i++) {
+		double sx = 0.0, sy = 0.0;
+		forward_project_equidistant(f_pts[i].xw, 1.0, f_pts[i].zw,
+					    cos_a, sin_a, cx, cy, f_px, cfg.k1,
+					    &sx, &sy);
+		draw_dot_y(src, sw, sh, sx, sy, 1.2);
+	}
+	if (cpu_pipe_render_desk(cp, &g, src, sw, dst) < 0) {
+		fprintf(stderr, "FAIL: cpu_pipe_render_desk (F orientation) failed\n");
+		return 1;
+	}
+
+	double f_max_err = 0.0;
+	int orient_ok = 1;
+	printf("Orientation test (asymmetric upright 'F' on 3D desk -> output):\n");
+	for (size_t i = 0; i < sizeof(f_pts) / sizeof(f_pts[0]); i++) {
+		double exp_x = f_pts[i].exp_u * DESK_OUT_WIDTH;
+		double exp_y = f_pts[i].exp_v * DESK_OUT_HEIGHT;
+		double got_x = 0.0, got_y = 0.0;
+		find_centroid(dst, DESK_OUT_WIDTH, DESK_OUT_HEIGHT,
+			      exp_x, exp_y, 24, &got_x, &got_y);
+		double err = hypot(got_x - exp_x, got_y - exp_y);
+		if (err > f_max_err)
+			f_max_err = err;
+		printf("  %-42s exp=(%.1f, %.1f) got=(%.2f, %.2f) err=%.4f px\n",
+		       f_pts[i].name, exp_x, exp_y, got_x, got_y, err);
+		if (got_x < 0.0 || err >= 0.30)
+			orient_ok = 0;
+	}
+	uint32_t br_x = (uint32_t)lround(0.75 * DESK_OUT_WIDTH);
+	uint32_t br_y = (uint32_t)lround(0.80 * DESK_OUT_HEIGHT);
+	uint8_t br_yval = dst[(size_t)br_y * DESK_OUT_WIDTH + br_x];
+	printf("  %-42s pos=(%u, %u) Y=%u (expected 16 dark)\n",
+	       "F_BR_EMPTY (bottom-right void)", br_x, br_y, br_yval);
+	if (br_yval > 20)
+		orient_ok = 0;
+
+	/*
+	 * 3. Circular lens-circle bounds test across all 10 lid angles
+	 *    75..135 deg + 115 deg sitting-angle vertical row span check.
+	 */
+	static const float lid_angles[] = {
+		75.0f, 85.0f, 95.0f, 100.0f, 105.0f,
+		110.0f, 115.0f, 120.0f, 125.0f, 135.0f,
+	};
+	static const float bpts[][2] = {
+		{ 0.0f, 0.0f }, { 0.25f, 0.0f }, { 0.5f, 0.0f },
+		{ 0.75f, 0.0f }, { 1.0f, 0.0f },
+		{ 0.0f, 0.5f }, { 0.5f, 0.5f }, { 1.0f, 0.5f },
+		{ 0.0f, 1.0f }, { 0.5f, 1.0f }, { 1.0f, 1.0f },
+	};
+	int total_oob = 0;
+	float global_max_rn = 0.0f;
+	float lid115_span = 0.0f, lid115_ymin = 0.0f, lid115_ymax = 0.0f;
+	float lid115_near = 0.0f, lid115_far = 0.0f;
+
+	printf("Lid-angle circular bounds sweep (r_norm <= 0.908):\n");
+	for (size_t a = 0; a < sizeof(lid_angles) / sizeof(lid_angles[0]); a++) {
+		struct camerad_config lcfg;
+		struct camerad_geom lg;
+		int oob = 0;
+		float max_rn = 0.0f, min_sy = (float)sh, max_sy = 0.0f;
+
+		camerad_config_defaults(&lcfg);
+		lcfg.pitch_deg = camerad_lid_angle_to_pitch(lid_angles[a], 0.0f);
+		camerad_compute_geom(&lcfg, sw, sh, &lg);
+		for (size_t i = 0; i < sizeof(bpts) / sizeof(bpts[0]); i++) {
+			float su = 0.0f, sv = 0.0f, rn = 0.0f;
+			if (!camerad_desk_map_uv_r(&lg, bpts[i][0], bpts[i][1],
+						   &su, &sv, &rn) ||
+			    su < 0.01f || su > 0.99f ||
+			    sv < 0.01f || sv > 0.99f ||
+			    rn > 0.908f) {
+				oob++;
+			} else {
+				float sy = sv * (float)sh;
+				if (rn > max_rn) max_rn = rn;
+				if (sy < min_sy) min_sy = sy;
+				if (sy > max_sy) max_sy = sy;
+			}
+		}
+		if (max_rn > global_max_rn)
+			global_max_rn = max_rn;
+		total_oob += oob;
+		printf("  lid=%3.0f deg pitch=%+5.1f near=%.3f far=%.3f sy=[%.1f..%.1f] span=%5.1f max_r_norm=%.4f oob=%d\n",
+		       lid_angles[a], lcfg.pitch_deg, lg.desk_near, lg.desk_far,
+		       min_sy, max_sy, max_sy - min_sy, max_rn, oob);
+		if (fabsf(lid_angles[a] - 115.0f) < 0.1f) {
+			lid115_near = lg.desk_near;
+			lid115_far = lg.desk_far;
+			lid115_ymin = min_sy;
+			lid115_ymax = max_sy;
+			lid115_span = max_sy - min_sy;
+		}
+	}
+
+	/* 4. Verify Main Camera 3040x2880 crop matches preset0 (176, 606, 2688, 1512) */
+	struct camerad_config cfg_main0;
+	struct camerad_geom gm0;
+	float msu = 0.0f, msv = 0.0f;
+	camerad_config_defaults(&cfg_main0);
+	camerad_compute_geom(&cfg_main0, sw, sh, &gm0);
+	camerad_main_map_uv(&gm0, 0.0f, 0.0f, &msu, &msv);
+	double crop_err_tl = hypot(msu * sw - 176.0, msv * sh - 606.0);
+	camerad_main_map_uv(&gm0, 1.0f, 1.0f, &msu, &msv);
+	double crop_err_br = hypot(msu * sw - (176.0 + 2688.0), msv * sh - (606.0 + 1512.0));
+
+	printf("Grid warp accuracy over %d points: mean_err=%.4f px (< 0.10), max_err=%.4f px (< 0.30)\n",
+	       n_pts, mean_err_px, max_err_px);
+	printf("Orientation 'F' max landmark err=%.4f px (< 0.30), orient_ok=%d\n",
+	       f_max_err, orient_ok);
+	printf("115-deg sitting angle: near=%.3f far=%.3f sy=[%.1f..%.1f] span=%.1f px (>= 260)\n",
+	       lid115_near, lid115_far, lid115_ymin, lid115_ymax, lid115_span);
+	printf("Main 3040x2880 preset0 (176,606,2688,1512) crop error: TL=%.4f px, BR=%.4f px\n",
+	       crop_err_tl, crop_err_br);
+
+	cpu_pipe_destroy(cp);
+	free(src);
+	free(dst);
+
+	if (total_oob != 0 || global_max_rn > 0.908f ||
+	    lid115_span < 260.0f || !orient_ok ||
+	    mean_err_px >= 0.10 || max_err_px >= 0.30 ||
+	    crop_err_tl > 0.01 || crop_err_br > 0.01) {
+		fprintf(stderr, "HOMOGRAPHY TEST FAILED\n");
+		return 1;
+	}
+	printf("HOMOGRAPHY TEST PASSED\n");
+	return 0;
+}

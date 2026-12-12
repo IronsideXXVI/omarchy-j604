@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Hold a systemd handle-lid-switch block inhibitor while Omarchy stay-awake is active."""
+
+import ctypes
+import os
+import select
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+IN_ATTRIB = 0x00000004
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_CLOEXEC = 0x00080000
+
+STATE_DIR = Path(
+    os.environ.get(
+        "OMARCHY_STAY_AWAKE_DIR",
+        str(Path.home() / ".local/state/omarchy/indicators"),
+    )
+)
+STATE_FILE = STATE_DIR / "stay-awake"
+INHIBIT_BIN = os.environ.get("OMARCHY_SYSTEMD_INHIBIT_BIN", "systemd-inhibit")
+LAPTOP_CLOSED_BIN = os.environ.get(
+    "OMARCHY_HW_LAPTOP_CLOSED_BIN", "/usr/bin/omarchy-hw-laptop-closed"
+)
+LID_CLOSE_BIN = os.environ.get(
+    "OMARCHY_LID_CLOSE_BIN", "/usr/bin/omarchy-system-lid-close"
+)
+
+
+def laptop_is_closed() -> bool:
+    try:
+        res = subprocess.run(
+            [LAPTOP_CLOSED_BIN],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def trigger_lid_close() -> None:
+    try:
+        subprocess.run(
+            [LID_CLOSE_BIN],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def add_watch(libc: ctypes.CDLL, ifd: int) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    mask = (
+        IN_CREATE
+        | IN_DELETE
+        | IN_MOVED_TO
+        | IN_MOVED_FROM
+        | IN_ATTRIB
+        | IN_DELETE_SELF
+        | IN_MOVE_SELF
+    )
+    wd = libc.inotify_add_watch(ifd, os.fsencode(STATE_DIR), mask)
+    if wd < 0:
+        raise OSError(ctypes.get_errno(), "inotify_add_watch failed")
+    return wd
+
+
+def main() -> int:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    ifd = libc.inotify_init1(IN_CLOEXEC)
+    if ifd < 0:
+        raise OSError(ctypes.get_errno(), "inotify_init1 failed")
+    try:
+        add_watch(libc, ifd)
+    except OSError:
+        os.close(ifd)
+        raise
+
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    stop = False
+
+    def handle_sig(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    proc: subprocess.Popen | None = None
+    was_active = False
+
+    def sync_inhibit(initial: bool = False) -> None:
+        nonlocal proc, was_active
+        active = STATE_FILE.exists()
+        if proc is not None and proc.poll() is not None:
+            proc = None
+        if active and proc is None:
+            proc = subprocess.Popen(
+                [
+                    INHIBIT_BIN,
+                    "--what=handle-lid-switch",
+                    "--who=Omarchy Keep-Awake",
+                    "--why=Keep-awake enabled",
+                    "--mode=block",
+                    "sleep",
+                    "infinity",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif not active and proc is not None:
+            stop_proc(proc)
+            proc = None
+            if not initial and was_active and laptop_is_closed():
+                trigger_lid_close()
+        elif not active and not initial and was_active and laptop_is_closed():
+            trigger_lid_close()
+        was_active = active
+
+    try:
+        sync_inhibit(initial=True)
+        while not stop:
+            rlist, _, _ = select.select([ifd, wake_r], [], [])
+            if wake_r in rlist:
+                try:
+                    os.read(wake_r, 4096)
+                except BlockingIOError:
+                    pass
+                break
+            if ifd in rlist:
+                try:
+                    os.read(ifd, 65536)
+                except OSError:
+                    pass
+                if not STATE_DIR.exists():
+                    try:
+                        add_watch(libc, ifd)
+                    except OSError:
+                        pass
+                sync_inhibit(initial=False)
+    finally:
+        stop_proc(proc)
+        os.close(ifd)
+        os.close(wake_r)
+        os.close(wake_w)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

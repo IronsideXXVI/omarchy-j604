@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Zero-polling Wayland idle daemon for keyboard backlight blanking.
+
+Connects directly to the Wayland compositor via ext-idle-notify-v1
+(preferring v2 get_input_idle_notification so fullscreen video idle
+inhibitors do not keep the keyboard lit, falling back to v1
+get_idle_notification) and blanks the keyboard backlight after an idle
+timeout (default 10 seconds), restoring the previous level on input.
+"""
+
+import contextlib
+import errno
+import fcntl
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_IDLE_SECONDS = 10
+DEFAULT_PENDING_POLL_SECONDS = 1.0
+
+WL_DISPLAY_ID = 1
+WL_REGISTRY_ID = 2
+WL_CALLBACK_ID = 3
+WL_SEAT_ID = 4
+IDLE_NOTIFIER_ID = 5
+IDLE_NOTIFICATION_ID = 6
+
+# wl_display requests and events (wayland.xml)
+WL_DISPLAY_SYNC_OP = 0
+WL_DISPLAY_GET_REGISTRY_OP = 1
+WL_DISPLAY_ERROR_EVT = 0
+WL_DISPLAY_DELETE_ID_EVT = 1
+
+# wl_registry requests and events (wayland.xml)
+WL_REGISTRY_BIND_OP = 0
+WL_REGISTRY_GLOBAL_EVT = 0
+WL_REGISTRY_GLOBAL_REMOVE_EVT = 1
+
+# wl_callback events (wayland.xml)
+WL_CALLBACK_DONE_EVT = 0
+
+# ext_idle_notifier_v1 requests (ext-idle-notify-v1.xml)
+# op=0: destroy, op=1: get_idle_notification, op=2: get_input_idle_notification (v2)
+IDLE_NOTIFIER_GET_IDLE_OP = 1
+IDLE_NOTIFIER_GET_INPUT_IDLE_OP = 2
+
+# ext_idle_notification_v1 events (ext-idle-notify-v1.xml)
+IDLE_NOTIFICATION_IDLED_EVT = 0
+IDLE_NOTIFICATION_RESUMED_EVT = 1
+
+
+def log_err(msg: str) -> None:
+    print(f"omarchy-kbd-backlight-idle: {msg}", file=sys.stderr, flush=True)
+
+
+def parse_idle_seconds() -> int:
+    idle_seconds = DEFAULT_IDLE_SECONDS
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        conf_path = Path(xdg_config) / "omarchy" / "kbd-backlight-idle.conf"
+    else:
+        conf_path = Path.home() / ".config" / "omarchy" / "kbd-backlight-idle.conf"
+
+    if conf_path.is_file():
+        try:
+            for raw_line in conf_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if val and val[0] in ("'", '"') and len(val) >= 2 and val[-1] == val[0]:
+                    val = val[1:-1].strip()
+                elif "#" in val:
+                    val = val.split("#", 1)[0].strip()
+                if key == "IDLE_SECONDS":
+                    try:
+                        idle_seconds = int(val)
+                    except ValueError:
+                        log_err(f"ignoring invalid IDLE_SECONDS={val!r} in {conf_path}")
+        except OSError as exc:
+            log_err(f"unable to read {conf_path}: {exc}")
+
+    env_override = os.environ.get("OMARCHY_KBD_IDLE_SECONDS")
+    if env_override is not None and env_override.strip() != "":
+        try:
+            idle_seconds = int(env_override.strip())
+        except ValueError:
+            log_err(f"ignoring invalid OMARCHY_KBD_IDLE_SECONDS={env_override!r}")
+
+    return idle_seconds
+
+
+def parse_pending_poll_seconds() -> float:
+    raw = os.environ.get("OMARCHY_KBD_IDLE_PENDING_POLL")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            log_err(f"ignoring invalid OMARCHY_KBD_IDLE_PENDING_POLL={raw!r}")
+    return DEFAULT_PENDING_POLL_SECONDS
+
+
+def find_kbd_backlight() -> Path | None:
+    leds_dir = Path(os.environ.get("OMARCHY_LEDS_DIR", "/sys/class/leds"))
+    if not leds_dir.is_dir():
+        return None
+    for candidate in sorted(leds_dir.glob("*kbd_backlight*")):
+        if (candidate / "brightness").exists() and (candidate / "max_brightness").is_file():
+            return candidate
+    return None
+
+
+def state_file_path() -> Path:
+    override = os.environ.get("OMARCHY_KBD_IDLE_STATE")
+    if override:
+        return Path(override)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime_dir) / "omarchy-kbd-idle-off"
+
+
+def stock_stash_path(device: str) -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime_dir) / f"omarchy-brightness-keyboard-{device}"
+
+
+def stock_stash_nonempty(stash_path: Path) -> bool:
+    try:
+        return stash_path.is_file() and stash_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def stock_brightness_lock(device: str):
+    lock_path = Path(f"{stock_stash_path(device)}.lock")
+    fd: int | None = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+        log_err(f"failed acquiring lock {lock_path}: {exc}")
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def read_brightness(kbd_path: Path) -> int | None:
+    try:
+        raw = (kbd_path / "brightness").read_text(encoding="utf-8").strip()
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def write_state_atomic(path: Path, value: int) -> bool:
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(f"{value}\n")
+            f.flush()
+        os.replace(tmp_path, path)
+        return True
+    except OSError as exc:
+        log_err(f"failed writing state file {path}: {exc}")
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def read_state_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def run_check_bin(env_var: str, default_bin: str) -> bool:
+    """Return True if the status helper exits 0 (condition is active)."""
+    cmd = os.environ.get(env_var, default_bin)
+    try:
+        res = subprocess.run(
+            [cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def session_locked() -> bool:
+    return run_check_bin("OMARCHY_LOCK_CHECK_BIN", "omarchy-hyprland-session-locked")
+
+
+def lid_closed() -> bool:
+    return run_check_bin("OMARCHY_LID_CHECK_BIN", "omarchy-hw-laptop-closed")
+
+
+def set_brightness(device: str, value: int) -> bool:
+    bctl = os.environ.get("OMARCHY_BRIGHTNESSCTL_BIN", "brightnessctl")
+    try:
+        res = subprocess.run(
+            [bctl, "-d", device, "set", str(value)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError as exc:
+        log_err(f"failed running {bctl}: {exc}")
+        return False
+
+
+def upgrade_zero_stock_stash(stash_path: Path, saved: int) -> bool:
+    """If stock's stash file holds 0 (or non-integer), atomically upgrade it to saved."""
+    stash_val = read_state_file(stash_path)
+    if stash_val is not None and stash_val > 0:
+        return True
+    return write_state_atomic(stash_path, saved)
+
+
+def handle_idled(kbd_path: Path, device: str, state_path: Path) -> None:
+    stash_path = stock_stash_path(device)
+    with stock_brightness_lock(device):
+        if session_locked() or lid_closed() or stock_stash_nonempty(stash_path):
+            return
+        current = read_brightness(kbd_path)
+        if current is None or current <= 0:
+            return
+        if not write_state_atomic(state_path, current):
+            return
+        if not set_brightness(device, 0):
+            try:
+                state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def handle_resumed(kbd_path: Path, device: str, state_path: Path) -> bool:
+    """Restore brightness or hand off saved level to stock's lock stash.
+
+    Returns True while restore remains pending (locked or lid closed without a
+    stock stash file), False once resolved.
+    """
+    if not state_path.exists():
+        return False
+
+    stash_path = stock_stash_path(device)
+    with stock_brightness_lock(device):
+        if not state_path.exists():
+            return False
+
+        saved = read_state_file(state_path)
+        if saved is None or saved <= 0:
+            try:
+                state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+        stash_exists = stock_stash_nonempty(stash_path)
+
+        if session_locked() or lid_closed():
+            if stash_exists:
+                if not upgrade_zero_stock_stash(stash_path, saved):
+                    return True
+                try:
+                    state_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+            return True
+
+        if stash_exists:
+            upgrade_zero_stock_stash(stash_path, saved)
+
+        current = read_brightness(kbd_path)
+        if current == 0:
+            set_brightness(device, saved)
+
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def discover_wayland_socket() -> Path | None:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    display = os.environ.get("WAYLAND_DISPLAY", "")
+    if display:
+        p = Path(display) if display.startswith("/") else Path(runtime_dir) / display
+        if p.is_socket():
+            return p
+        return None
+    if not runtime_dir:
+        return None
+    rdir = Path(runtime_dir)
+    if not rdir.is_dir():
+        return None
+    for candidate in sorted(rdir.glob("wayland-*")):
+        if candidate.name.endswith(".lock"):
+            continue
+        if candidate.is_socket():
+            return candidate
+    return None
+
+
+def connect_wayland(stop_check) -> socket.socket:
+    timeout_raw = os.environ.get("OMARCHY_KBD_IDLE_CONNECT_TIMEOUT", "5")
+    try:
+        timeout = max(0.0, float(timeout_raw))
+    except ValueError:
+        timeout = 5.0
+    deadline = time.monotonic() + timeout
+    last_err: str | None = None
+
+    while True:
+        if stop_check():
+            raise SystemExit(0)
+        sock_path = discover_wayland_socket()
+        if sock_path is not None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.connect(str(sock_path))
+                return sock
+            except OSError as exc:
+                sock.close()
+                last_err = f"connect({sock_path}): {exc}"
+        else:
+            last_err = "Wayland socket not found"
+
+        if time.monotonic() >= deadline:
+            raise RuntimeError(last_err or "unable to connect to Wayland compositor")
+        time.sleep(0.2)
+
+
+def pack_wl_string(text: str) -> bytes:
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) % 4
+    return struct.pack("=I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def unpack_wl_string(payload: bytes, offset: int) -> tuple[str, int]:
+    if offset + 4 > len(payload):
+        raise ValueError("truncated Wayland string length")
+    (slen,) = struct.unpack_from("=I", payload, offset)
+    offset += 4
+    if slen == 0:
+        return "", offset
+    aligned = (slen + 3) & ~3
+    if offset + aligned > len(payload):
+        raise ValueError("truncated Wayland string payload")
+    raw = payload[offset : offset + slen]
+    if raw.endswith(b"\x00"):
+        raw = raw[:-1]
+    return raw.decode("utf-8", errors="replace"), offset + aligned
+
+
+def pack_wl_msg(obj_id: int, opcode: int, payload: bytes = b"") -> bytes:
+    size = 8 + len(payload)
+    if size > 0xFFFF or (size & 3) != 0:
+        raise ValueError(f"invalid Wayland message size {size}")
+    return struct.pack("=II", obj_id, (size << 16) | (opcode & 0xFFFF)) + payload
+
+
+def pack_registry_bind(name: int, interface: str, version: int, new_id: int) -> bytes:
+    payload = (
+        struct.pack("=I", name)
+        + pack_wl_string(interface)
+        + struct.pack("=II", version, new_id)
+    )
+    return pack_wl_msg(WL_REGISTRY_ID, WL_REGISTRY_BIND_OP, payload)
+
+
+class WaylandProtocolError(RuntimeError):
+    pass
+
+
+def drain_messages(rxbuf: bytearray):
+    while len(rxbuf) >= 8:
+        obj_id, word1 = struct.unpack_from("=II", rxbuf, 0)
+        size = word1 >> 16
+        opcode = word1 & 0xFFFF
+        if size < 8:
+            raise WaylandProtocolError(f"invalid Wayland message size {size}")
+        if len(rxbuf) < size:
+            break
+        payload = bytes(rxbuf[8:size])
+        del rxbuf[:size]
+        yield obj_id, opcode, payload
+
+
+def main() -> int:
+    idle_seconds = parse_idle_seconds()
+    if idle_seconds <= 0:
+        return 0
+
+    kbd_path = find_kbd_backlight()
+    if kbd_path is None:
+        return 0
+    device = kbd_path.name
+    state_path = state_file_path()
+    pending_poll = parse_pending_poll_seconds()
+    pending_unlock_restore = False
+    next_pending_check = 0.0
+
+    # Recover cleanly if a previous instance died while idle-blanked.
+    if state_path.exists():
+        pending_unlock_restore = handle_resumed(kbd_path, device, state_path)
+        if pending_unlock_restore:
+            next_pending_check = time.monotonic() + pending_poll
+
+    stop_requested = False
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    old_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    sock: socket.socket | None = None
+    try:
+        try:
+            sock = connect_wayland(lambda: stop_requested)
+        except SystemExit:
+            return 0
+        except RuntimeError as exc:
+            log_err(str(exc))
+            return 1
+
+        # Request global registry and a sync callback to know when initial globals finish.
+        sock.sendall(
+            pack_wl_msg(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY_OP, struct.pack("=I", WL_REGISTRY_ID))
+            + pack_wl_msg(WL_DISPLAY_ID, WL_DISPLAY_SYNC_OP, struct.pack("=I", WL_CALLBACK_ID))
+        )
+
+        rxbuf = bytearray()
+        seat_global: tuple[int, int] | None = None
+        notifier_global: tuple[int, int] | None = None
+        subscribed = False
+        timeout_ms = min(idle_seconds * 1000, 0xFFFFFFFF)
+
+        while not stop_requested:
+            select_timeout: float | None = None
+            if pending_unlock_restore:
+                select_timeout = max(0.0, next_pending_check - time.monotonic())
+            try:
+                readable, _, _ = select.select([sock, wake_r], [], [], select_timeout)
+            except InterruptedError:
+                continue
+
+            if wake_r in readable:
+                try:
+                    os.read(wake_r, 64)
+                except OSError:
+                    pass
+                if stop_requested:
+                    break
+
+            if sock in readable:
+                try:
+                    chunk = sock.recv(4096)
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        continue
+                    log_err(f"Wayland socket read error: {exc}")
+                    return 1
+
+                if not chunk:
+                    if stop_requested:
+                        return 0
+                    log_err("Wayland compositor closed connection")
+                    return 1
+
+                rxbuf.extend(chunk)
+
+                for obj_id, opcode, payload in drain_messages(rxbuf):
+                    if obj_id == WL_DISPLAY_ID:
+                        if opcode == WL_DISPLAY_ERROR_EVT:
+                            err_obj, err_code = struct.unpack_from("=II", payload, 0)
+                            err_msg, _ = unpack_wl_string(payload, 8)
+                            log_err(f"Wayland protocol error on obj {err_obj} (code {err_code}): {err_msg}")
+                            return 1
+                        if opcode == WL_DISPLAY_DELETE_ID_EVT:
+                            continue
+                    elif obj_id == WL_REGISTRY_ID:
+                        if opcode == WL_REGISTRY_GLOBAL_EVT:
+                            g_name = struct.unpack_from("=I", payload, 0)[0]
+                            g_iface, off = unpack_wl_string(payload, 4)
+                            g_ver = struct.unpack_from("=I", payload, off)[0]
+                            if g_iface == "wl_seat" and seat_global is None:
+                                seat_global = (g_name, min(g_ver, 1))
+                            elif g_iface == "ext_idle_notifier_v1" and notifier_global is None:
+                                notifier_global = (g_name, min(g_ver, 2))
+                        elif opcode == WL_REGISTRY_GLOBAL_REMOVE_EVT:
+                            continue
+                    elif obj_id == WL_CALLBACK_ID and opcode == WL_CALLBACK_DONE_EVT and not subscribed:
+                        if seat_global is None or notifier_global is None:
+                            missing = []
+                            if seat_global is None:
+                                missing.append("wl_seat")
+                            if notifier_global is None:
+                                missing.append("ext_idle_notifier_v1")
+                            log_err(f"compositor does not advertise {', '.join(missing)}; exiting")
+                            return 0
+
+                        seat_name, seat_ver = seat_global
+                        not_name, not_ver = notifier_global
+                        notif_op = (
+                            IDLE_NOTIFIER_GET_INPUT_IDLE_OP
+                            if not_ver >= 2
+                            else IDLE_NOTIFIER_GET_IDLE_OP
+                        )
+                        sock.sendall(
+                            pack_registry_bind(seat_name, "wl_seat", seat_ver, WL_SEAT_ID)
+                            + pack_registry_bind(not_name, "ext_idle_notifier_v1", not_ver, IDLE_NOTIFIER_ID)
+                            + pack_wl_msg(
+                                IDLE_NOTIFIER_ID,
+                                notif_op,
+                                struct.pack("=III", IDLE_NOTIFICATION_ID, timeout_ms, WL_SEAT_ID),
+                            )
+                        )
+                        subscribed = True
+                    elif obj_id == IDLE_NOTIFICATION_ID:
+                        if opcode == IDLE_NOTIFICATION_IDLED_EVT:
+                            handle_idled(kbd_path, device, state_path)
+                        elif opcode == IDLE_NOTIFICATION_RESUMED_EVT:
+                            pending_unlock_restore = handle_resumed(kbd_path, device, state_path)
+                            if pending_unlock_restore:
+                                next_pending_check = time.monotonic() + pending_poll
+
+            if pending_unlock_restore and not stop_requested and time.monotonic() >= next_pending_check:
+                pending_unlock_restore = handle_resumed(kbd_path, device, state_path)
+                if pending_unlock_restore:
+                    next_pending_check = time.monotonic() + pending_poll
+
+        return 0
+    except WaylandProtocolError as exc:
+        log_err(str(exc))
+        return 1
+    finally:
+        handle_resumed(kbd_path, device, state_path)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        signal.set_wakeup_fd(old_wakeup_fd)
+        os.close(wake_r)
+        os.close(wake_w)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

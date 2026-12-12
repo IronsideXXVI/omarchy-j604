@@ -1,0 +1,341 @@
+#!/bin/bash
+# Manage logged-in users' CPU utilisation clamp (uclamp.min) floor on Apple
+# Silicon following the active power profile, while keeping pure idle
+# background user daemons at uclamp_min=0 so EAS places their periodic wakeups
+# on efficiency cores instead of waking performance cores.
+#
+# In balanced mode, the floor follows the smallest core's cpu_capacity (capped
+# at 768, falling back to 768 if no heterogeneous capacities exist) so tasks
+# can still run on efficiency cores instead of being forced onto performance
+# cores. Performance mode applies 1024; power-saver applies 0.
+#
+# Also tracks aurora.g16_submit_boost when present: performance writes 3
+# (high-priority GPU workers + full CPU floor) while balanced/power-saver
+# writes 1 (high-priority GPU workers without pinning all CPU cores).
+set -euo pipefail
+
+HW_CHECK_BIN=${OMARCHY_HW_CHECK_BIN:-omarchy-hw-apple-silicon}
+"$HW_CHECK_BIN" || exit 0
+
+UCLAMPSET_BIN=${OMARCHY_UCLAMPSET_BIN:-uclampset}
+POWERPROFILESCTL_BIN=${OMARCHY_POWERPROFILESCTL_BIN:-powerprofilesctl}
+LOGINCTL_BIN=${OMARCHY_LOGINCTL_BIN:-loginctl}
+PGREP_BIN=${OMARCHY_PGREP_BIN:-pgrep}
+DBUS_MONITOR_BIN=${OMARCHY_DBUS_MONITOR_BIN:-dbus-monitor}
+CPU_ROOT=${OMARCHY_CPU_ROOT:-${OMARCHY_CPU_SYSFS_DIR:-/sys/devices/system/cpu}}
+PROC_ROOT=${OMARCHY_PROC_ROOT:-/proc}
+FOLLOWUP_SECONDS=${OMARCHY_FLOOR_FOLLOWUP_SECONDS:-2}
+SESSION_COOLDOWN_SECONDS=${OMARCHY_FLOOR_SESSION_COOLDOWN_SECONDS:-15}
+G16_SUBMIT_BOOST_PATH=${OMARCHY_G16_SUBMIT_BOOST_PATH:-/sys/module/aurora/parameters/g16_submit_boost}
+
+# Pure low-CPU background user daemons that do not benefit from P-core clamping.
+# Matched against basename of argv[0] (or script argv for interpreters) in
+# /proc/<pid>/cmdline. Entries containing '*' use bash glob prefix matching.
+EXEMPT_PROCS=(
+  omarchy-mac-brightness-auto
+  omarchy-brightness-keyboard-auto
+  omarchy-kbd-backlight-idle
+  omarchy-j604-stay-awake-lid
+  omarchy-stay-awake-lid
+  omarchy-audio-asahi-mic-map
+  omarchy-audio-watchdog
+  owed
+  'omarchy-hyprland*'
+  'omarchy-hw-laptop*'
+  pipewire
+  pipewire-pulse
+  wireplumber
+  dbus-broker
+  dbus-broker-launch
+  xdg-desktop-portal
+  xdg-desktop-portal-hyprland
+  xdg-desktop-portal-gtk
+  hypridle
+  swayosd-server
+  mako
+  at-spi-bus-launcher
+  at-spi2-registryd
+)
+
+# A floor above a core's capacity tells the scheduler that no task fits on
+# that core, so every task is steered to the bigger cores. On Apple Silicon,
+# efficiency cores have lower capacity than 768 (about 460 to 530), so
+# balanced floors at the smallest core's capacity by default.
+smallest_core_capacity() {
+  local file capacity smallest=1024
+  for file in "$CPU_ROOT"/cpu[0-9]*/cpu_capacity; do
+    [[ -r $file ]] || continue
+    capacity=$(<"$file")
+    if [[ $capacity =~ ^[0-9]{1,4}$ ]] && (( 10#$capacity > 0 && 10#$capacity < smallest )); then
+      smallest=$(( 10#$capacity ))
+    fi
+  done
+  echo "$smallest"
+}
+
+balanced_floor() {
+  local floor=${OMARCHY_POWERPROFILES_FLOOR_BALANCED:-smallest-core} smallest
+  if [[ $floor == "smallest-core" ]]; then
+    smallest=$(smallest_core_capacity)
+    floor=$(( smallest < 768 ? smallest : 768 ))
+  fi
+  # Read as decimal: at most four digits cannot overflow, and 10# keeps a
+  # leading zero from being taken as octal.
+  if [[ ! $floor =~ ^[0-9]{1,4}$ ]] || (( 10#$floor > 1024 )); then
+    floor=768
+  fi
+  echo "$(( 10#$floor ))"
+}
+
+floor_for_profile() {
+  case $1 in
+    performance) echo 1024 ;;
+    balanced) balanced_floor ;;
+    *) echo 0 ;;
+  esac
+}
+
+is_exempt_name() {
+  local name=$1 e
+  for e in "${EXEMPT_PROCS[@]}"; do
+    # shellcheck disable=SC2053
+    [[ $name == $e ]] && return 0
+  done
+  return 1
+}
+
+is_interpreter_name() {
+  case $1 in
+    sh|bash|dash|zsh|env|python|python[0-9]*) return 0 ;;
+  esac
+  return 1
+}
+
+is_exempt_pid() {
+  local pdir="$PROC_ROOT/$1" arg0 arg1 name0 name1 i
+  local -a args=()
+
+  [[ -d $pdir && -r $pdir/cmdline ]] || return 1
+
+  while IFS= read -r -d '' arg0 || [[ -n $arg0 ]]; do
+    args+=("$arg0")
+    (( ${#args[@]} >= 4 )) && break
+  done <"$pdir/cmdline" 2>/dev/null || true
+  (( ${#args[@]} >= 1 )) || return 1
+
+  name0=${args[0]##*/}
+  if is_exempt_name "$name0"; then
+    return 0
+  elif is_interpreter_name "$name0" && (( ${#args[@]} >= 2 )); then
+    i=1
+    while (( i < ${#args[@]} )); do
+      arg1=${args[i]}
+      i=$((i + 1))
+      [[ $arg1 == -* ]] && continue
+      name1=${arg1##*/}
+      if [[ $name0 == env ]] && is_interpreter_name "$name1"; then
+        continue
+      fi
+      if is_exempt_name "$name1"; then
+        return 0
+      fi
+      break
+    done
+  fi
+  return 1
+}
+
+exempt_background_daemons() {
+  local pdir pid uid_line uid
+
+  command -v "$UCLAMPSET_BIN" >/dev/null 2>&1 || return 0
+
+  for pdir in "$PROC_ROOT"/[0-9]*; do
+    [[ -d $pdir && -r $pdir/status && -r $pdir/cmdline ]] || continue
+    pid=${pdir##*/}
+    uid=""
+    while IFS= read -r uid_line; do
+      if [[ $uid_line == Uid:* ]]; then
+        IFS=$' \t' read -r _ uid _ <<<"$uid_line"
+        break
+      fi
+    done <"$pdir/status" 2>/dev/null || continue
+    [[ $uid =~ ^[0-9]+$ ]] && (( uid >= 1000 )) || continue
+
+    if is_exempt_pid "$pid"; then
+      "$UCLAMPSET_BIN" -m 0 -a -p "$pid" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+apply_floor() {
+  local floor=$1 uid pid target_floor
+  local -a users=() pids=()
+
+  command -v "$UCLAMPSET_BIN" >/dev/null 2>&1 || return 0
+  mapfile -t users < <("$LOGINCTL_BIN" list-users --no-legend 2>/dev/null | awk '{ print $1 }')
+
+  for uid in "${users[@]}"; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    mapfile -t pids < <("$PGREP_BIN" -U "$uid" 2>/dev/null || true)
+    for pid in "${pids[@]}"; do
+      [[ $pid =~ ^[0-9]+$ ]] || continue
+      target_floor=$floor
+      if (( floor > 0 )) && is_exempt_pid "$pid"; then
+        target_floor=0
+      fi
+      # A process can exit between the listing and the write
+      "$UCLAMPSET_BIN" -m "$target_floor" -a -p "$pid" >/dev/null 2>&1 || true
+    done
+  done
+}
+
+gpu_boost_for_profile() {
+  case $1 in
+    performance) echo 3 ;;
+    *) echo 1 ;;
+  esac
+}
+
+apply_gpu_boost() {
+  local target current=""
+  [[ -w $G16_SUBMIT_BOOST_PATH ]] || return 0
+  target=$(gpu_boost_for_profile "$1")
+  if [[ -r $G16_SUBMIT_BOOST_PATH ]]; then
+    current=$(<"$G16_SUBMIT_BOOST_PATH") || current=""
+    current=${current//[[:space:]]/}
+  fi
+  [[ $current == "$target" ]] && return 0
+  printf '%s\n' "$target" >"$G16_SUBMIT_BOOST_PATH" 2>/dev/null || true
+}
+
+apply_profile_floor() {
+  local profile floor
+  profile=$("$POWERPROFILESCTL_BIN" get 2>/dev/null) || profile=""
+  floor=$(floor_for_profile "$profile")
+  apply_floor "$floor"
+  apply_gpu_boost "$profile"
+}
+
+followup_pid=""
+dbus_pid=""
+dbus_fd=""
+
+cancel_followup() {
+  if [[ -n $followup_pid ]]; then
+    kill "$followup_pid" 2>/dev/null || true
+    wait "$followup_pid" 2>/dev/null || true
+    followup_pid=""
+  fi
+}
+
+cleanup_monitor() {
+  trap - INT TERM
+  cancel_followup
+  if [[ -n $dbus_pid ]]; then
+    kill "$dbus_pid" 2>/dev/null || true
+    wait "$dbus_pid" 2>/dev/null || true
+    dbus_pid=""
+  fi
+  if [[ -n $dbus_fd ]]; then
+    exec {dbus_fd}<&- || true
+    dbus_fd=""
+  fi
+  apply_floor 0
+  apply_gpu_boost balanced
+  exit 0
+}
+
+schedule_exempt_followup() {
+  cancel_followup
+  [[ -n $FOLLOWUP_SECONDS && $FOLLOWUP_SECONDS != 0 && $FOLLOWUP_SECONDS != 0.0 ]] || return 0
+  (
+    trap 'exit 0' TERM INT
+    local nap_fd
+    exec {nap_fd}<> <(:)
+    read -r -t "$FOLLOWUP_SECONDS" -u "$nap_fd" || :
+    exec {nap_fd}<&- || true
+    exempt_background_daemons
+  ) &
+  followup_pid=$!
+}
+
+seated_sessions() {
+  "$LOGINCTL_BIN" list-sessions --no-legend 2>/dev/null | awk '
+    NF >= 4 && $4 != "" && $4 != "-" { print $1 }
+  ' | sort | paste -sd ',' -
+}
+
+monitor() {
+  local line listening=0 profile floor
+  local last_session_apply=-999999 known_seated="" cur_seated="" all_sessions=""
+
+  trap cleanup_monitor INT TERM
+
+  exec {dbus_fd}< <(
+    exec "$DBUS_MONITOR_BIN" --system \
+      "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/UPower/PowerProfiles'" \
+      "type='signal',interface='org.freedesktop.login1.Manager',member='SessionNew'" \
+      2>/dev/null
+  )
+  dbus_pid=$!
+
+  # dbus-monitor prints its first line once it is listening, so the first
+  # floor is applied then: a profile change before it would be missed.
+  while IFS= read -r -u "$dbus_fd" line; do
+    if (( !listening )) || [[ $line == signal* && ($line == *member=PropertiesChanged* || $line == *member=SessionNew*) ]]; then
+      if (( listening )) && [[ $line == *member=SessionNew* ]]; then
+        # Coalesce rapid SessionNew bursts (e.g. repeated SSH logins).
+        if [[ $SESSION_COOLDOWN_SECONDS =~ ^[0-9]+$ ]] && (( SESSION_COOLDOWN_SECONDS > 0 && SECONDS - last_session_apply < SESSION_COOLDOWN_SECONDS )); then
+          continue
+        fi
+        # Ignore non-seated (e.g. SSH/remote) sessions when loginctl reports sessions.
+        all_sessions=$("$LOGINCTL_BIN" list-sessions --no-legend 2>/dev/null || true)
+        if [[ -n $all_sessions ]]; then
+          cur_seated=$(seated_sessions)
+          if [[ $cur_seated == "$known_seated" ]]; then
+            continue
+          fi
+          known_seated=$cur_seated
+        fi
+        last_session_apply=$SECONDS
+      elif (( !listening )); then
+        known_seated=$(seated_sessions)
+        last_session_apply=$SECONDS
+      fi
+      listening=1
+      profile=$("$POWERPROFILESCTL_BIN" get 2>/dev/null) || profile=""
+      floor=$(floor_for_profile "$profile")
+      apply_floor "$floor"
+      apply_gpu_boost "$profile"
+      if (( floor > 0 )); then
+        schedule_exempt_followup
+      else
+        cancel_followup
+      fi
+    fi
+  done
+
+  cancel_followup
+  wait "$dbus_pid" 2>/dev/null || true
+  exec {dbus_fd}<&- || true
+  dbus_pid=""
+  dbus_fd=""
+  # The monitor only ends if it lost the bus; fail so the service restarts it.
+  echo "The D-Bus monitor stopped" >&2
+  return 1
+}
+
+case ${1:-monitor} in
+  monitor) monitor ;;
+  apply) apply_profile_floor ;;
+  release)
+    apply_floor 0
+    apply_gpu_boost balanced
+    ;;
+  --exempt-once) exempt_background_daemons ;;
+  *)
+    echo "Usage: powerprofiles-floor-monitor [monitor|apply|release|--exempt-once]" >&2
+    exit 1
+    ;;
+esac
