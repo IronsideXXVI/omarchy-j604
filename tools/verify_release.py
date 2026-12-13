@@ -19,7 +19,8 @@ REL = sys.argv[1]
 DB_DIR = sys.argv[2]
 UP_PKGS = sys.argv[3]
 
-EXPECTED_31 = {
+EXPECTED_32 = {
+    "alsa-ucm-conf-aurora": "10.aurora5-1.604",
     "aquamarine": "0.16.0-1.7604",
     "btop": "1.4.8-1.605",
     "hyprland": "0.57.2-18.604",
@@ -37,11 +38,11 @@ EXPECTED_31 = {
     "j604-keyring": "20261106-1",
     "aura": "1.0.0b20-1.622",
     "uboot-aurora": "2026.07.aurora12-1.605",
-    "aurora-audio": "4.1.aurora4-1.607",
+    "aurora-audio": "4.1.aurora5-1.608",
     "aurora-fwextract": "0.9.2-2.610",
     "avd-fw": "0.2.aurora4-1.613",
     "omarchy-j604-config": "1.0.0-15",
-    "omarchy-mac": "0.2.13-5.605",
+    "omarchy-mac": "0.2.13-5.606",
     "omarchy-mac-boot": "20261206-1.604",
     "alsa-card-profiles": "1:1.6.12-1.605",
     "gst-plugin-pipewire": "1:1.6.12-1.605",
@@ -203,16 +204,16 @@ def version_satisfies(have_ver, op, req_ver):
     raise ValueError(op)
 
 
-print("=== 1. VERIFY j604.db STRUCTURE, 31 ENTRIES, PGPSIG, COLON-FREE FILENAMES ===")
+print("=== 1. VERIFY j604.db STRUCTURE, 32 ENTRIES, PGPSIG, COLON-FREE FILENAMES ===")
 j604_pkgs, _ = load_db(os.path.join(REL, "j604.db"))
 j604_fpkgs, j604_files = load_db(os.path.join(REL, "j604.files"))
 
-assert len(j604_pkgs) == 31, f"Expected 31 entries in j604.db, got {len(j604_pkgs)}"
-assert set(j604_pkgs.keys()) == set(EXPECTED_31.keys()), (
-    f"Mismatch: extra={set(j604_pkgs)-set(EXPECTED_31)}, missing={set(EXPECTED_31)-set(j604_pkgs)}"
+assert len(j604_pkgs) == 32, f"Expected 32 entries in j604.db, got {len(j604_pkgs)}"
+assert set(j604_pkgs.keys()) == set(EXPECTED_32.keys()), (
+    f"Mismatch: extra={set(j604_pkgs)-set(EXPECTED_32)}, missing={set(EXPECTED_32)-set(j604_pkgs)}"
 )
 
-for name, exp_ver in sorted(EXPECTED_31.items()):
+for name, exp_ver in sorted(EXPECTED_32.items()):
     info = j604_pkgs[name]
     got_ver = info["VERSION"][0]
     fn = info["FILENAME"][0]
@@ -235,7 +236,7 @@ mesa_needed = scan_pkg_elf_needed(os.path.join(REL, mesa_fn))
 llvm_libs = [s for s in mesa_needed if "LLVM" in s]
 print(f"mesa-aurora ({j604_pkgs['mesa-aurora']['VERSION'][0]}) LLVM DT_NEEDED: {llvm_libs}")
 assert "libLLVM.so.23.1" in llvm_libs, f"Expected libLLVM.so.23.1 in mesa-aurora, got {llvm_libs}"
-print("PASS: 31/31 entries, exact versions, colon-free filenames, %PGPSIG% byte-matches .sig, mesa-aurora links libLLVM.so.23.1")
+print("PASS: 32/32 entries, exact versions, colon-free filenames, %PGPSIG% byte-matches .sig, mesa-aurora links libLLVM.so.23.1")
 
 
 print("\n=== 2. OFFLINE DEPENDENCY RESOLUTION AGAINST STABLE, RC, AND EDGE ===")
@@ -303,7 +304,7 @@ for channel, alarm_chan in (("stable", "stable"), ("rc", "stable"), ("edge", "ed
             if not ok:
                 rev_missing.append((f"{rp}@{rname}", dep, cands))
 
-    print(f"[{channel}] checked {checked} deps across 31 [j604] pkgs: missing={len(missing)} | rev-dep check ({len(rev_check_pkgs)} key upstream pkgs): missing={len(rev_missing)}")
+    print(f"[{channel}] checked {checked} deps across 32 [j604] pkgs: missing={len(missing)} | rev-dep check ({len(rev_check_pkgs)} key upstream pkgs): missing={len(rev_missing)}")
     for item in missing:
         print(f"  MISSING ({channel}): {item}")
     for item in rev_missing:
