@@ -481,7 +481,7 @@ else
 fi
 
 if [[ -n "${REAL_USER:-}" && -n "${REAL_UID:-}" && -d "/run/user/$REAL_UID" ]]; then
-  for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service omarchy-kbd-backlight-idle.service omarchy-browser-prewarm.service; do
+  for usvc in pipewire.service wireplumber.service omarchy-mac-brightness-auto.service omarchy-brightness-keyboard-auto.service omarchy-kbd-backlight-idle.service omarchy-j604-screensaver-inhibit.service omarchy-browser-prewarm.service; do
     ustate="$(run_as_user env XDG_RUNTIME_DIR="/run/user/$REAL_UID" systemctl --user is-active "$usvc" 2>/dev/null || true)"
     if [[ "$ustate" == "active" ]]; then
       ok "User service active: $usvc"
@@ -616,6 +616,7 @@ for cfg in \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
   /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
   /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/10-j604-wait-tray.conf \
+  /usr/lib/systemd/user/omarchy-j604-screensaver-inhibit.service \
   /usr/share/omarchy-j604/hypr/bounded-gestures.lua \
   /usr/share/omarchy-j604/hypr/macos-trackpad.lua \
   /usr/share/omarchy-j604/hypr/keybindings-platform-mods.lua \
@@ -631,6 +632,12 @@ if [[ -x /usr/libexec/omarchy-j604-wait-tray ]]; then
   ok "Browser prewarm tray readiness helper present: /usr/libexec/omarchy-j604-wait-tray"
 else
   fail "Missing executable /usr/libexec/omarchy-j604-wait-tray"
+fi
+
+if [[ -x /usr/libexec/omarchy-j604-screensaver-inhibit && -x /usr/libexec/omarchy-j604-wl-inhibit ]]; then
+  ok "Session-persistent screensaver inhibit daemon & Wayland helper present"
+else
+  fail "Missing executable /usr/libexec/omarchy-j604-screensaver-inhibit or /usr/libexec/omarchy-j604-wl-inhibit"
 fi
 
 if [[ -f /usr/share/omarchy-platform/key-names ]] && grep -Eq '^[[:space:]]*ALT[[:space:]]+OPT[[:space:]]*$' /usr/share/omarchy-platform/key-names; then

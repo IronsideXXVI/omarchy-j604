@@ -41,7 +41,7 @@ EXPECTED_32 = {
     "aurora-audio": "4.1.aurora5-1.608",
     "aurora-fwextract": "0.9.2-2.610",
     "avd-fw": "0.2.aurora4-1.613",
-    "omarchy-j604-config": "1.0.0-15",
+    "omarchy-j604-config": "1.0.0-16",
     "omarchy-mac": "0.2.13-5.606",
     "omarchy-mac-boot": "20261206-1.604",
     "alsa-card-profiles": "1:1.6.12-1.605",

@@ -1,0 +1,415 @@
+#!/usr/bin/python3
+"""Session-persistent org.freedesktop.ScreenSaver idle inhibitor daemon.
+
+Owns org.freedesktop.ScreenSaver across omarchy-shell restarts so active
+browser/player wake-lock cookies are preserved, and drives Wayland
+zwp_idle_inhibit_manager_v1 directly via omarchy-j604-wl-inhibit.
+
+Only org.freedesktop.ScreenSaver is owned. org.freedesktop.PowerManagement is
+intentionally left unowned so background audio, downloads, and WebRTC do not
+prevent screensaver or lock.
+"""
+
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import warnings
+
+import gi
+
+warnings.filterwarnings("ignore", message=".*register_object is deprecated.*")
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gio, GLib, GLibUnix  # noqa: E402
+
+BUS_NAME = "org.freedesktop.ScreenSaver"
+SCREENSAVER_PATHS = ("/org/freedesktop/ScreenSaver", "/ScreenSaver")
+INTROSPECT_IFACE = "org.omarchy.ScreenSaverInhibit"
+INTROSPECT_PATH = "/org/omarchy/ScreenSaverInhibit"
+
+DEFAULT_WL_INHIBIT_BIN = "/usr/libexec/omarchy-j604-wl-inhibit"
+DEFAULT_RETRY_SEC = 2.0
+
+MAX_INHIBITORS = 256
+MAX_TEXT = 4096
+NO_SESSION_BUS_EXIT = 78
+
+SCREENSAVER_INTERFACE = Gio.DBusNodeInfo.new_for_xml("""
+<node>
+  <interface name="org.freedesktop.ScreenSaver">
+    <method name="Inhibit">
+      <arg name="application_name" type="s" direction="in"/>
+      <arg name="reason_for_inhibit" type="s" direction="in"/>
+      <arg name="cookie" type="u" direction="out"/>
+    </method>
+    <method name="UnInhibit">
+      <arg name="cookie" type="u" direction="in"/>
+    </method>
+  </interface>
+</node>
+""").interfaces[0]
+
+INTROSPECT_INTERFACE = Gio.DBusNodeInfo.new_for_xml("""
+<node>
+  <interface name="org.omarchy.ScreenSaverInhibit">
+    <method name="GetInhibitors">
+      <arg name="state" type="s" direction="out"/>
+    </method>
+    <signal name="Changed">
+      <arg name="state" type="s"/>
+    </signal>
+  </interface>
+</node>
+""").interfaces[0]
+
+
+def _close_stdin(proc: subprocess.Popen) -> None:
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.stdin = None
+
+
+class WlInhibitController:
+    """Supervises omarchy-j604-wl-inhibit with bounded backoff on helper exit."""
+
+    def __init__(self, bin_path: str, retry_sec: float = DEFAULT_RETRY_SEC) -> None:
+        self.bin_path = bin_path.strip()
+        self.enabled = bool(self.bin_path) and self.bin_path.lower() != "none"
+        self.retry_ms = max(50, int(retry_sec * 1000))
+        self.desired = False
+        self.active_sent: bool | None = None
+        self.proc: subprocess.Popen | None = None
+        self.watch_id: int | None = None
+        self.retry_id: int | None = None
+        self.stopping = False
+
+    def set_inhibited(self, want: bool) -> None:
+        self.desired = bool(want)
+        if not self.enabled or self.stopping:
+            return
+        if self.desired:
+            if self.proc is None:
+                if self.retry_id is None:
+                    self._start_and_sync()
+            elif self.active_sent is not True:
+                self._send(True)
+        else:
+            self._cancel_retry()
+            if self.proc is not None and self.active_sent is not False:
+                self._send(False)
+
+    def _start_and_sync(self) -> None:
+        if self.stopping or not self.enabled:
+            return
+        try:
+            proc = subprocess.Popen(
+                [self.bin_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                close_fds=True,
+            )
+        except OSError:
+            if self.desired and not self.stopping:
+                self._schedule_retry()
+            return
+
+        self.proc = proc
+        self.active_sent = None
+        self.watch_id = GLib.child_watch_add(
+            GLib.PRIORITY_DEFAULT, proc.pid, self._on_child_exit, proc
+        )
+        if self.desired:
+            self._send(True)
+
+    def _send(self, want: bool) -> None:
+        if self.proc is None or self.proc.stdin is None:
+            return
+        try:
+            self.proc.stdin.write("1\n" if want else "0\n")
+            self.proc.stdin.flush()
+            self.active_sent = want
+        except (BrokenPipeError, OSError):
+            _close_stdin(self.proc)
+            self.active_sent = None
+
+    def _on_child_exit(self, _pid: int, _wait_status: int, proc: subprocess.Popen) -> None:
+        if self.proc is proc:
+            _close_stdin(proc)
+            self.proc = None
+            self.watch_id = None
+            self.active_sent = None
+            if self.desired and not self.stopping:
+                self._schedule_retry()
+
+    def _schedule_retry(self) -> None:
+        if self.retry_id is not None or self.stopping or not self.desired:
+            return
+        self.retry_id = GLib.timeout_add(self.retry_ms, self._on_retry)
+
+    def _cancel_retry(self) -> None:
+        if self.retry_id is not None:
+            GLib.source_remove(self.retry_id)
+            self.retry_id = None
+
+    def _on_retry(self) -> bool:
+        self.retry_id = None
+        if self.desired and not self.stopping and self.proc is None:
+            self._start_and_sync()
+        return GLib.SOURCE_REMOVE
+
+    def shutdown(self) -> None:
+        self.stopping = True
+        self.desired = False
+        self._cancel_retry()
+        if self.watch_id is not None:
+            GLib.source_remove(self.watch_id)
+            self.watch_id = None
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            if self.active_sent and proc.stdin is not None:
+                try:
+                    proc.stdin.write("0\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+            _close_stdin(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        self.active_sent = None
+
+
+class ScreenSaverDaemon:
+    """D-Bus org.freedesktop.ScreenSaver owner and inhibitor tracker."""
+
+    def __init__(self, connection: Gio.DBusConnection, wl_ctrl: WlInhibitController) -> None:
+        self.connection = connection
+        self.wl_ctrl = wl_ctrl
+        self.inhibitors: dict[int, dict[str, str]] = {}
+        self.owner_watches: dict[str, int] = {}
+        self.next_cookie = random.randint(1, 0x7FFFFFFF)
+        self.name_owned = False
+        self.own_id: int | None = None
+        self.reg_ids: list[int] = []
+
+    def start(self) -> None:
+        for path in SCREENSAVER_PATHS:
+            rid = self.connection.register_object(
+                path, SCREENSAVER_INTERFACE, self._on_screensaver_call
+            )
+            self.reg_ids.append(rid)
+
+        rid = self.connection.register_object(
+            INTROSPECT_PATH, INTROSPECT_INTERFACE, self._on_introspect_call
+        )
+        self.reg_ids.append(rid)
+
+        self.own_id = Gio.bus_own_name_on_connection(
+            self.connection,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            self._on_name_acquired,
+            self._on_name_lost,
+        )
+
+    def stop(self) -> None:
+        self._clear_all_watches()
+        self.inhibitors.clear()
+        self.wl_ctrl.shutdown()
+        if self.own_id is not None:
+            Gio.bus_unown_name(self.own_id)
+            self.own_id = None
+        for rid in self.reg_ids:
+            try:
+                self.connection.unregister_object(rid)
+            except GLib.Error:
+                pass
+        self.reg_ids.clear()
+
+    def _allocate_cookie(self) -> int:
+        while self.next_cookie in self.inhibitors or self.next_cookie == 0:
+            self.next_cookie = (self.next_cookie % 0x7FFFFFFF) + 1
+        cookie = self.next_cookie
+        self.next_cookie = (self.next_cookie % 0x7FFFFFFF) + 1
+        return cookie
+
+    def _state_json(self) -> str:
+        payload = {
+            "inhibitors": [
+                {"app": item["app"], "reason": item["reason"]}
+                for item in self.inhibitors.values()
+            ]
+        }
+        return json.dumps(payload)
+
+    def _sync_state(self) -> None:
+        self.wl_ctrl.set_inhibited(bool(self.inhibitors))
+        try:
+            self.connection.emit_signal(
+                None,
+                INTROSPECT_PATH,
+                INTROSPECT_IFACE,
+                "Changed",
+                GLib.Variant("(s)", (self._state_json(),)),
+            )
+        except GLib.Error:
+            pass
+
+    def _watch_owner(self, owner: str) -> None:
+        if not owner or owner in self.owner_watches:
+            return
+        wid = Gio.bus_watch_name_on_connection(
+            self.connection,
+            owner,
+            Gio.BusNameWatcherFlags.NONE,
+            None,
+            self._on_owner_vanished,
+        )
+        self.owner_watches[owner] = wid
+
+    def _maybe_unwatch_owner(self, owner: str) -> None:
+        if any(item["owner"] == owner for item in self.inhibitors.values()):
+            return
+        wid = self.owner_watches.pop(owner, None)
+        if wid is not None:
+            Gio.bus_unwatch_name(wid)
+
+    def _clear_all_watches(self) -> None:
+        for wid in self.owner_watches.values():
+            Gio.bus_unwatch_name(wid)
+        self.owner_watches.clear()
+
+    def _on_owner_vanished(self, _connection: Gio.DBusConnection, owner: str) -> None:
+        wid = self.owner_watches.pop(owner, None)
+        if wid is not None:
+            Gio.bus_unwatch_name(wid)
+        gone = [
+            cookie
+            for cookie, item in self.inhibitors.items()
+            if item["owner"] == owner
+        ]
+        if not gone:
+            return
+        for cookie in gone:
+            del self.inhibitors[cookie]
+        self._sync_state()
+
+    def _on_screensaver_call(
+        self,
+        _connection: Gio.DBusConnection,
+        sender: str,
+        _path: str,
+        _interface: str,
+        method: str,
+        params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        if method == "Inhibit":
+            if len(self.inhibitors) >= MAX_INHIBITORS:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.LimitsExceeded",
+                    "too many outstanding inhibits",
+                )
+                return
+            app, reason = params.unpack()
+            cookie = self._allocate_cookie()
+            self.inhibitors[cookie] = {
+                "app": str(app)[:MAX_TEXT],
+                "reason": str(reason)[:MAX_TEXT],
+                "owner": sender,
+            }
+            self._watch_owner(sender)
+            self._sync_state()
+            invocation.return_value(GLib.Variant("(u)", (cookie,)))
+        elif method == "UnInhibit":
+            (cookie,) = params.unpack()
+            invocation.return_value(None)
+            item = self.inhibitors.get(cookie)
+            if item is not None and item["owner"] == sender:
+                del self.inhibitors[cookie]
+                self._maybe_unwatch_owner(sender)
+                self._sync_state()
+
+    def _on_introspect_call(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _interface: str,
+        method: str,
+        _params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        if method == "GetInhibitors":
+            invocation.return_value(GLib.Variant("(s)", (self._state_json(),)))
+
+    def _on_name_acquired(self, _connection: Gio.DBusConnection, _name: str) -> None:
+        self.name_owned = True
+
+    def _on_name_lost(self, _connection: Gio.DBusConnection, _name: str) -> None:
+        if self.name_owned:
+            self.name_owned = False
+            if self.inhibitors:
+                self._clear_all_watches()
+                self.inhibitors.clear()
+                self._sync_state()
+
+
+def main() -> int:
+    try:
+        connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error:
+        return NO_SESSION_BUS_EXIT
+
+    connection.set_exit_on_close(False)
+
+    wl_bin = os.environ.get("OMARCHY_WL_INHIBIT_BIN", DEFAULT_WL_INHIBIT_BIN)
+    try:
+        retry_sec = float(
+            os.environ.get("OMARCHY_WL_INHIBIT_RETRY_SEC", str(DEFAULT_RETRY_SEC))
+        )
+    except ValueError:
+        retry_sec = DEFAULT_RETRY_SEC
+
+    wl_ctrl = WlInhibitController(wl_bin, retry_sec=retry_sec)
+    daemon = ScreenSaverDaemon(connection, wl_ctrl)
+    loop = GLib.MainLoop()
+
+    def quit_loop(*_args) -> bool:
+        if loop.is_running():
+            loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    connection.connect("closed", lambda *_args: quit_loop())
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_loop)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_loop)
+
+    daemon.start()
+    try:
+        loop.run()
+    finally:
+        daemon.stop()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
