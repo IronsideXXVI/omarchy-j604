@@ -514,7 +514,7 @@ int main(void)
 	int main_fb_ok = 1;
 	if (!camerad_main_map_uv(&gm_fb, 0.5f, 0.5f, &msu, &msv) ||
 	    fabs((double)msu - 0.5) > 1e-4 ||
-	    fabs((double)msv - ((1360.0 - 606.0) / 1512.0)) > 1e-4)
+	    fabs((double)msv - ((1360.0 - 684.0) / 1512.0)) > 1e-4)
 		main_fb_ok = 0;
 	for (int c = 0; c < 4; c++) {
 		float cu = 0.0f, cv = 0.0f;
@@ -523,14 +523,14 @@ int main(void)
 			main_fb_ok = 0;
 	}
 
-	/* Legacy fallback: main_fov_deg = 0.0 matches preset0 (176, 606, 2688, 1512) & 1080p identity */
+	/* Legacy fallback: main_fov_deg = 0.0 matches preset0 (176, 684, 2688, 1512) & 1080p identity */
 	camerad_config_defaults(&cfg_main_legacy);
 	cfg_main_legacy.main_fov_deg = 0.0f;
 	camerad_compute_geom(&cfg_main_legacy, sw, sh, &gm_leg3040);
 	camerad_main_map_uv(&gm_leg3040, 0.0f, 0.0f, &msu, &msv);
-	double crop_err_tl = hypot((double)msu * sw - 176.0, (double)msv * sh - 606.0);
+	double crop_err_tl = hypot((double)msu * sw - 176.0, (double)msv * sh - 684.0);
 	camerad_main_map_uv(&gm_leg3040, 1.0f, 1.0f, &msu, &msv);
-	double crop_err_br = hypot((double)msu * sw - (176.0 + 2688.0), (double)msv * sh - (606.0 + 1512.0));
+	double crop_err_br = hypot((double)msu * sw - (176.0 + 2688.0), (double)msv * sh - (684.0 + 1512.0));
 
 	camerad_compute_geom(&cfg_main_legacy, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT, &gm_leg1080);
 	float l0u = 0.0f, l0v = 0.0f, l1u = 0.0f, l1v = 0.0f;
@@ -540,6 +540,159 @@ int main(void)
 			 camerad_main_map_uv(&gm_leg1080, 1.0f, 1.0f, &l1u, &l1v) &&
 			 fabsf(l0u) < 1e-5f && fabsf(l0v) < 1e-5f &&
 			 fabsf(l1u - 1.0f) < 1e-5f && fabsf(l1v - 1.0f) < 1e-5f);
+
+	/*
+	 * 5. Apple H17 0x7002 (ver 0xc306) factory lens calibration parser &
+	 *    rectilinear projection verification:
+	 *    - Synthetic probe-time blob (unset +0x880/+0x890) derives cx/cy cleanly
+	 *    - Center maps to (cx_px, cy_px) within 0.01 px
+	 *    - 7x5 straight 3D grid projects to straight lines (< 0.05 px analytic, < 0.30 px rendered)
+	 *    - 68-deg HFOV samples >2000x1100 sensor pixels (true supersampling > 1080p)
+	 *    - Wide FOV (100 deg) past polynomial fold-back safely falls back to equidistant
+	 *    - Truncated/bad-version blobs are rejected
+	 */
+	int factory_ok = 1;
+	double fac_cen_err = 999.0, fac_analytic_max = 999.0, fac_render_max = 999.0;
+	double fac_span_x = 0.0, fac_span_y = 0.0;
+	{
+		uint8_t blob[4376];
+		struct isp_lens_calib cal;
+		uint32_t ver = 0xc306u;
+		double fx_mm = 1.371772289;
+		double fy_mm = 1.367100000;
+		double cx_mm = 0.00687778;
+		double cy_mm = -0.13568497;
+		double pitch_mm = 0.00089990234;
+		double ref_radius_mm = 1.3844367;
+		static const double poly[8] = {
+			0.0, -9.395953, 3.825745, 15.921083,
+			-14.783312, 4.167458, -0.047827, -0.094569
+		};
+		memset(blob, 0, sizeof(blob));
+		memcpy(blob + 0x0010, &ver, 4);
+		memcpy(blob + 0x0014, &fx_mm, 8);
+		memcpy(blob + 0x001c, &fy_mm, 8);
+		memcpy(blob + 0x0024, &cx_mm, 8);
+		memcpy(blob + 0x002c, &cy_mm, 8);
+		for (int i = 0; i < 8; i++)
+			memcpy(blob + 0x0044 + (size_t)i * 8u, &poly[i], 8);
+		memcpy(blob + 0x019c, &ref_radius_mm, 8);
+		memcpy(blob + 0x06f0, &pitch_mm, 8);
+		/* Leave +0x880/+0x890 unset (like probe-time blob) */
+		uint32_t bad_aw = 21586u, bad_ah = 21323u;
+		memcpy(blob + 0x0880, &bad_aw, 4);
+		memcpy(blob + 0x0884, &bad_ah, 4);
+
+		if (camerad_parse_distortion_blob(&cal, blob, sizeof(blob)) != 0 ||
+		    !cal.valid ||
+		    fabs(cal.cx_px - (1519.0 + 0.00687778 / 0.00089990234)) > 0.05 ||
+		    fabs(cal.cy_px - (1511.0 - 0.13568497 / 0.00089990234)) > 0.05) {
+			factory_ok = 0;
+		}
+		/* Reject truncated and bad-version blobs */
+		if (camerad_parse_distortion_blob(&cal, blob, 64) == 0)
+			factory_ok = 0;
+		uint32_t bad_ver = 0x1234u;
+		memcpy(blob + 0x0010, &bad_ver, 4);
+		if (camerad_parse_distortion_blob(&cal, blob, sizeof(blob)) == 0)
+			factory_ok = 0;
+		memcpy(blob + 0x0010, &ver, 4);
+		camerad_parse_distortion_blob(&cal, blob, sizeof(blob));
+
+		struct camerad_config cfg_fac;
+		struct camerad_geom gm_fac;
+		camerad_config_defaults(&cfg_fac);
+		cfg_fac.calib = cal;
+		camerad_compute_geom(&cfg_fac, sw, sh, &gm_fac);
+		if (!gm_fac.main_use_factory)
+			factory_ok = 0;
+
+		float fsu = 0.0f, fsv = 0.0f;
+		if (!camerad_main_map_uv(&gm_fac, 0.5f, 0.5f, &fsu, &fsv))
+			factory_ok = 0;
+		fac_cen_err = hypot((double)fsu * sw - cal.cx_px, (double)fsv * sh - cal.cy_px);
+
+		float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
+		camerad_main_map_uv(&gm_fac, 0.0f, 0.5f, &u0, &v0);
+		camerad_main_map_uv(&gm_fac, 1.0f, 0.5f, &u1, &v1);
+		fac_span_x = (double)(u1 - u0) * sw;
+		camerad_main_map_uv(&gm_fac, 0.5f, 0.0f, &u0, &v0);
+		camerad_main_map_uv(&gm_fac, 0.5f, 1.0f, &u1, &v1);
+		fac_span_y = (double)(v1 - v0) * sh;
+		if (fac_span_x < 2000.0 || fac_span_y < 1100.0)
+			factory_ok = 0;
+
+		/* 7x5 straight-line rectilinear grid check with factory polynomial */
+		uint8_t *fac_dst = malloc((size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT * 3u / 2u);
+		if (!fac_dst)
+			return 1;
+		memset(src, 16, (size_t)sw * sh);
+		fac_analytic_max = 0.0;
+		for (int iy = 0; iy < 5; iy++) {
+			double v = 0.1 + 0.2 * iy;
+			for (int ix = 0; ix < 7; ix++) {
+				double u = 0.08 + (0.84 / 6.0) * ix;
+				double rx = (u - 0.5) * 2.0;
+				double ry = (v - 0.5) * 2.0 / main_aspect;
+				double dx = (double)cal.fx_mm * (rx / f_rect_ref);
+				double dy = (double)cal.fy_mm * (ry / f_rect_ref);
+				double r2 = dx * dx + dy * dy;
+				double p = poly[7];
+				for (int k = 6; k >= 0; k--)
+					p = p * r2 + poly[k];
+				double sc = 1.0 + 0.01 * p;
+				double ref_sx = cal.cx_px + (dx * sc) / cal.pitch_mm;
+				double ref_sy = cal.cy_px + (dy * sc) / cal.pitch_mm;
+				if (!camerad_main_map_uv(&gm_fac, (float)u, (float)v, &fsu, &fsv))
+					factory_ok = 0;
+				double aerr = hypot((double)fsu * sw - ref_sx, (double)fsv * sh - ref_sy);
+				if (aerr > fac_analytic_max)
+					fac_analytic_max = aerr;
+				draw_dot_y(src, sw, sh, ref_sx, ref_sy, 1.5);
+			}
+		}
+		if (cpu_pipe_render_main(cp, &gm_fac, src, sw, fac_dst) < 0)
+			factory_ok = 0;
+		fac_render_max = 0.0;
+		for (int iy = 0; iy < 5; iy++) {
+			double v = 0.1 + 0.2 * iy;
+			double exp_y = v * MAIN_OUT_HEIGHT;
+			for (int ix = 0; ix < 7; ix++) {
+				double u = 0.08 + (0.84 / 6.0) * ix;
+				double exp_x = u * MAIN_OUT_WIDTH;
+				double gx = 0.0, gy = 0.0;
+				find_centroid(fac_dst, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT,
+					      exp_x, exp_y, 24, &gx, &gy);
+				double rerr = hypot(gx - exp_x, gy - exp_y);
+				if (rerr > fac_render_max)
+					fac_render_max = rerr;
+			}
+		}
+		free(fac_dst);
+
+		/* Wide FOV (100 deg) must clamp cleanly inside monotonic image circle */
+		cfg_fac.main_fov_deg = 100.0f;
+		camerad_compute_geom(&cfg_fac, sw, sh, &gm_fac);
+		double f_rect_100 = 1.0 / tan(100.0 * (M_PI / 360.0));
+		if (!gm_fac.main_use_factory || (double)gm_fac.main_f_rect <= f_rect_100 + 0.05)
+			factory_ok = 0;
+		for (int c = 0; c < 4; c++) {
+			float cu = 0.0f, cv = 0.0f;
+			if (!camerad_main_map_uv(&gm_fac, main_corners[c][0], main_corners[c][1], &cu, &cv) ||
+			    cu < 0.01f || cu > 0.99f || cv < 0.01f || cv > 0.99f)
+				factory_ok = 0;
+		}
+
+		/* Live sysfs auto-load check when running on J604 hardware */
+		struct isp_lens_calib live_cal;
+		if (camerad_load_lens_calib(&live_cal, "auto") == 0) {
+			printf("Live sysfs 0x7002 calib loaded: fx=%.4fmm fy=%.4fmm center=(%.2f,%.2f) ref_r=%.4fmm\n",
+			       live_cal.fx_mm, live_cal.fy_mm,
+			       live_cal.cx_px, live_cal.cy_px, live_cal.ref_radius_mm);
+		}
+		if (fac_cen_err >= 0.01 || fac_analytic_max >= 0.05 || fac_render_max >= 0.30)
+			factory_ok = 0;
+	}
 
 	printf("Grid warp accuracy over %d points: mean_err=%.4f px (< 0.10), max_err=%.4f px (< 0.30)\n",
 	       n_pts, mean_err_px, max_err_px);
@@ -555,6 +708,8 @@ int main(void)
 	       main_corners_ok, main_corner_max_rn, main_pitch_max_err, main_fb_ok);
 	printf("Main legacy (fov=0) preset0 crop error: TL=%.4f px, BR=%.4f px, legacy_ok=%d\n",
 	       crop_err_tl, crop_err_br, legacy_ok);
+	printf("Main factory 0x7002 (68 deg): ok=%d center_err=%.5f px (< 0.01) analytic=%.5f px (< 0.05) render=%.4f px (< 0.30) sensor_span=%.1fx%.1f px\n",
+	       factory_ok, fac_cen_err, fac_analytic_max, fac_render_max, fac_span_x, fac_span_y);
 
 	cpu_pipe_destroy(cp);
 	free(src);
@@ -566,7 +721,7 @@ int main(void)
 	    main_cen_err >= 0.01 || main_aspect_err >= 1e-4 ||
 	    main_grid_analytic_max >= 0.05 || main_render_max_err >= 0.30 ||
 	    main_hline_max_dev >= 0.30 || main_vline_max_dev >= 0.30 ||
-	    !main_tone_ok ||
+	    !main_tone_ok || !factory_ok ||
 	    !main_corners_ok || main_pitch_max_err >= 0.05 || !main_fb_ok ||
 	    !legacy_ok || crop_err_tl > 0.01 || crop_err_br > 0.01) {
 		fprintf(stderr, "HOMOGRAPHY TEST FAILED\n");

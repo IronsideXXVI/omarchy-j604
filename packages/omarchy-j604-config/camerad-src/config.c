@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
 #include "camerad.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -29,6 +33,7 @@ void camerad_config_defaults(struct camerad_config *cfg)
 	snprintf(cfg->render_node, sizeof(cfg->render_node), "%s",
 		 CAMERAD_DEFAULT_RENDER_NODE);
 	snprintf(cfg->lid_sensor_dev, sizeof(cfg->lid_sensor_dev), "auto");
+	snprintf(cfg->distortion_data, sizeof(cfg->distortion_data), "auto");
 
 	/*
 	 * Calibrated for J604 (M4 MacBook Pro 14) IMX958 122-deg ultra-wide
@@ -122,6 +127,9 @@ int camerad_config_load(struct camerad_config *cfg, const char *path)
 				 "%s", val);
 		} else if (strcmp(key, "lid_sensor_dev") == 0) {
 			snprintf(cfg->lid_sensor_dev, sizeof(cfg->lid_sensor_dev),
+				 "%s", val);
+		} else if (strcmp(key, "distortion_data") == 0) {
+			snprintf(cfg->distortion_data, sizeof(cfg->distortion_data),
 				 "%s", val);
 		} else if (strcmp(key, "auto_pitch") == 0) {
 			cfg->auto_pitch = (atoi(val) != 0);
@@ -217,6 +225,255 @@ int camerad_config_load(struct camerad_config *cfg, const char *path)
 	return 0;
 }
 
+static void read_le(const uint8_t *buf, size_t off, void *dst, size_t n)
+{
+	memcpy(dst, buf + off, n);
+}
+
+/*
+ * Parse Apple H17 ISP factory radial distortion calibration blob (opcode
+ * 0x7002, 4376 bytes, exposed read-only via apple-isp distortion_data sysfs).
+ *
+ * Known offsets (ver 0xc306):
+ *   +0x0010 (u32):    version (0xc306)
+ *   +0x0014 (f64):    fx_mm
+ *   +0x001c (f64):    fy_mm
+ *   +0x0024 (f64):    cx_mm (optical center offset from sensor center)
+ *   +0x002c (f64):    cy_mm
+ *   +0x0044 (f64[8]): fwd_poly[0..7] (even radial polynomial in r_u^2 mm^2)
+ *   +0x019c (f64):    ref_radius_mm (lens image-circle radius)
+ *   +0x06f0 (f64):    pitch_mm (sensor pixel pitch in mm/px)
+ *   +0x0880 (u32[2]): active_w, active_h (populated after CONFIG_SELECT)
+ *   +0x0890 (f32[2]): cx_px, cy_px (populated after CONFIG_SELECT)
+ */
+int camerad_parse_distortion_blob(struct isp_lens_calib *cal,
+				  const uint8_t *raw, size_t len)
+{
+	struct isp_lens_calib tmp;
+	double cx_mm = 0.0, cy_mm = 0.0;
+
+	if (!cal || !raw)
+		return -EINVAL;
+	memset(cal, 0, sizeof(*cal));
+	if (len < 0x0898u)
+		return -EINVAL;
+
+	memset(&tmp, 0, sizeof(tmp));
+	read_le(raw, 0x0010u, &tmp.version, sizeof(tmp.version));
+	read_le(raw, 0x0014u, &tmp.fx_mm, sizeof(tmp.fx_mm));
+	read_le(raw, 0x001cu, &tmp.fy_mm, sizeof(tmp.fy_mm));
+	read_le(raw, 0x0024u, &cx_mm, sizeof(cx_mm));
+	read_le(raw, 0x002cu, &cy_mm, sizeof(cy_mm));
+	read_le(raw, 0x0044u, tmp.fwd_poly, sizeof(tmp.fwd_poly));
+	read_le(raw, 0x019cu, &tmp.ref_radius_mm, sizeof(tmp.ref_radius_mm));
+	read_le(raw, 0x06f0u, &tmp.pitch_mm, sizeof(tmp.pitch_mm));
+	read_le(raw, 0x0880u, &tmp.active_w, sizeof(tmp.active_w));
+	read_le(raw, 0x0884u, &tmp.active_h, sizeof(tmp.active_h));
+	read_le(raw, 0x0890u, &tmp.cx_px, sizeof(tmp.cx_px));
+	read_le(raw, 0x0894u, &tmp.cy_px, sizeof(tmp.cy_px));
+
+	if (tmp.version != 0xc306u)
+		return -EPROTONOSUPPORT;
+
+	/*
+	 * Probe-time firmware blobs populate optical constants but leave the
+	 * per-config pixel coordinates (+0x880/+0x890) unset. Derive exact
+	 * 3040x2880 active-array pixel coordinates from cx_mm/cy_mm/pitch_mm.
+	 */
+	if ((tmp.active_w < 640u || tmp.active_w > 16384u ||
+	     tmp.active_h < 480u || tmp.active_h > 16384u ||
+	     !isfinite(tmp.cx_px) || !isfinite(tmp.cy_px) ||
+	     tmp.cx_px <= 0.0f || tmp.cx_px >= (float)tmp.active_w ||
+	     tmp.cy_px <= 0.0f || tmp.cy_px >= (float)tmp.active_h) &&
+	    isfinite(cx_mm) && isfinite(cy_mm) &&
+	    isfinite(tmp.pitch_mm) && tmp.pitch_mm > 1e-6 && tmp.pitch_mm < 0.1) {
+		tmp.active_w = 3040u;
+		tmp.active_h = 2880u;
+		tmp.cx_px = (float)((double)(tmp.active_w / 2u - 1u) + cx_mm / tmp.pitch_mm);
+		tmp.cy_px = (float)((double)(tmp.active_h / 2u + 71u) + cy_mm / tmp.pitch_mm);
+	}
+
+	if (!isfinite(tmp.ref_radius_mm) ||
+	    tmp.ref_radius_mm < 0.5 || tmp.ref_radius_mm > 5.0)
+		tmp.ref_radius_mm = 1.35;
+
+	if (!isfinite(tmp.fx_mm) || tmp.fx_mm <= 0.1 || tmp.fx_mm >= 100.0 ||
+	    !isfinite(tmp.fy_mm) || tmp.fy_mm <= 0.1 || tmp.fy_mm >= 100.0 ||
+	    !isfinite(tmp.pitch_mm) || tmp.pitch_mm <= 1e-6 || tmp.pitch_mm >= 0.1 ||
+	    tmp.active_w < 640u || tmp.active_w > 16384u ||
+	    tmp.active_h < 480u || tmp.active_h > 16384u ||
+	    !isfinite(tmp.cx_px) || tmp.cx_px <= 0.0f || tmp.cx_px >= (float)tmp.active_w ||
+	    !isfinite(tmp.cy_px) || tmp.cy_px <= 0.0f || tmp.cy_px >= (float)tmp.active_h)
+		return -EINVAL;
+
+	for (int i = 0; i < 8; i++) {
+		if (!isfinite(tmp.fwd_poly[i]))
+			return -EINVAL;
+	}
+
+	tmp.valid = true;
+	*cal = tmp;
+	return 0;
+}
+
+static int discover_distortion_sysfs(char *out, size_t out_len)
+{
+	DIR *dir = opendir("/sys/bus/platform/drivers/apple-isp");
+	struct dirent *de;
+
+	if (dir) {
+		while ((de = readdir(dir)) != NULL) {
+			char cand[512];
+
+			if (de->d_name[0] == '.')
+				continue;
+			snprintf(cand, sizeof(cand),
+				 "/sys/bus/platform/drivers/apple-isp/%s/distortion_data",
+				 de->d_name);
+			if (access(cand, R_OK) == 0) {
+				snprintf(out, out_len, "%s", cand);
+				closedir(dir);
+				return 0;
+			}
+		}
+		closedir(dir);
+	}
+
+	if (access("/sys/devices/platform/soc/48c000000.isp/distortion_data", R_OK) == 0) {
+		snprintf(out, out_len,
+			 "/sys/devices/platform/soc/48c000000.isp/distortion_data");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+int camerad_load_lens_calib(struct isp_lens_calib *cal, const char *path_cfg)
+{
+	char path[512];
+	uint8_t raw[0x1118];
+	size_t total = 0;
+	int fd;
+
+	if (!cal)
+		return -EINVAL;
+	memset(cal, 0, sizeof(*cal));
+
+	if (!path_cfg || !*path_cfg ||
+	    strcmp(path_cfg, "none") == 0 || strcmp(path_cfg, "off") == 0)
+		return 0;
+
+	if (strcmp(path_cfg, "auto") == 0) {
+		if (discover_distortion_sysfs(path, sizeof(path)) < 0)
+			return -ENOENT;
+	} else {
+		snprintf(path, sizeof(path), "%s", path_cfg);
+	}
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+
+	while (total < sizeof(raw)) {
+		ssize_t r = read(fd, raw + total, sizeof(raw) - total);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -errno;
+		}
+		if (r == 0)
+			break;
+		total += (size_t)r;
+	}
+	close(fd);
+
+	return camerad_parse_distortion_blob(cal, raw, total);
+}
+
+static bool main_factory_ray_valid(const struct camerad_geom *g,
+				   float u, float v, float max_r_px)
+{
+	float aspect = (float)MAIN_OUT_WIDTH / (float)MAIN_OUT_HEIGHT;
+	float rx = (u - 0.5f) * 2.0f;
+	float ry = (v - 0.5f) * 2.0f / aspect;
+	float rz = g->main_f_rect;
+	float ry2 = g->main_cos_p * ry - g->main_sin_p * rz;
+	float rz2 = g->main_sin_p * ry + g->main_cos_p * rz;
+
+	if (rz2 <= 1e-4f)
+		return false;
+
+	double dx_mm = (double)g->main_fx_mm * ((double)rx / (double)rz2);
+	double dy_mm = (double)g->main_fy_mm * ((double)ry2 / (double)rz2);
+	double r2 = dx_mm * dx_mm + dy_mm * dy_mm;
+	double p = (double)g->main_fwd_poly[7];
+	for (int k = 6; k >= 0; k--)
+		p = p * r2 + (double)g->main_fwd_poly[k];
+	double sc = 1.0 + 0.01 * p;
+	double off_x = (dx_mm * sc) / (double)g->main_pitch_mm;
+	double off_y = (dy_mm * sc) / (double)g->main_pitch_mm;
+	double sx = (double)g->main_cx + off_x;
+	double sy = (double)g->main_cy + off_y;
+
+	if (hypot(off_x, off_y) > (double)max_r_px)
+		return false;
+	if (sx < (double)g->main_win_x0 + 2.0 ||
+	    sx > (double)(g->main_win_x0 + g->main_win_w) - 2.0 ||
+	    sy < (double)g->main_win_y0 + 2.0 ||
+	    sy > (double)(g->main_win_y0 + g->main_win_h) - 2.0)
+		return false;
+	return true;
+}
+
+static bool main_factory_bounds_ok(const struct camerad_geom *g, float max_r_px)
+{
+	float aspect = (float)MAIN_OUT_WIDTH / (float)MAIN_OUT_HEIGHT;
+
+	for (int i = 0; i <= 16; i++) {
+		float t = (float)i / 16.0f;
+		if (!main_factory_ray_valid(g, t, 0.0f, max_r_px) ||
+		    !main_factory_ray_valid(g, t, 1.0f, max_r_px) ||
+		    !main_factory_ray_valid(g, 0.0f, t, max_r_px) ||
+		    !main_factory_ray_valid(g, 1.0f, t, max_r_px))
+			return false;
+	}
+
+	/* Verify radial monotonicity along all 4 corner rays (no poly fold-back) */
+	static const float corners[4][2] = {
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f },
+		{ 0.0f, 1.0f }, { 1.0f, 1.0f },
+	};
+	for (int c = 0; c < 4; c++) {
+		float rx = (corners[c][0] - 0.5f) * 2.0f;
+		float ry = (corners[c][1] - 0.5f) * 2.0f / aspect;
+		float rz = g->main_f_rect;
+		float ry2 = g->main_cos_p * ry - g->main_sin_p * rz;
+		float rz2 = g->main_sin_p * ry + g->main_cos_p * rz;
+		if (rz2 <= 1e-4f)
+			return false;
+		double tx = (double)g->main_fx_mm * ((double)rx / (double)rz2);
+		double ty = (double)g->main_fy_mm * ((double)ry2 / (double)rz2);
+		double prev_r = -1.0;
+
+		for (int s = 1; s <= 32; s++) {
+			double frac = (double)s / 32.0;
+			double dx = frac * tx;
+			double dy = frac * ty;
+			double r2 = dx * dx + dy * dy;
+			double p = (double)g->main_fwd_poly[7];
+			for (int k = 6; k >= 0; k--)
+				p = p * r2 + (double)g->main_fwd_poly[k];
+			double sc = 1.0 + 0.01 * p;
+			double r_px = hypot(dx * sc, dy * sc) / (double)g->main_pitch_mm;
+			if (sc <= 0.0 || r_px <= prev_r)
+				return false;
+			prev_r = r_px;
+		}
+	}
+	return true;
+}
+
 float camerad_lid_angle_to_pitch(float lid_angle_deg, float pitch_offset_deg)
 {
 	return clampf((lid_angle_deg - 90.0f) + pitch_offset_deg, -15.0f, 32.0f);
@@ -302,7 +559,7 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 	 * projection:
 	 * - Full 3040x2880 sensor: map sensor pixels directly to [0, 1]^2.
 	 * - 1920x1080 fallback (preset0): map full-sensor coordinates into
-	 *   preset0 crop window [176..2864] x [606..2118].
+	 *   vertically centered preset0 crop window [176..2864] x [684..2196].
 	 * - Other fallback streams (e.g. 2688x2688): use stream intrinsics.
 	 */
 	if (src_w == 3040u && src_h == 2880u) {
@@ -318,7 +575,7 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 		g->main_cy = 1360.0f;
 		g->main_f_px = (float)(1520.0 / half_fov_rad);
 		g->main_win_x0 = 176.0f;
-		g->main_win_y0 = 606.0f;
+		g->main_win_y0 = 684.0f;
 		g->main_win_w = 2688.0f;
 		g->main_win_h = 1512.0f;
 	} else {
@@ -329,6 +586,53 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 		g->main_win_y0 = 0.0f;
 		g->main_win_w = (float)src_w;
 		g->main_win_h = (float)src_h;
+	}
+
+	/*
+	 * When factory 0x7002 lens calibration is available (ver 0xc306) and
+	 * rectilinear Main Camera projection is enabled on the IMX958 sensor
+	 * array, use the exact 8-term factory radial polynomial + optical center
+	 * instead of the equidistant fisheye approximation.
+	 */
+	if (g->main_f_rect > 0.0f && cfg->calib.valid &&
+	    ((src_w == cfg->calib.active_w && src_h == cfg->calib.active_h) ||
+	     (src_w == 1920u && src_h == 1080u &&
+	      cfg->calib.active_w == 3040u && cfg->calib.active_h == 2880u))) {
+		float max_r_px = (float)((cfg->calib.ref_radius_mm * 0.98) /
+					 cfg->calib.pitch_mm);
+		struct camerad_geom probe = *g;
+
+		probe.main_use_factory = true;
+		probe.main_cx = cfg->calib.cx_px;
+		probe.main_cy = cfg->calib.cy_px;
+		probe.main_fx_mm = (float)cfg->calib.fx_mm;
+		probe.main_fy_mm = (float)cfg->calib.fy_mm;
+		probe.main_pitch_mm = (float)cfg->calib.pitch_mm;
+		for (int i = 0; i < 8; i++)
+			probe.main_fwd_poly[i] = (float)cfg->calib.fwd_poly[i];
+
+		if (main_factory_bounds_ok(&probe, max_r_px)) {
+			*g = probe;
+		} else {
+			/* Clamp widest FOV cleanly inside the monotonic image circle */
+			float lo = probe.main_f_rect;
+			float hi = (lo < 4.0f) ? 4.0f : (lo * 2.0f);
+			struct camerad_geom test = probe;
+
+			test.main_f_rect = hi;
+			if (main_factory_bounds_ok(&test, max_r_px)) {
+				for (int iter = 0; iter < 20; iter++) {
+					float mid = 0.5f * (lo + hi);
+					test.main_f_rect = mid;
+					if (main_factory_bounds_ok(&test, max_r_px))
+						hi = mid;
+					else
+						lo = mid;
+				}
+				probe.main_f_rect = hi;
+				*g = probe;
+			}
+		}
 	}
 
 	/*
@@ -363,15 +667,14 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 
 	/*
 	 * Main camera crop window inside the active raw stream:
-	 * - Full 3040x2880 IMX958 sensor: matches preset0 (176, 606, 2688, 1512)
-	 *   centered on optical center cy=1360.2 so Main Camera FOV stays
-	 *   identical whether Desk View is open or not.
+	 * - Full 3040x2880 IMX958 sensor: matches vertically centered preset0
+	 *   (176, 684, 2688, 1512) so Main Camera legacy crop matches ISP preset0.
 	 * - 16:9 stream (e.g. 1920x1080): full frame [0, 1] x [0, 1].
 	 * - Other (e.g. 2688x2688 or 1552x1552 fallback): centered 16:9 crop.
 	 */
 	if (src_w == 3040u && src_h == 2880u) {
 		g->main_crop_x0 = 176.0f / 3040.0f;
-		g->main_crop_y0 = 606.0f / 2880.0f;
+		g->main_crop_y0 = 684.0f / 2880.0f;
 		g->main_crop_w = 2688.0f / 3040.0f;
 		g->main_crop_h = 1512.0f / 2880.0f;
 	} else {
@@ -465,20 +768,37 @@ bool camerad_main_map_uv(const struct camerad_geom *g, float u, float v,
 		float rz = g->main_f_rect;
 		float ry2 = g->main_cos_p * ry - g->main_sin_p * rz;
 		float rz2 = g->main_sin_p * ry + g->main_cos_p * rz;
+		float sx, sy;
+
 		if (rz2 <= 1e-4f)
 			return false;
 
-		float r_xy = hypotf(rx, ry2);
-		float theta = atan2f(r_xy, rz2);
-		float t2 = theta * theta;
-		float r_px = g->main_f_px * theta *
-			     (1.0f + g->k1 * t2 + g->k2 * t2 * t2);
-		if (r_px < 0.0f)
-			return false;
+		if (g->main_use_factory) {
+			float dx_mm = g->main_fx_mm * (rx / rz2);
+			float dy_mm = g->main_fy_mm * (ry2 / rz2);
+			float r2 = dx_mm * dx_mm + dy_mm * dy_mm;
+			float p = g->main_fwd_poly[7];
 
-		float sc = (r_xy > 1e-6f) ? (r_px / r_xy) : 0.0f;
-		float sx = g->main_cx + rx * sc;
-		float sy = g->main_cy + ry2 * sc;
+			for (int k = 6; k >= 0; k--)
+				p = p * r2 + g->main_fwd_poly[k];
+			float sc = 1.0f + 0.01f * p;
+			if (sc <= 0.0f)
+				return false;
+			sx = g->main_cx + (dx_mm * sc) / g->main_pitch_mm;
+			sy = g->main_cy + (dy_mm * sc) / g->main_pitch_mm;
+		} else {
+			float r_xy = hypotf(rx, ry2);
+			float theta = atan2f(r_xy, rz2);
+			float t2 = theta * theta;
+			float r_px = g->main_f_px * theta *
+				     (1.0f + g->k1 * t2 + g->k2 * t2 * t2);
+			if (r_px < 0.0f)
+				return false;
+
+			float sc = (r_xy > 1e-6f) ? (r_px / r_xy) : 0.0f;
+			sx = g->main_cx + rx * sc;
+			sy = g->main_cy + ry2 * sc;
+		}
 
 		float su = (sx - g->main_win_x0) / g->main_win_w;
 		float sv = (sy - g->main_win_y0) / g->main_win_h;

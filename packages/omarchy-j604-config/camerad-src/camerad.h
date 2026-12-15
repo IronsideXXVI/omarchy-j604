@@ -23,12 +23,27 @@
 #define LOG_ERR(fmt, ...) \
 	fprintf(stderr, "j604-camerad: error: " fmt "\n", ##__VA_ARGS__)
 
+struct isp_lens_calib {
+	bool valid;
+	uint32_t version;
+	double fx_mm;
+	double fy_mm;
+	double pitch_mm;
+	double ref_radius_mm;
+	double fwd_poly[8];
+	uint32_t active_w;
+	uint32_t active_h;
+	float cx_px;
+	float cy_px;
+};
+
 struct camerad_config {
 	char raw_dev[128];
 	char main_dev[128];
 	char desk_dev[128];
 	char render_node[128];
 	char lid_sensor_dev[128];
+	char distortion_data[128];
 
 	int auto_pitch;
 	float pitch_deg;
@@ -51,6 +66,8 @@ struct camerad_config {
 	float main_gamma;
 	float main_black_floor;
 	int force_cpu;
+
+	struct isp_lens_calib calib;
 };
 
 struct camerad_geom {
@@ -78,6 +95,11 @@ struct camerad_geom {
 	float desk_chroma;
 
 	/* Main camera rectilinear projection and legacy crop fallback */
+	bool main_use_factory;
+	float main_fx_mm;
+	float main_fy_mm;
+	float main_pitch_mm;
+	float main_fwd_poly[8];
 	float main_fov_deg;
 	float main_f_rect;
 	float main_cos_p;
@@ -102,6 +124,9 @@ struct camerad_geom {
 /* config.c */
 void camerad_config_defaults(struct camerad_config *cfg);
 int camerad_config_load(struct camerad_config *cfg, const char *path);
+int camerad_parse_distortion_blob(struct isp_lens_calib *cal,
+				  const uint8_t *raw, size_t len);
+int camerad_load_lens_calib(struct isp_lens_calib *cal, const char *path_cfg);
 float camerad_lid_angle_to_pitch(float lid_angle_deg, float pitch_offset_deg);
 void camerad_compute_geom(const struct camerad_config *cfg,
 			  uint32_t src_w, uint32_t src_h,
@@ -216,7 +241,10 @@ int cpu_pipe_render_desk(struct cpu_pipe *cp, const struct camerad_geom *g,
 /* ave_mctf.c */
 struct ave_mctf;
 
+struct ave_mctf *ave_mctf_create_with_strength(uint32_t width, uint32_t height,
+					       int strength);
 struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height);
+int ave_mctf_strength_from_denoise(float main_denoise);
 int ave_mctf_process(struct ave_mctf *m, uint8_t *nv12_inplace,
 		     uint32_t stride, uint64_t pts_ns);
 void ave_mctf_reset(struct ave_mctf *m);

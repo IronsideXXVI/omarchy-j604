@@ -152,7 +152,17 @@ int main(void)
 		fprintf(stderr, "FAIL: ave_mctf_process(NULL, ...) did not fail\n");
 		fails++;
 	}
-	printf("API contract checks (640x480=NULL, 1280x720=NULL, NULL-safety): %s\n",
+	if (ave_mctf_strength_from_denoise(0.0f) != 0 ||
+	    ave_mctf_strength_from_denoise(-0.5f) != 0 ||
+	    ave_mctf_strength_from_denoise(0.65f) != 18 ||
+	    ave_mctf_strength_from_denoise(0.85f) != 24 ||
+	    ave_mctf_strength_from_denoise(1.0f) != 24 ||
+	    ave_mctf_create_with_strength(MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT, 0) != NULL) {
+		fprintf(stderr, "FAIL: ave_mctf_strength_from_denoise mapping unexpected (0.65->%d)\n",
+			ave_mctf_strength_from_denoise(0.65f));
+		fails++;
+	}
+	printf("API contract checks (640x480=NULL, 1280x720=NULL, strength map 0.65->18, NULL-safety): %s\n",
 	       fails == 0 ? "PASS" : "FAIL");
 	if (fails != 0)
 		return 1;
@@ -242,11 +252,12 @@ int main(void)
 	if (reset_errs != 0)
 		fails++;
 
-	/* 5. Destroy & Session 2 reopen check (lazy open/close lifecycle) */
+	/* 5. Destroy & Session 2 reopen check at default main_denoise=0.65 -> strength 18 */
 	ave_mctf_destroy(m);
-	m = ave_mctf_create(MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT);
+	m = ave_mctf_create_with_strength(MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT,
+					  ave_mctf_strength_from_denoise(0.65f));
 	if (!m) {
-		fprintf(stderr, "FAIL: session 2 ave_mctf_create() returned NULL\n");
+		fprintf(stderr, "FAIL: session 2 ave_mctf_create_with_strength(18) returned NULL\n");
 		fails++;
 	} else {
 		int s2_errs = 0;

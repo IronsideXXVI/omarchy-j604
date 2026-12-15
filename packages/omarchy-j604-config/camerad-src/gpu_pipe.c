@@ -29,6 +29,9 @@ struct dewarp_prog {
 	GLint u_intr;       /* main_cx, main_cy, main_f_px, main_f_rect */
 	GLint u_dist;       /* k1, k2, main_cos_p, main_sin_p */
 	GLint u_sensor_win; /* main_win_x0, main_win_y0, main_win_w, main_win_h */
+	GLint u_factory;    /* main_fx_mm, main_fy_mm, 1/main_pitch_mm, use_factory */
+	GLint u_fwd0;       /* main_fwd_poly[0..3] */
+	GLint u_fwd1;       /* main_fwd_poly[4..7] */
 	GLint u_main_gamma;
 	GLint u_main_black_floor;
 };
@@ -124,9 +127,10 @@ static const char *k_vs_src =
 	"}\n";
 
 /*
- * Pass 1a: Main Camera equidistant-to-rectilinear pinhole warp (Y plane)
- * into full-resolution 1920x1080 GL_R8 FBO using 4-tap hardware-bilinear
- * Cubic B-Spline resampling (Sigg & Hadwiger 2005).
+ * Pass 1a: Main Camera rectilinear pinhole warp (Y plane) into full-resolution
+ * 1920x1080 GL_R8 FBO using exact 9-tap hardware-bilinear Catmull-Rom bicubic
+ * resampling (B=0, C=0.5, zero integer-pixel blur) and Apple 0x7002 factory
+ * 8-term radial distortion polynomial (equidistant fallback when unavailable).
  */
 static const char *k_fs_main_dewarp_y =
 	"#version 300 es\n"
@@ -139,11 +143,14 @@ static const char *k_fs_main_dewarp_y =
 	"uniform vec4 u_intr;\n"
 	"uniform vec4 u_dist;\n"
 	"uniform vec4 u_sensor_win;\n"
+	"uniform vec4 u_factory;\n"
+	"uniform vec4 u_fwd0;\n"
+	"uniform vec4 u_fwd1;\n"
 	"uniform float u_main_gamma;\n"
 	"uniform float u_main_black_floor;\n"
 	"out vec4 fragColor;\n"
 	"\n"
-	"float sample_bspline4_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+	"float sample_catmull9_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 	"    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
 	"        return 16.0 / 255.0;\n"
 	"    vec2 p = uv * tex_size - vec2(0.5);\n"
@@ -151,21 +158,25 @@ static const char *k_fs_main_dewarp_y =
 	"    vec2 f = p - i0;\n"
 	"    vec2 f2 = f * f;\n"
 	"    vec2 f3 = f2 * f;\n"
-	"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-	"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-	"    vec2 s0 = w0 + w1;\n"
-	"    vec2 s1 = w2 + w3;\n"
+	"    vec2 w0 = -0.5 * f + f2 - 0.5 * f3;\n"
+	"    vec2 w1 = 1.0 - 2.5 * f2 + 1.5 * f3;\n"
+	"    vec2 w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;\n"
+	"    vec2 w3 = -0.5 * f2 + 0.5 * f3;\n"
+	"    vec2 w12 = w1 + w2;\n"
 	"    vec2 inv_size = 1.0 / tex_size;\n"
-	"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-	"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-	"    float c00 = texture(tex, vec2(t0.x, t0.y)).r;\n"
-	"    float c10 = texture(tex, vec2(t1.x, t0.y)).r;\n"
-	"    float c01 = texture(tex, vec2(t0.x, t1.y)).r;\n"
-	"    float c11 = texture(tex, vec2(t1.x, t1.y)).r;\n"
-	"    float y = s0.y * (s0.x * c00 + s1.x * c10) +\n"
-	"              s1.y * (s0.x * c01 + s1.x * c11);\n"
+	"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+	"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+	"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+	"    float r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).r +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t0.y)).r +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t0.y)).r;\n"
+	"    float r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).r +\n"
+	"                w12.x * texture(tex, vec2(t12.x, t12.y)).r +\n"
+	"                w3.x * texture(tex, vec2(t3.x, t12.y)).r;\n"
+	"    float r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).r +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t3.y)).r +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t3.y)).r;\n"
+	"    float y = w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 	"    return clamp(y, 16.0 / 255.0, 235.0 / 255.0);\n"
 	"}\n"
 	"\n"
@@ -190,6 +201,25 @@ static const char *k_fs_main_dewarp_y =
 	"        float rz2 = u_dist.w * ry + u_dist.z * rz;\n"
 	"        if (rz2 <= 1e-4)\n"
 	"            return vec2(-1.0, -1.0);\n"
+	"        if (u_factory.w > 0.5) {\n"
+	"            float dx = u_factory.x * (rx / rz2);\n"
+	"            float dy = u_factory.y * (ry2 / rz2);\n"
+	"            float r2 = dx * dx + dy * dy;\n"
+	"            float p = u_fwd1.w;\n"
+	"            p = p * r2 + u_fwd1.z;\n"
+	"            p = p * r2 + u_fwd1.y;\n"
+	"            p = p * r2 + u_fwd1.x;\n"
+	"            p = p * r2 + u_fwd0.w;\n"
+	"            p = p * r2 + u_fwd0.z;\n"
+	"            p = p * r2 + u_fwd0.y;\n"
+	"            p = p * r2 + u_fwd0.x;\n"
+	"            float sc = 1.0 + 0.01 * p;\n"
+	"            if (sc <= 0.0)\n"
+	"                return vec2(-1.0, -1.0);\n"
+	"            float sx = u_intr.x + (dx * sc) * u_factory.z;\n"
+	"            float sy = u_intr.y + (dy * sc) * u_factory.z;\n"
+	"            return (vec2(sx, sy) - u_sensor_win.xy) / u_sensor_win.zw;\n"
+	"        }\n"
 	"        float r_xy = length(vec2(rx, ry2));\n"
 	"        float theta = atan(r_xy, rz2);\n"
 	"        float t2 = theta * theta;\n"
@@ -215,13 +245,14 @@ static const char *k_fs_main_dewarp_y =
 	"\n"
 	"void main() {\n"
 	"    vec2 uv_out = gl_FragCoord.xy / u_out_size;\n"
-	"    float y = tone_main_y(sample_bspline4_y(u_tex, map_main(uv_out.x, uv_out.y), u_src_size));\n"
+	"    float y = tone_main_y(sample_catmull9_y(u_tex, map_main(uv_out.x, uv_out.y), u_src_size));\n"
 	"    fragColor = vec4(y, 0.0, 0.0, 1.0);\n"
 	"}\n";
 
 /*
- * Pass 1b: Main Camera equidistant-to-rectilinear pinhole warp (UV plane)
- * into 960x540 GL_RG8 FBO using 4-tap hardware-bilinear Cubic B-Spline.
+ * Pass 1b: Main Camera rectilinear pinhole warp (UV plane) into 960x540 GL_RG8
+ * FBO using exact 9-tap hardware-bilinear Mitchell-Netravali (B=1/3, C=1/3)
+ * resampling (crisp chroma with zero edge ringing) and factory 0x7002 polynomial.
  */
 static const char *k_fs_main_dewarp_uv =
 	"#version 300 es\n"
@@ -234,9 +265,12 @@ static const char *k_fs_main_dewarp_uv =
 	"uniform vec4 u_intr;\n"
 	"uniform vec4 u_dist;\n"
 	"uniform vec4 u_sensor_win;\n"
+	"uniform vec4 u_factory;\n"
+	"uniform vec4 u_fwd0;\n"
+	"uniform vec4 u_fwd1;\n"
 	"out vec4 fragColor;\n"
 	"\n"
-	"vec2 sample_bspline4_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+	"vec2 sample_mitchell9_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 	"    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
 	"        return vec2(128.0 / 255.0);\n"
 	"    vec2 p = uv * tex_size - vec2(0.5);\n"
@@ -244,21 +278,25 @@ static const char *k_fs_main_dewarp_uv =
 	"    vec2 f = p - i0;\n"
 	"    vec2 f2 = f * f;\n"
 	"    vec2 f3 = f2 * f;\n"
-	"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-	"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-	"    vec2 s0 = w0 + w1;\n"
-	"    vec2 s1 = w2 + w3;\n"
+	"    vec2 w0 = (1.0 - 9.0 * f + 15.0 * f2 - 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w1 = (16.0 - 36.0 * f2 + 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w2 = (1.0 + 9.0 * f + 27.0 * f2 - 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w3 = (-6.0 * f2 + 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w12 = w1 + w2;\n"
 	"    vec2 inv_size = 1.0 / tex_size;\n"
-	"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-	"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-	"    vec2 c00 = texture(tex, vec2(t0.x, t0.y)).rg;\n"
-	"    vec2 c10 = texture(tex, vec2(t1.x, t0.y)).rg;\n"
-	"    vec2 c01 = texture(tex, vec2(t0.x, t1.y)).rg;\n"
-	"    vec2 c11 = texture(tex, vec2(t1.x, t1.y)).rg;\n"
-	"    vec2 c = s0.y * (s0.x * c00 + s1.x * c10) +\n"
-	"             s1.y * (s0.x * c01 + s1.x * c11);\n"
+	"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+	"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+	"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+	"    vec2 r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).rg +\n"
+	"              w12.x * texture(tex, vec2(t12.x, t0.y)).rg +\n"
+	"              w3.x * texture(tex, vec2(t3.x, t0.y)).rg;\n"
+	"    vec2 r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).rg +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t12.y)).rg +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t12.y)).rg;\n"
+	"    vec2 r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).rg +\n"
+	"              w12.x * texture(tex, vec2(t12.x, t3.y)).rg +\n"
+	"              w3.x * texture(tex, vec2(t3.x, t3.y)).rg;\n"
+	"    vec2 c = w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 	"    return clamp(c, 16.0 / 255.0, 240.0 / 255.0);\n"
 	"}\n"
 	"\n"
@@ -272,6 +310,25 @@ static const char *k_fs_main_dewarp_uv =
 	"        float rz2 = u_dist.w * ry + u_dist.z * rz;\n"
 	"        if (rz2 <= 1e-4)\n"
 	"            return vec2(-1.0, -1.0);\n"
+	"        if (u_factory.w > 0.5) {\n"
+	"            float dx = u_factory.x * (rx / rz2);\n"
+	"            float dy = u_factory.y * (ry2 / rz2);\n"
+	"            float r2 = dx * dx + dy * dy;\n"
+	"            float p = u_fwd1.w;\n"
+	"            p = p * r2 + u_fwd1.z;\n"
+	"            p = p * r2 + u_fwd1.y;\n"
+	"            p = p * r2 + u_fwd1.x;\n"
+	"            p = p * r2 + u_fwd0.w;\n"
+	"            p = p * r2 + u_fwd0.z;\n"
+	"            p = p * r2 + u_fwd0.y;\n"
+	"            p = p * r2 + u_fwd0.x;\n"
+	"            float sc = 1.0 + 0.01 * p;\n"
+	"            if (sc <= 0.0)\n"
+	"                return vec2(-1.0, -1.0);\n"
+	"            float sx = u_intr.x + (dx * sc) * u_factory.z;\n"
+	"            float sy = u_intr.y + (dy * sc) * u_factory.z;\n"
+	"            return (vec2(sx, sy) - u_sensor_win.xy) / u_sensor_win.zw;\n"
+	"        }\n"
 	"        float r_xy = length(vec2(rx, ry2));\n"
 	"        float theta = atan(r_xy, rz2);\n"
 	"        float t2 = theta * theta;\n"
@@ -298,7 +355,7 @@ static const char *k_fs_main_dewarp_uv =
 	"void main() {\n"
 	"    vec2 half_out = u_out_size * 0.5;\n"
 	"    vec2 uv_out = gl_FragCoord.xy / half_out;\n"
-	"    vec2 c = sample_bspline4_uv(u_tex, map_main(uv_out.x, uv_out.y), u_src_size * 0.5);\n"
+	"    vec2 c = sample_mitchell9_uv(u_tex, map_main(uv_out.x, uv_out.y), u_src_size * 0.5);\n"
 	"    fragColor = vec4(c.x, c.y, 0.0, 1.0);\n"
 	"}\n";
 
@@ -681,27 +738,31 @@ static const char *k_fs_desk_dewarp_y =
 	"    return vec3(vec2(sx, sy) / u_src_size, r_norm);\n"
 	"}\n"
 	"\n"
-	"float sample_bspline4_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+	"float sample_mitchell9_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 	"    vec2 p = uv * tex_size - vec2(0.5);\n"
 	"    vec2 i0 = floor(p);\n"
 	"    vec2 f = p - i0;\n"
 	"    vec2 f2 = f * f;\n"
 	"    vec2 f3 = f2 * f;\n"
-	"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-	"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-	"    vec2 s0 = w0 + w1;\n"
-	"    vec2 s1 = w2 + w3;\n"
+	"    vec2 w0 = (1.0 - 9.0 * f + 15.0 * f2 - 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w1 = (16.0 - 36.0 * f2 + 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w2 = (1.0 + 9.0 * f + 27.0 * f2 - 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w3 = (-6.0 * f2 + 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w12 = w1 + w2;\n"
 	"    vec2 inv_size = 1.0 / tex_size;\n"
-	"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-	"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-	"    float c00 = texture(tex, vec2(t0.x, t0.y)).r;\n"
-	"    float c10 = texture(tex, vec2(t1.x, t0.y)).r;\n"
-	"    float c01 = texture(tex, vec2(t0.x, t1.y)).r;\n"
-	"    float c11 = texture(tex, vec2(t1.x, t1.y)).r;\n"
-	"    return s0.y * (s0.x * c00 + s1.x * c10) +\n"
-	"           s1.y * (s0.x * c01 + s1.x * c11);\n"
+	"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+	"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+	"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+	"    float r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).r +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t0.y)).r +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t0.y)).r;\n"
+	"    float r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).r +\n"
+	"                w12.x * texture(tex, vec2(t12.x, t12.y)).r +\n"
+	"                w3.x * texture(tex, vec2(t3.x, t12.y)).r;\n"
+	"    float r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).r +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t3.y)).r +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t3.y)).r;\n"
+	"    return w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 	"}\n"
 	"\n"
 	"float eval_desk_y(float u, float v) {\n"
@@ -710,7 +771,7 @@ static const char *k_fs_desk_dewarp_y =
 	"    float r_norm = m.z;\n"
 	"    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
 	"        return 16.0 / 255.0;\n"
-	"    float y = sample_bspline4_y(u_tex, uv, u_src_size);\n"
+	"    float y = sample_mitchell9_y(u_tex, uv, u_src_size);\n"
 	"    vec2 d = 1.0 / u_src_size;\n"
 	"    float e = texture(u_tex, uv + vec2(d.x, 0.0)).r;\n"
 	"    float w = texture(u_tex, uv - vec2(d.x, 0.0)).r;\n"
@@ -790,34 +851,38 @@ static const char *k_fs_desk_dewarp_uv =
 	"    return vec3(vec2(sx, sy) / u_src_size, r_norm);\n"
 	"}\n"
 	"\n"
-	"vec2 sample_bspline4_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+	"vec2 sample_mitchell9_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 	"    vec2 p = uv * tex_size - vec2(0.5);\n"
 	"    vec2 i0 = floor(p);\n"
 	"    vec2 f = p - i0;\n"
 	"    vec2 f2 = f * f;\n"
 	"    vec2 f3 = f2 * f;\n"
-	"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-	"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-	"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-	"    vec2 s0 = w0 + w1;\n"
-	"    vec2 s1 = w2 + w3;\n"
+	"    vec2 w0 = (1.0 - 9.0 * f + 15.0 * f2 - 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w1 = (16.0 - 36.0 * f2 + 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w2 = (1.0 + 9.0 * f + 27.0 * f2 - 21.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w3 = (-6.0 * f2 + 7.0 * f3) * (1.0 / 18.0);\n"
+	"    vec2 w12 = w1 + w2;\n"
 	"    vec2 inv_size = 1.0 / tex_size;\n"
-	"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-	"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-	"    vec2 c00 = texture(tex, vec2(t0.x, t0.y)).rg;\n"
-	"    vec2 c10 = texture(tex, vec2(t1.x, t0.y)).rg;\n"
-	"    vec2 c01 = texture(tex, vec2(t0.x, t1.y)).rg;\n"
-	"    vec2 c11 = texture(tex, vec2(t1.x, t1.y)).rg;\n"
-	"    return s0.y * (s0.x * c00 + s1.x * c10) +\n"
-	"           s1.y * (s0.x * c01 + s1.x * c11);\n"
+	"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+	"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+	"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+	"    vec2 r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).rg +\n"
+	"              w12.x * texture(tex, vec2(t12.x, t0.y)).rg +\n"
+	"              w3.x * texture(tex, vec2(t3.x, t0.y)).rg;\n"
+	"    vec2 r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).rg +\n"
+	"               w12.x * texture(tex, vec2(t12.x, t12.y)).rg +\n"
+	"               w3.x * texture(tex, vec2(t3.x, t12.y)).rg;\n"
+	"    vec2 r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).rg +\n"
+	"              w12.x * texture(tex, vec2(t12.x, t3.y)).rg +\n"
+	"              w3.x * texture(tex, vec2(t3.x, t3.y)).rg;\n"
+	"    return w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 	"}\n"
 	"\n"
 	"vec2 eval_desk_uv(float u, float v) {\n"
 	"    vec2 uv = map_desk(u, v).xy;\n"
 	"    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
 	"        return vec2(128.0 / 255.0);\n"
-	"    vec2 c = sample_bspline4_uv(u_tex, uv, u_src_size * 0.5);\n"
+	"    vec2 c = sample_mitchell9_uv(u_tex, uv, u_src_size * 0.5);\n"
 	"    vec2 d = 2.0 / u_src_size;\n"
 	"    vec2 ce = texture(u_tex, uv + vec2(d.x, 0.0)).rg;\n"
 	"    vec2 cw = texture(u_tex, uv - vec2(d.x, 0.0)).rg;\n"
@@ -908,6 +973,9 @@ static int init_dewarp_prog(struct dewarp_prog *dp, const char *fs_src)
 	dp->u_intr = glGetUniformLocation(dp->prog, "u_intr");
 	dp->u_dist = glGetUniformLocation(dp->prog, "u_dist");
 	dp->u_sensor_win = glGetUniformLocation(dp->prog, "u_sensor_win");
+	dp->u_factory = glGetUniformLocation(dp->prog, "u_factory");
+	dp->u_fwd0 = glGetUniformLocation(dp->prog, "u_fwd0");
+	dp->u_fwd1 = glGetUniformLocation(dp->prog, "u_fwd1");
 	dp->u_main_gamma = glGetUniformLocation(dp->prog, "u_main_gamma");
 	dp->u_main_black_floor = glGetUniformLocation(dp->prog, "u_main_black_floor");
 	return 0;
@@ -1344,6 +1412,13 @@ static void draw_main_dewarp_pass(struct gpu_pipe *gp,
 		    g->main_cos_p, g->main_sin_p);
 	glUniform4f(dp->u_sensor_win, g->main_win_x0, g->main_win_y0,
 		    g->main_win_w, g->main_win_h);
+	glUniform4f(dp->u_factory, g->main_fx_mm, g->main_fy_mm,
+		    g->main_pitch_mm > 0.0f ? (1.0f / g->main_pitch_mm) : 0.0f,
+		    g->main_use_factory ? 1.0f : 0.0f);
+	glUniform4f(dp->u_fwd0, g->main_fwd_poly[0], g->main_fwd_poly[1],
+		    g->main_fwd_poly[2], g->main_fwd_poly[3]);
+	glUniform4f(dp->u_fwd1, g->main_fwd_poly[4], g->main_fwd_poly[5],
+		    g->main_fwd_poly[6], g->main_fwd_poly[7]);
 	if (dp->u_main_gamma >= 0)
 		glUniform1f(dp->u_main_gamma, g->main_gamma);
 	if (dp->u_main_black_floor >= 0)
@@ -1426,7 +1501,8 @@ static void draw_mctf_uv_pass(struct gpu_pipe *gp,
 }
 
 static void draw_pack_pass(struct gpu_pipe *gp, const struct pack_prog *pp,
-			   const struct fbo_target *dst, GLuint src_tex)
+			   const struct fbo_target *dst, GLuint src_tex,
+			   float hist_bias)
 {
 	glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
 	glViewport(0, 0, (GLsizei)dst->w, (GLsizei)dst->h);
@@ -1434,7 +1510,7 @@ static void draw_pack_pass(struct gpu_pipe *gp, const struct pack_prog *pp,
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, src_tex);
 	glUniform1i(pp->u_tex, 0);
-	glUniform1f(pp->u_hist_bias, gp->hist_fp16 ? 0.5f : 0.0f);
+	glUniform1f(pp->u_hist_bias, hist_bias);
 
 	glBindVertexArray(gp->vao);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1444,33 +1520,46 @@ static void draw_pack_pass(struct gpu_pipe *gp, const struct pack_prog *pp,
 int gpu_pipe_render_main(struct gpu_pipe *gp, const struct camerad_geom *g,
 			 uint8_t *out_nv12)
 {
-	int read_idx;
-	int write_idx;
-	float hist_valid;
-
 	if (!gp || !out_nv12)
 		return -EINVAL;
 
-	read_idx = gp->main_idx & 1;
-	write_idx = read_idx ^ 1;
-	hist_valid = gp->main_hist_valid ? 1.0f : 0.0f;
-
-	/* Submit all 6 passes back-to-back before stalling for readback */
+	/* Pass 1: rectilinear dewarp with Catmull-Rom Y + Mitchell UV */
 	draw_main_dewarp_pass(gp, &gp->prog_main_dewarp_y, &gp->main_dewarp_y,
 			      gp->tex_src_y, g);
 	draw_main_dewarp_pass(gp, &gp->prog_main_dewarp_uv, &gp->main_dewarp_uv,
 			      gp->tex_src_uv, g);
-	draw_mctf_y_pass(gp, &gp->main_hist_y[write_idx],
-			 gp->main_dewarp_y.tex, gp->main_hist_y[read_idx].tex,
-			 hist_valid, g->main_denoise);
-	draw_mctf_uv_pass(gp, &gp->main_hist_uv[write_idx],
-			  gp->main_dewarp_uv.tex, gp->main_hist_uv[read_idx].tex,
-			  gp->main_dewarp_y.tex, gp->main_hist_y[read_idx].tex,
-			  hist_valid, g->main_denoise);
-	draw_pack_pass(gp, &gp->prog_pack_y, &gp->main_pack_y,
-		       gp->main_hist_y[write_idx].tex);
-	draw_pack_pass(gp, &gp->prog_pack_uv, &gp->main_pack_uv,
-		       gp->main_hist_uv[write_idx].tex);
+
+	if (g->main_denoise <= 0.001f) {
+		/*
+		 * Skip Pass 2 GPU MCTF completely when hardware AVE MCTF is
+		 * active or denoising is disabled: pack directly from Pass 1
+		 * dewarp FBOs with zero fp16 bias round-trip.
+		 */
+		draw_pack_pass(gp, &gp->prog_pack_y, &gp->main_pack_y,
+			       gp->main_dewarp_y.tex, 0.0f);
+		draw_pack_pass(gp, &gp->prog_pack_uv, &gp->main_pack_uv,
+			       gp->main_dewarp_uv.tex, 0.0f);
+		gp->main_hist_valid = false;
+	} else {
+		int read_idx = gp->main_idx & 1;
+		int write_idx = read_idx ^ 1;
+		float hist_valid = gp->main_hist_valid ? 1.0f : 0.0f;
+		float hist_bias = gp->hist_fp16 ? 0.5f : 0.0f;
+
+		draw_mctf_y_pass(gp, &gp->main_hist_y[write_idx],
+				 gp->main_dewarp_y.tex, gp->main_hist_y[read_idx].tex,
+				 hist_valid, g->main_denoise);
+		draw_mctf_uv_pass(gp, &gp->main_hist_uv[write_idx],
+				  gp->main_dewarp_uv.tex, gp->main_hist_uv[read_idx].tex,
+				  gp->main_dewarp_y.tex, gp->main_hist_y[read_idx].tex,
+				  hist_valid, g->main_denoise);
+		draw_pack_pass(gp, &gp->prog_pack_y, &gp->main_pack_y,
+			       gp->main_hist_y[write_idx].tex, hist_bias);
+		draw_pack_pass(gp, &gp->prog_pack_uv, &gp->main_pack_uv,
+			       gp->main_hist_uv[write_idx].tex, hist_bias);
+		gp->main_idx = write_idx;
+		gp->main_hist_valid = true;
+	}
 
 	/* Batched sync readback of packed Y and UV planes */
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -1483,8 +1572,6 @@ int gpu_pipe_render_main(struct gpu_pipe *gp, const struct camerad_geom *g,
 		     out_nv12 + (size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT);
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-	gp->main_idx = write_idx;
-	gp->main_hist_valid = true;
 	return 0;
 }
 
@@ -1538,9 +1625,11 @@ int gpu_pipe_render_desk(struct gpu_pipe *gp, const struct camerad_geom *g,
 			  gp->desk_dewarp_y.tex, gp->desk_hist_y[read_idx].tex,
 			  hist_valid, desk_denoise);
 	draw_pack_pass(gp, &gp->prog_pack_y, &gp->desk_pack_y,
-		       gp->desk_hist_y[write_idx].tex);
+		       gp->desk_hist_y[write_idx].tex,
+		       gp->hist_fp16 ? 0.5f : 0.0f);
 	draw_pack_pass(gp, &gp->prog_pack_uv, &gp->desk_pack_uv,
-		       gp->desk_hist_uv[write_idx].tex);
+		       gp->desk_hist_uv[write_idx].tex,
+		       gp->hist_fp16 ? 0.5f : 0.0f);
 
 	/* Batched sync readback of packed Desk View Y and UV planes */
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
