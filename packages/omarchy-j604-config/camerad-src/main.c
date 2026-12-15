@@ -560,15 +560,19 @@ int main(int argc, char **argv)
 	if (self_test)
 		return run_self_test(&cfg);
 
-	if (camerad_load_lens_calib(&cfg.calib, cfg.distortion_data) == 0 &&
-	    cfg.calib.valid) {
-		LOG_INFO("factory lens calibration loaded (ver=0x%x fx=%.4fmm fy=%.4fmm cx=%.2f cy=%.2f ref_r=%.4fmm)",
-			 cfg.calib.version, cfg.calib.fx_mm, cfg.calib.fy_mm,
-			 cfg.calib.cx_px, cfg.calib.cy_px, cfg.calib.ref_radius_mm);
-	} else if (strcmp(cfg.distortion_data, "none") != 0 &&
-		   strcmp(cfg.distortion_data, "off") != 0) {
-		LOG_INFO("factory lens calibration unavailable (%s); using equidistant model",
-			 cfg.distortion_data);
+	{
+		int calib_rc = camerad_load_lens_calib(&cfg.calib, cfg.distortion_data);
+
+		if (calib_rc == 0 && cfg.calib.valid) {
+			LOG_INFO("factory lens calibration loaded (ver=0x%x fx=%.4fmm fy=%.4fmm cx=%.2f cy=%.2f ref_r=%.4fmm)",
+				 cfg.calib.version, cfg.calib.fx_mm, cfg.calib.fy_mm,
+				 cfg.calib.cx_px, cfg.calib.cy_px, cfg.calib.ref_radius_mm);
+		} else if (strcmp(cfg.distortion_data, "none") != 0 &&
+			   strcmp(cfg.distortion_data, "off") != 0) {
+			LOG_INFO("factory lens calibration deferred until first ISP stream (%s: %s)",
+				 cfg.distortion_data,
+				 calib_rc < 0 ? strerror(-calib_rc) : "not yet populated");
+		}
 	}
 
 	memset(&lid, 0, sizeof(lid));
@@ -682,6 +686,20 @@ int main(int argc, char **argv)
 					 strerror(-rc));
 				retry_backoff_ms = 250;
 			} else {
+				/*
+				 * apple-isp uses deferred_start: distortion_data returns -ENODATA
+				 * until the first ISP stream boots firmware and caches 0x7002.
+				 * Load it immediately here so Frame #1 uses factory calibration.
+				 */
+				if (!cfg.calib.valid &&
+				    strcmp(cfg.distortion_data, "none") != 0 &&
+				    strcmp(cfg.distortion_data, "off") != 0 &&
+				    camerad_load_lens_calib(&cfg.calib, cfg.distortion_data) == 0 &&
+				    cfg.calib.valid) {
+					LOG_INFO("factory lens calibration loaded on stream start (ver=0x%x fx=%.4fmm fy=%.4fmm cx=%.2f cy=%.2f ref_r=%.4fmm)",
+						 cfg.calib.version, cfg.calib.fx_mm, cfg.calib.fy_mm,
+						 cfg.calib.cx_px, cfg.calib.cy_px, cfg.calib.ref_radius_mm);
+				}
 				gpu_pipe_reset_history(gp);
 				ave_mctf_reset(mctf);
 				geom_dirty = true;
