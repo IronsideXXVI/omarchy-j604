@@ -47,6 +47,7 @@ struct camerad_config {
 	float main_pitch_deg;
 	float main_k1;
 	float main_denoise;
+	int main_mctf_hw;
 	float main_gamma;
 	float main_black_floor;
 	int force_cpu;
@@ -211,5 +212,14 @@ int cpu_pipe_render_main(struct cpu_pipe *cp, const struct camerad_geom *g,
 int cpu_pipe_render_desk(struct cpu_pipe *cp, const struct camerad_geom *g,
 			 const uint8_t *src_nv12, uint32_t src_stride,
 			 uint8_t *out_nv12);
+
+/* ave_mctf.c */
+struct ave_mctf;
+
+struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height);
+int ave_mctf_process(struct ave_mctf *m, uint8_t *nv12_inplace,
+		     uint32_t stride, uint64_t pts_ns);
+void ave_mctf_reset(struct ave_mctf *m);
+void ave_mctf_destroy(struct ave_mctf *m);
 
 #endif /* J604_CAMERAD_H */

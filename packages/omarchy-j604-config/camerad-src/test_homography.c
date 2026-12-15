@@ -111,8 +111,8 @@ int main(void)
 	    fabsf(cfg.main_pitch_deg) > 1e-6f ||
 	    fabsf(cfg.main_k1) > 1e-6f ||
 	    fabsf(cfg.main_denoise - 0.65f) > 1e-6f ||
-	    fabsf(cfg.main_gamma - 1.15f) > 1e-6f ||
-	    fabsf(cfg.main_black_floor - 0.03f) > 1e-6f) {
+	    fabsf(cfg.main_gamma - 1.0f) > 1e-6f ||
+	    fabsf(cfg.main_black_floor) > 1e-6f) {
 		fprintf(stderr, "FAIL: defaults main_fov=%.2f main_pitch=%.2f main_k1=%.4f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f\n",
 			cfg.main_fov_deg, cfg.main_pitch_deg, cfg.main_k1,
 			cfg.main_denoise, cfg.main_gamma, cfg.main_black_floor);
@@ -421,7 +421,8 @@ int main(void)
 		if (x_max - x_min > main_vline_max_dev)
 			main_vline_max_dev = x_max - x_min;
 	}
-	/* Verify Main Y tone curve (main_black_floor=0.03, main_gamma=1.15) */
+	/* Verify neutral Rec.709 default pass-through (floor=0.0, gamma=1.0)
+	 * AND optional custom tone curve override (floor=0.03, gamma=1.15) */
 	size_t main_mid = (size_t)(MAIN_OUT_HEIGHT / 2u) * MAIN_OUT_WIDTH + (MAIN_OUT_WIDTH / 2u);
 	memset(src, 16, (size_t)sw * sh);
 	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
@@ -435,10 +436,23 @@ int main(void)
 	memset(src, 235, (size_t)sw * sh);
 	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
 	uint8_t my235 = main_dst[main_mid];
-	int main_tone_ok = (my16 == 16 && my53 >= 38 && my53 <= 41 &&
-			    my120 >= 104 && my120 <= 107 && my235 == 235);
-	printf("Main tone curve (floor=0.03 gamma=1.15): Y(16=%u, 53=%u, 120=%u, 235=%u) ok=%d\n",
-	       my16, my53, my120, my235, main_tone_ok);
+
+	struct camerad_config cfg_tone = cfg_main_rect;
+	struct camerad_geom gm_tone;
+	cfg_tone.main_black_floor = 0.03f;
+	cfg_tone.main_gamma = 1.15f;
+	camerad_compute_geom(&cfg_tone, sw, sh, &gm_tone);
+	memset(src, 53, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_tone, src, sw, main_dst);
+	uint8_t ty53 = main_dst[main_mid];
+	memset(src, 120, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_tone, src, sw, main_dst);
+	uint8_t ty120 = main_dst[main_mid];
+
+	int main_tone_ok = (my16 == 16 && my53 == 53 && my120 == 120 && my235 == 235 &&
+			    ty53 >= 38 && ty53 <= 41 && ty120 >= 104 && ty120 <= 107);
+	printf("Main neutral Rec.709 (floor=0.00 gamma=1.00): Y(16=%u, 53=%u, 120=%u, 235=%u); optional tone(0.03,1.15): Y(53=%u, 120=%u) ok=%d\n",
+	       my16, my53, my120, my235, ty53, ty120, main_tone_ok);
 
 	free(main_dst);
 

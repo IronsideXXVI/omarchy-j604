@@ -13,7 +13,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t mono_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static void resolve_devices(const struct camerad_config *cfg,
 			    char *raw_path, size_t raw_len,
@@ -483,9 +492,10 @@ static int run_self_test(const struct camerad_config *cfg)
 		return 1;
 	}
 
-	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_Y(16=%u,53=%u,120=%u,235=%u) desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
+	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f main_mctf_hw=%d lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_Y(16=%u,53=%u,120=%u,235=%u) desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
 		 global_max_rnorm, g.f_px, g.cy, cfg->main_fov_deg, cfg->main_pitch_deg,
 		 cfg->main_denoise, cfg->main_gamma, cfg->main_black_floor,
+		 cfg->main_mctf_hw,
 		 lid115_near, lid115_far, lid115_ymin, lid115_ymax, lid115_span,
 		 f_tl, f_tr, f_bl, f_br,
 		 my_16, my_53, my, my_235, dy_16, dy_75, dy_120, dy_235, du, dv);
@@ -512,7 +522,9 @@ int main(int argc, char **argv)
 	struct isp_cap isp;
 	struct gpu_pipe *gp = NULL;
 	struct cpu_pipe *cp = NULL;
+	struct ave_mctf *mctf = NULL;
 	bool gpu_tried = false;
+	bool mctf_tried = false;
 	bool was_main_active = false;
 	bool was_desk_active = false;
 	float active_pitch_deg;
@@ -612,11 +624,12 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f, main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f)",
+	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f, main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_mctf_hw=%d main_gamma=%.2f main_black_floor=%.3f)",
 		 raw_path, main_path, desk_path, cfg.auto_pitch, cfg.pitch_deg,
 		 cfg.pitch_offset_deg, cfg.fov_deg, cfg.k1, cfg.k2,
 		 cfg.main_fov_deg, cfg.main_pitch_deg,
-		 cfg.main_denoise, cfg.main_gamma, cfg.main_black_floor);
+		 cfg.main_denoise, cfg.main_mctf_hw,
+		 cfg.main_gamma, cfg.main_black_floor);
 
 	while (running) {
 		enum isp_mode want_mode = ISP_MODE_CLOSED;
@@ -635,6 +648,11 @@ int main(int argc, char **argv)
 				isp_stop(&isp);
 				gpu_pipe_reset_history(gp);
 			}
+			if (mctf) {
+				ave_mctf_destroy(mctf);
+				mctf = NULL;
+			}
+			mctf_tried = false;
 			retry_backoff_ms = 0;
 		} else if (isp.mode != want_mode && retry_backoff_ms == 0) {
 			int rc;
@@ -654,6 +672,7 @@ int main(int argc, char **argv)
 				retry_backoff_ms = 250;
 			} else {
 				gpu_pipe_reset_history(gp);
+				ave_mctf_reset(mctf);
 				geom_dirty = true;
 				update_geom_if_needed(&cfg, active_pitch_deg,
 						      isp.width, isp.height,
@@ -701,6 +720,7 @@ int main(int argc, char **argv)
 				LOG_WARN("raw ISP frame timeout (2000 ms), restarting stream");
 				isp_stop(&isp);
 				gpu_pipe_reset_history(gp);
+				ave_mctf_reset(mctf);
 				retry_backoff_ms = 100;
 			}
 			continue;
@@ -734,20 +754,30 @@ int main(int argc, char **argv)
 						active_pitch_deg = cfg.pitch_deg;
 					}
 					gpu_pipe_reset_history(gp);
+					if (mctf) {
+						if (!cfg.main_mctf_hw || cfg.main_denoise <= 0.001f) {
+							ave_mctf_destroy(mctf);
+							mctf = NULL;
+						} else {
+							ave_mctf_reset(mctf);
+						}
+					}
+					mctf_tried = false;
 					geom_dirty = true;
 					if (isp.fd >= 0)
 						update_geom_if_needed(&cfg, active_pitch_deg,
 								      isp.width, isp.height,
 								      &geom, &geom_pitch_deg,
 								      &geom_dirty);
-					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f main_k1=%.3f)",
+					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_mctf_hw=%d main_gamma=%.2f main_black_floor=%.3f main_k1=%.3f)",
 						 conf_path, cfg.auto_pitch, cfg.pitch_deg,
 						 cfg.pitch_offset_deg, cfg.fov_deg,
 						 cfg.k1, cfg.k2, cfg.desk_near, cfg.desk_far,
 						 cfg.desk_sharpen, cfg.desk_lift,
 						 cfg.desk_contrast, cfg.desk_chroma,
 						 cfg.main_fov_deg, cfg.main_pitch_deg,
-						 cfg.main_denoise, cfg.main_gamma,
+						 cfg.main_denoise, cfg.main_mctf_hw,
+						 cfg.main_gamma,
 						 cfg.main_black_floor, cfg.main_k1);
 				} else {
 					LOG_INFO("signal %u received, shutting down",
@@ -767,6 +797,15 @@ int main(int argc, char **argv)
 		if (main_out.active != was_main_active) {
 			was_main_active = main_out.active;
 			gpu_pipe_reset_history(gp);
+			if (!main_out.active) {
+				if (mctf) {
+					ave_mctf_destroy(mctf);
+					mctf = NULL;
+				}
+				mctf_tried = false;
+			} else {
+				mctf_tried = false;
+			}
 		}
 
 		/* Track Desk View transitions for zero-idle-overhead lid polling */
@@ -775,6 +814,7 @@ int main(int argc, char **argv)
 			was_desk_active = false;
 			active_pitch_deg = cfg.pitch_deg;
 			geom_dirty = true;
+			gpu_pipe_reset_history(gp);
 		} else if (desk_out.active && !was_desk_active) {
 			was_desk_active = true;
 			if (cfg.auto_pitch) {
@@ -785,14 +825,20 @@ int main(int argc, char **argv)
 				active_pitch_deg = cfg.pitch_deg;
 			}
 			geom_dirty = true;
+			gpu_pipe_reset_history(gp);
 		}
 
-		/* Immediately release ISP if last client just closed */
+		/* Immediately release ISP and hardware MCTF if last client just closed */
 		if (!main_out.active && !desk_out.active) {
 			if (isp.mode != ISP_MODE_CLOSED) {
 				isp_stop(&isp);
 				gpu_pipe_reset_history(gp);
 			}
+			if (mctf) {
+				ave_mctf_destroy(mctf);
+				mctf = NULL;
+			}
+			mctf_tried = false;
 			continue;
 		}
 
@@ -807,6 +853,7 @@ int main(int argc, char **argv)
 					 strerror(-rc));
 				isp_stop(&isp);
 				gpu_pipe_reset_history(gp);
+				ave_mctf_reset(mctf);
 				retry_backoff_ms = 200;
 				continue;
 			}
@@ -821,6 +868,17 @@ int main(int argc, char **argv)
 					      isp.width, isp.height,
 					      &geom, &geom_pitch_deg,
 					      &geom_dirty);
+
+			/* Lazily open hardware Apple AVE MCTF only while Main Camera is active */
+			if (main_out.active && !mctf && !mctf_tried &&
+			    cfg.main_mctf_hw && cfg.main_denoise > 0.001f) {
+				mctf_tried = true;
+				mctf = ave_mctf_create(MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT);
+				if (mctf)
+					LOG_INFO("Main Camera hardware MCTF active (Apple AVE MCTF + lossless AL8V scaler)");
+				else
+					LOG_INFO("Main Camera using GPU R16F/RG16F MCTF (hardware AVE MCTF unavailable)");
+			}
 
 			const uint8_t *raw_ptr = (const uint8_t *)isp.bufs[idx].start;
 			bool need_gpu_or_cpu =
@@ -848,10 +906,24 @@ int main(int argc, char **argv)
 				if (gp) {
 					gpu_pipe_upload_nv12(gp, raw_ptr, isp.width,
 							     isp.height, isp.stride);
-					if (main_out.active &&
-					    gpu_pipe_render_main(gp, &geom, main_frame) == 0) {
-						(void)loopback_write_frame(&main_out, main_frame,
-									   main_out.sizeimage);
+					if (main_out.active) {
+						struct camerad_geom main_geom = geom;
+
+						if (mctf)
+							main_geom.main_denoise = 0.0f;
+						if (gpu_pipe_render_main(gp, &main_geom, main_frame) == 0) {
+							if (mctf &&
+							    ave_mctf_process(mctf, main_frame,
+									     MAIN_OUT_WIDTH,
+									     mono_now_ns()) < 0) {
+								LOG_WARN("hardware AVE MCTF failed, falling back to GPU R16F/RG16F MCTF");
+								ave_mctf_destroy(mctf);
+								mctf = NULL;
+								gpu_pipe_reset_history(gp);
+							}
+							(void)loopback_write_frame(&main_out, main_frame,
+										   main_out.sizeimage);
+						}
 					}
 					if (desk_out.active &&
 					    gpu_pipe_render_desk(gp, &geom, desk_frame) == 0) {
@@ -866,6 +938,14 @@ int main(int argc, char **argv)
 						    cpu_pipe_render_main(cp, &geom, raw_ptr,
 									 isp.stride,
 									 main_frame) == 0) {
+							if (mctf &&
+							    ave_mctf_process(mctf, main_frame,
+									     MAIN_OUT_WIDTH,
+									     mono_now_ns()) < 0) {
+								LOG_WARN("hardware AVE MCTF failed, disabling hardware MCTF for session");
+								ave_mctf_destroy(mctf);
+								mctf = NULL;
+							}
 							(void)loopback_write_frame(&main_out,
 										   main_frame,
 										   main_out.sizeimage);
@@ -886,12 +966,14 @@ int main(int argc, char **argv)
 				LOG_WARN("raw ISP QBUF failed, restarting");
 				isp_stop(&isp);
 				gpu_pipe_reset_history(gp);
+				ave_mctf_reset(mctf);
 				retry_backoff_ms = 200;
 			}
 		}
 	}
 
 cleanup:
+	ave_mctf_destroy(mctf);
 	isp_stop(&isp);
 	loopback_close(&desk_out);
 	loopback_close(&main_out);

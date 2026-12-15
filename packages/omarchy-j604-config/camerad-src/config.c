@@ -52,8 +52,9 @@ void camerad_config_defaults(struct camerad_config *cfg)
 	cfg->main_pitch_deg = 0.0f;
 	cfg->main_k1 = 0.0f;
 	cfg->main_denoise = 0.65f;
-	cfg->main_gamma = 1.15f;
-	cfg->main_black_floor = 0.03f;
+	cfg->main_mctf_hw = 1;
+	cfg->main_gamma = 1.0f;
+	cfg->main_black_floor = 0.0f;
 	cfg->force_cpu = 0;
 }
 
@@ -192,6 +193,8 @@ int camerad_config_load(struct camerad_config *cfg, const char *path)
 			float v = strtof(val, &endptr);
 			if (endptr != val)
 				cfg->main_denoise = clampf(v, 0.0f, 0.85f);
+		} else if (strcmp(key, "main_mctf_hw") == 0) {
+			cfg->main_mctf_hw = (atoi(val) != 0) ? 1 : 0;
 		} else if (strcmp(key, "main_gamma") == 0) {
 			float v = strtof(val, &endptr);
 			if (endptr != val)
