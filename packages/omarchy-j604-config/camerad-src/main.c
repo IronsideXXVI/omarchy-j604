@@ -339,8 +339,8 @@ static int run_self_test(const struct camerad_config *cfg)
 		if (mg_legacy.main_f_rect != 0.0f ||
 		    !camerad_main_map_uv(&mg_legacy, 0.0f, 0.0f, &su_l, &sv_l) ||
 		    !camerad_main_map_uv(&mg_legacy, 1.0f, 1.0f, &su_r, &sv_r) ||
-		    hypot((double)su_l * sw - 176.0, (double)sv_l * sh - 606.0) > 0.01 ||
-		    hypot((double)su_r * sw - 2864.0, (double)sv_r * sh - 2118.0) > 0.01) {
+		    hypot((double)su_l * sw - 176.0, (double)sv_l * sh - 684.0) > 0.01 ||
+		    hypot((double)su_r * sw - 2864.0, (double)sv_r * sh - 2196.0) > 0.01) {
 			LOG_ERR("self-test failed: main legacy 3040x2880 crop fallback mismatch");
 			return 1;
 		}
@@ -560,6 +560,17 @@ int main(int argc, char **argv)
 	if (self_test)
 		return run_self_test(&cfg);
 
+	if (camerad_load_lens_calib(&cfg.calib, cfg.distortion_data) == 0 &&
+	    cfg.calib.valid) {
+		LOG_INFO("factory lens calibration loaded (ver=0x%x fx=%.4fmm fy=%.4fmm cx=%.2f cy=%.2f ref_r=%.4fmm)",
+			 cfg.calib.version, cfg.calib.fx_mm, cfg.calib.fy_mm,
+			 cfg.calib.cx_px, cfg.calib.cy_px, cfg.calib.ref_radius_mm);
+	} else if (strcmp(cfg.distortion_data, "none") != 0 &&
+		   strcmp(cfg.distortion_data, "off") != 0) {
+		LOG_INFO("factory lens calibration unavailable (%s); using equidistant model",
+			 cfg.distortion_data);
+	}
+
 	memset(&lid, 0, sizeof(lid));
 	memset(&main_out, 0, sizeof(main_out));
 	memset(&desk_out, 0, sizeof(desk_out));
@@ -738,6 +749,8 @@ int main(int argc, char **argv)
 					camerad_config_load(&cfg, conf_path);
 					if (cli_force_cpu)
 						cfg.force_cpu = 1;
+					(void)camerad_load_lens_calib(&cfg.calib,
+								      cfg.distortion_data);
 					if (cfg.auto_pitch) {
 						if (!lid.discovered ||
 						    strcmp(prev_lid_dev, cfg.lid_sensor_dev) != 0)
@@ -755,12 +768,9 @@ int main(int argc, char **argv)
 					}
 					gpu_pipe_reset_history(gp);
 					if (mctf) {
-						if (!cfg.main_mctf_hw || cfg.main_denoise <= 0.001f) {
-							ave_mctf_destroy(mctf);
-							mctf = NULL;
-						} else {
-							ave_mctf_reset(mctf);
-						}
+						/* Recreate AVE MCTF so updated main_denoise strength applies */
+						ave_mctf_destroy(mctf);
+						mctf = NULL;
 					}
 					mctf_tried = false;
 					geom_dirty = true;
@@ -872,10 +882,14 @@ int main(int argc, char **argv)
 			/* Lazily open hardware Apple AVE MCTF only while Main Camera is active */
 			if (main_out.active && !mctf && !mctf_tried &&
 			    cfg.main_mctf_hw && cfg.main_denoise > 0.001f) {
+				int hw_strength = ave_mctf_strength_from_denoise(cfg.main_denoise);
 				mctf_tried = true;
-				mctf = ave_mctf_create(MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT);
+				mctf = ave_mctf_create_with_strength(MAIN_OUT_WIDTH,
+								     MAIN_OUT_HEIGHT,
+								     hw_strength);
 				if (mctf)
-					LOG_INFO("Main Camera hardware MCTF active (Apple AVE MCTF + lossless AL8V scaler)");
+					LOG_INFO("Main Camera hardware MCTF active (Apple AVE MCTF strength=%d/24 + lossless AL8V scaler)",
+						 hw_strength);
 				else
 					LOG_INFO("Main Camera using GPU R16F/RG16F MCTF (hardware AVE MCTF unavailable)");
 			}

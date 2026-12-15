@@ -24,6 +24,7 @@
 #define AVE_MCTF_HEIGHT        1080u
 #define AVE_MCTF_NBUF          2u
 #define AVE_MCTF_TIMEOUT_MS    200
+#define AVE_MCTF_STRENGTH_MAX  24
 #define AVE_MCTF_STRENGTH_VAL  24
 #define AVE_MCTF_LEVEL_VAL     (-1)
 
@@ -33,6 +34,7 @@
 struct ave_mctf {
 	uint32_t width;
 	uint32_t height;
+	int strength;
 
 	int sin_fd;
 	int mctf_fd;
@@ -242,10 +244,10 @@ static int apply_mctf_ctrls(const struct ave_mctf *m)
 
 	memset(&ctrl, 0, sizeof(ctrl));
 	ctrl.id = m->cid_strength;
-	ctrl.value = AVE_MCTF_STRENGTH_VAL;
+	ctrl.value = m->strength;
 	if (xioctl(m->mctf_fd, VIDIOC_S_CTRL, &ctrl) < 0)
 		LOG_WARN("AVE MCTF S_CTRL(MCTF Strength=%d) failed: %s",
-			 AVE_MCTF_STRENGTH_VAL, strerror(errno));
+			 m->strength, strerror(errno));
 
 	memset(&ctrl, 0, sizeof(ctrl));
 	ctrl.id = m->cid_level;
@@ -557,14 +559,33 @@ static void copy_nv12(uint8_t *dst, uint32_t dst_stride,
 		       src_uv + (size_t)y * src_stride, w);
 }
 
-struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height)
+int ave_mctf_strength_from_denoise(float main_denoise)
+{
+	int s;
+
+	if (main_denoise <= 0.001f)
+		return 0;
+	if (main_denoise >= 0.85f)
+		return AVE_MCTF_STRENGTH_MAX;
+	s = (int)(main_denoise * ((float)AVE_MCTF_STRENGTH_MAX / 0.85f) + 0.5f);
+	if (s < 1)
+		s = 1;
+	if (s > AVE_MCTF_STRENGTH_MAX)
+		s = AVE_MCTF_STRENGTH_MAX;
+	return s;
+}
+
+struct ave_mctf *ave_mctf_create_with_strength(uint32_t width, uint32_t height,
+					       int strength)
 {
 	struct ave_mctf *m;
 	char mctf_path[64];
 	char scaler_path[64];
 
-	if (width != AVE_MCTF_WIDTH || height != AVE_MCTF_HEIGHT)
+	if (width != AVE_MCTF_WIDTH || height != AVE_MCTF_HEIGHT || strength <= 0)
 		return NULL;
+	if (strength > AVE_MCTF_STRENGTH_MAX)
+		strength = AVE_MCTF_STRENGTH_MAX;
 
 	if (discover_ave_nodes(mctf_path, sizeof(mctf_path),
 			       scaler_path, sizeof(scaler_path)) < 0)
@@ -575,6 +596,7 @@ struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height)
 		return NULL;
 	m->width = width;
 	m->height = height;
+	m->strength = strength;
 	m->sin_fd = -1;
 	m->mctf_fd = -1;
 	m->sout_fd = -1;
@@ -650,6 +672,11 @@ struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height)
 fail:
 	ave_mctf_destroy(m);
 	return NULL;
+}
+
+struct ave_mctf *ave_mctf_create(uint32_t width, uint32_t height)
+{
+	return ave_mctf_create_with_strength(width, height, AVE_MCTF_STRENGTH_VAL);
 }
 
 int ave_mctf_process(struct ave_mctf *m, uint8_t *nv12_inplace,
