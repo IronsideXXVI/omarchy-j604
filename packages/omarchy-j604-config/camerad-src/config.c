@@ -48,6 +48,8 @@ void camerad_config_defaults(struct camerad_config *cfg)
 	cfg->desk_lift = 0.35f;
 	cfg->desk_contrast = 0.12f;
 	cfg->desk_chroma = 1.05f;
+	cfg->main_fov_deg = 68.0f;
+	cfg->main_pitch_deg = 0.0f;
 	cfg->main_k1 = 0.0f;
 	cfg->force_cpu = 0;
 }
@@ -167,6 +169,18 @@ int camerad_config_load(struct camerad_config *cfg, const char *path)
 			float v = strtof(val, &endptr);
 			if (endptr != val)
 				cfg->desk_chroma = clampf(v, 0.5f, 1.6f);
+		} else if (strcmp(key, "main_fov_deg") == 0) {
+			float v = strtof(val, &endptr);
+			if (endptr != val) {
+				if (v < 1.0f)
+					cfg->main_fov_deg = 0.0f;
+				else
+					cfg->main_fov_deg = clampf(v, 45.0f, 105.0f);
+			}
+		} else if (strcmp(key, "main_pitch_deg") == 0) {
+			float v = strtof(val, &endptr);
+			if (endptr != val)
+				cfg->main_pitch_deg = clampf(v, -20.0f, 20.0f);
 		} else if (strcmp(key, "main_k1") == 0) {
 			float v = strtof(val, &endptr);
 			if (endptr != val)
@@ -221,6 +235,7 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 	double hs = (double)src_h;
 	double half_fov_rad = 0.5 * (double)cfg->fov_deg * (M_PI / 180.0);
 	double pitch_rad = (double)cfg->pitch_deg * (M_PI / 180.0);
+	double main_pitch_rad = (double)cfg->main_pitch_deg * (M_PI / 180.0);
 	double desk_w;
 
 	memset(g, 0, sizeof(*g));
@@ -250,7 +265,50 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 	g->desk_lift = cfg->desk_lift;
 	g->desk_contrast = cfg->desk_contrast;
 	g->desk_chroma = cfg->desk_chroma;
+	g->main_fov_deg = cfg->main_fov_deg;
+	if (cfg->main_fov_deg >= 1.0f) {
+		double main_half_fov_rad = (double)cfg->main_fov_deg * (M_PI / 360.0);
+		g->main_f_rect = (float)(1.0 / tan(main_half_fov_rad));
+	} else {
+		g->main_f_rect = 0.0f;
+	}
+	g->main_cos_p = (float)cos(main_pitch_rad);
+	g->main_sin_p = (float)sin(main_pitch_rad);
 	g->main_k1 = cfg->main_k1;
+
+	/*
+	 * Sensor intrinsics and active window for Main Camera rectilinear
+	 * projection:
+	 * - Full 3040x2880 sensor: map sensor pixels directly to [0, 1]^2.
+	 * - 1920x1080 fallback (preset0): map full-sensor coordinates into
+	 *   preset0 crop window [176..2864] x [606..2118].
+	 * - Other fallback streams (e.g. 2688x2688): use stream intrinsics.
+	 */
+	if (src_w == 3040u && src_h == 2880u) {
+		g->main_cx = g->cx;
+		g->main_cy = g->cy;
+		g->main_f_px = g->f_px;
+		g->main_win_x0 = 0.0f;
+		g->main_win_y0 = 0.0f;
+		g->main_win_w = 3040.0f;
+		g->main_win_h = 2880.0f;
+	} else if (src_w == 1920u && src_h == 1080u) {
+		g->main_cx = 1520.0f;
+		g->main_cy = 1360.0f;
+		g->main_f_px = (float)(1520.0 / half_fov_rad);
+		g->main_win_x0 = 176.0f;
+		g->main_win_y0 = 606.0f;
+		g->main_win_w = 2688.0f;
+		g->main_win_h = 1512.0f;
+	} else {
+		g->main_cx = g->cx;
+		g->main_cy = g->cy;
+		g->main_f_px = g->f_px;
+		g->main_win_x0 = 0.0f;
+		g->main_win_y0 = 0.0f;
+		g->main_win_w = (float)src_w;
+		g->main_win_h = (float)src_h;
+	}
 
 	/*
 	 * Auto-framing: keep all 11 desk boundary points strictly inside both
@@ -369,13 +427,48 @@ bool camerad_desk_map_uv(const struct camerad_geom *g, float u, float v,
 
 /*
  * Map normalized Main Camera output coords (u, v) in [0, 1]^2 to normalized
- * source sensor coords (src_u, src_v), applying the active crop window and
- * subtle Brown-Conrady barrel undistortion (main_k1).
+ * source sensor coords (src_u, src_v).
+ *
+ * When g->main_f_rect > 0.0f, projects each output pinhole ray through the
+ * IMX958 equidistant fisheye lens model (exact rectilinear dewarping).
+ * Otherwise falls back to the legacy active crop window + main_k1 trim.
  */
 bool camerad_main_map_uv(const struct camerad_geom *g, float u, float v,
 			 float *src_u, float *src_v)
 {
 	float aspect = (float)MAIN_OUT_WIDTH / (float)MAIN_OUT_HEIGHT;
+
+	if (g->main_f_rect > 0.0f) {
+		float rx = (u - 0.5f) * 2.0f;
+		float ry = (v - 0.5f) * 2.0f / aspect;
+		float rz = g->main_f_rect;
+		float ry2 = g->main_cos_p * ry - g->main_sin_p * rz;
+		float rz2 = g->main_sin_p * ry + g->main_cos_p * rz;
+		if (rz2 <= 1e-4f)
+			return false;
+
+		float r_xy = hypotf(rx, ry2);
+		float theta = atan2f(r_xy, rz2);
+		float t2 = theta * theta;
+		float r_px = g->main_f_px * theta *
+			     (1.0f + g->k1 * t2 + g->k2 * t2 * t2);
+		if (r_px < 0.0f)
+			return false;
+
+		float sc = (r_xy > 1e-6f) ? (r_px / r_xy) : 0.0f;
+		float sx = g->main_cx + rx * sc;
+		float sy = g->main_cy + ry2 * sc;
+
+		float su = (sx - g->main_win_x0) / g->main_win_w;
+		float sv = (sy - g->main_win_y0) / g->main_win_h;
+		if (su < 0.0f || su > 1.0f || sv < 0.0f || sv > 1.0f)
+			return false;
+
+		*src_u = su;
+		*src_v = sv;
+		return true;
+	}
+
 	float nx = (u - 0.5f) * 2.0f;
 	float ny = (v - 0.5f) * 2.0f;
 

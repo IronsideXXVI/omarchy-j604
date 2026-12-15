@@ -4,6 +4,10 @@
 
 #include <errno.h>
 #include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -216,6 +220,132 @@ static int run_self_test(const struct camerad_config *cfg)
 
 	camerad_compute_geom(cfg, sw, sh, &g);
 
+	/*
+	 * Verify Main Camera rectilinear pinhole projection (68-deg default)
+	 * and legacy main_fov_deg=0.0 fallback.
+	 */
+	{
+		struct camerad_config mcfg;
+		struct camerad_geom mg, mg_legacy, mg_fb;
+		float su = 0.0f, sv = 0.0f;
+		float su_l = 0.0f, sv_l = 0.0f, su_r = 0.0f, sv_r = 0.0f;
+		float su_t = 0.0f, sv_t = 0.0f, su_b = 0.0f, sv_b = 0.0f;
+		const float eps = 2e-3f;
+		const double exp_aspect = (double)MAIN_OUT_WIDTH / (double)MAIN_OUT_HEIGHT;
+
+		camerad_config_defaults(&mcfg);
+		camerad_compute_geom(&mcfg, sw, sh, &mg);
+
+		/* Center (0.5, 0.5) -> optical center (1520.0, 1360.0) within 0.01 px */
+		if (!camerad_main_map_uv(&mg, 0.5f, 0.5f, &su, &sv)) {
+			LOG_ERR("self-test failed: main rectilinear center OOB");
+			return 1;
+		}
+		double cen_err = hypot((double)su * sw - 1520.0, (double)sv * sh - 1360.0);
+		if (cen_err >= 0.01) {
+			LOG_ERR("self-test failed: main center=(%.3f,%.3f) err=%.4f px (>= 0.01)",
+				(double)su * sw, (double)sv * sh, cen_err);
+			return 1;
+		}
+
+		/* Center pixel aspect ratio (d(sx)/du) / (d(sy)/dv) == 16/9 within 1e-4 */
+		if (!camerad_main_map_uv(&mg, 0.5f - eps, 0.5f, &su_l, &sv_l) ||
+		    !camerad_main_map_uv(&mg, 0.5f + eps, 0.5f, &su_r, &sv_r) ||
+		    !camerad_main_map_uv(&mg, 0.5f, 0.5f - eps, &su_t, &sv_t) ||
+		    !camerad_main_map_uv(&mg, 0.5f, 0.5f + eps, &su_b, &sv_b)) {
+			LOG_ERR("self-test failed: main aspect probe OOB");
+			return 1;
+		}
+		double dsx_du = ((double)su_r - (double)su_l) * (double)sw / (2.0 * eps);
+		double dsy_dv = ((double)sv_b - (double)sv_t) * (double)sh / (2.0 * eps);
+		double aspect_err = fabs((dsx_du / dsy_dv) - exp_aspect);
+		if (aspect_err >= 1e-4) {
+			LOG_ERR("self-test failed: main center aspect ratio=%.6f err=%.6f (>= 1e-4)",
+				dsx_du / dsy_dv, aspect_err);
+			return 1;
+		}
+
+		/* Straight 3D grid lines project accurately (< 0.05 px vs equidistant forward) */
+		double half_fov_rad = 0.5 * (double)mcfg.fov_deg * (M_PI / 180.0);
+		double f_px_ref = (0.5 * (double)sw) / half_fov_rad;
+		double f_rect_ref = 1.0 / tan((double)mcfg.main_fov_deg * (M_PI / 360.0));
+		double max_grid_err = 0.0;
+		for (int iy = 0; iy < 5; iy++) {
+			double v = 0.1 + 0.2 * iy;
+			for (int ix = 0; ix < 7; ix++) {
+				double u = 0.08 + (0.84 / 6.0) * ix;
+				double rx = (u - 0.5) * 2.0;
+				double ry = (v - 0.5) * 2.0 / exp_aspect;
+				double r_xy = hypot(rx, ry);
+				double theta = atan2(r_xy, f_rect_ref);
+				double t2 = theta * theta;
+				double r_px = f_px_ref * theta *
+					      (1.0 + (double)mcfg.k1 * t2 + (double)mcfg.k2 * t2 * t2);
+				double sc = (r_xy > 1e-6) ? (r_px / r_xy) : 0.0;
+				double ref_sx = 1520.0 + rx * sc;
+				double ref_sy = 1360.0 + ry * sc;
+				float msu = 0.0f, msv = 0.0f;
+
+				if (!camerad_main_map_uv(&mg, (float)u, (float)v, &msu, &msv)) {
+					LOG_ERR("self-test failed: main grid (%d,%d) OOB", ix, iy);
+					return 1;
+				}
+				double err = hypot((double)msu * sw - ref_sx,
+						   (double)msv * sh - ref_sy);
+				if (err > max_grid_err)
+					max_grid_err = err;
+			}
+		}
+		if (max_grid_err >= 0.05) {
+			LOG_ERR("self-test failed: main rectilinear grid err=%.4f px (>= 0.05)",
+				max_grid_err);
+			return 1;
+		}
+
+		/* All 4 corners strictly inside [0.05, 0.95]^2 and r_norm < 0.70 < 0.908 */
+		static const float corners[4][2] = {
+			{ 0.0f, 0.0f }, { 1.0f, 0.0f },
+			{ 0.0f, 1.0f }, { 1.0f, 1.0f },
+		};
+		for (int c = 0; c < 4; c++) {
+			float cu = 0.0f, cv = 0.0f;
+			if (!camerad_main_map_uv(&mg, corners[c][0], corners[c][1], &cu, &cv) ||
+			    cu <= 0.05f || cu >= 0.95f || cv <= 0.05f || cv >= 0.95f) {
+				LOG_ERR("self-test failed: main corner %d out of [0.05,0.95]^2 (%.4f,%.4f)",
+					c, cu, cv);
+				return 1;
+			}
+			double rn = hypot((double)cu * sw - 1520.0, (double)cv * sh - 1360.0) /
+				    (0.5 * (double)sw);
+			if (rn >= 0.70) {
+				LOG_ERR("self-test failed: main corner %d r_norm=%.4f (>= 0.70)",
+					c, rn);
+				return 1;
+			}
+		}
+
+		/* Legacy fallback: main_fov_deg = 0.0 restores preset0 crop & 1080p identity */
+		mcfg.main_fov_deg = 0.0f;
+		camerad_compute_geom(&mcfg, sw, sh, &mg_legacy);
+		if (mg_legacy.main_f_rect != 0.0f ||
+		    !camerad_main_map_uv(&mg_legacy, 0.0f, 0.0f, &su_l, &sv_l) ||
+		    !camerad_main_map_uv(&mg_legacy, 1.0f, 1.0f, &su_r, &sv_r) ||
+		    hypot((double)su_l * sw - 176.0, (double)sv_l * sh - 606.0) > 0.01 ||
+		    hypot((double)su_r * sw - 2864.0, (double)sv_r * sh - 2118.0) > 0.01) {
+			LOG_ERR("self-test failed: main legacy 3040x2880 crop fallback mismatch");
+			return 1;
+		}
+		camerad_compute_geom(&mcfg, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT, &mg_fb);
+		if (mg_fb.main_f_rect != 0.0f ||
+		    !camerad_main_map_uv(&mg_fb, 0.0f, 0.0f, &su_l, &sv_l) ||
+		    !camerad_main_map_uv(&mg_fb, 1.0f, 1.0f, &su_r, &sv_r) ||
+		    fabsf(su_l) > 1e-5f || fabsf(sv_l) > 1e-5f ||
+		    fabsf(su_r - 1.0f) > 1e-5f || fabsf(sv_r - 1.0f) > 1e-5f) {
+			LOG_ERR("self-test failed: main legacy 1080p passthrough fallback mismatch");
+			return 1;
+		}
+	}
+
 	/* Verify CPU NV12 warp, orientation, and Desk View tone curve end-to-end */
 	src = malloc(src_sz);
 	main_buf = malloc(main_sz);
@@ -323,8 +453,8 @@ static int run_self_test(const struct camerad_config *cfg)
 		return 1;
 	}
 
-	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_mid_Y=%u desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
-		 global_max_rnorm, g.f_px, g.cy,
+	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f main_fov=%.1f main_pitch=%.1f lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_mid_Y=%u desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
+		 global_max_rnorm, g.f_px, g.cy, cfg->main_fov_deg, cfg->main_pitch_deg,
 		 lid115_near, lid115_far, lid115_ymin, lid115_ymax, lid115_span,
 		 f_tl, f_tr, f_bl, f_br,
 		 my, dy_16, dy_75, dy_120, dy_235, du, dv);
@@ -450,9 +580,10 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f)",
+	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f, main_fov=%.1f main_pitch=%.1f)",
 		 raw_path, main_path, desk_path, cfg.auto_pitch, cfg.pitch_deg,
-		 cfg.pitch_offset_deg, cfg.fov_deg, cfg.k1, cfg.k2);
+		 cfg.pitch_offset_deg, cfg.fov_deg, cfg.k1, cfg.k2,
+		 cfg.main_fov_deg, cfg.main_pitch_deg);
 
 	while (running) {
 		enum isp_mode want_mode = ISP_MODE_CLOSED;
@@ -461,7 +592,7 @@ int main(int argc, char **argv)
 		int timeout_ms = -1;
 		int prc;
 
-		if (desk_out.active)
+		if (desk_out.active || (main_out.active && cfg.main_fov_deg >= 1.0f))
 			want_mode = ISP_MODE_FULL_SENSOR;
 		else if (main_out.active)
 			want_mode = ISP_MODE_MAIN_1080P;
@@ -571,12 +702,13 @@ int main(int argc, char **argv)
 								      isp.width, isp.height,
 								      &geom, &geom_pitch_deg,
 								      &geom_dirty);
-					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_k1=%.3f)",
+					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_fov=%.1f main_pitch=%.1f main_k1=%.3f)",
 						 conf_path, cfg.auto_pitch, cfg.pitch_deg,
 						 cfg.pitch_offset_deg, cfg.fov_deg,
 						 cfg.k1, cfg.k2, cfg.desk_near, cfg.desk_far,
 						 cfg.desk_sharpen, cfg.desk_lift,
 						 cfg.desk_contrast, cfg.desk_chroma,
+						 cfg.main_fov_deg, cfg.main_pitch_deg,
 						 cfg.main_k1);
 				} else {
 					LOG_INFO("signal %u received, shutting down",
@@ -646,6 +778,7 @@ int main(int argc, char **argv)
 			const uint8_t *raw_ptr = (const uint8_t *)isp.bufs[idx].start;
 			bool need_gpu_or_cpu =
 				desk_out.active ||
+				cfg.main_fov_deg >= 1.0f ||
 				fabsf(cfg.main_k1) >= 1e-5f ||
 				isp.width != MAIN_OUT_WIDTH ||
 				isp.height != MAIN_OUT_HEIGHT ||

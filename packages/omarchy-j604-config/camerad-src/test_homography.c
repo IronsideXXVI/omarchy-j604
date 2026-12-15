@@ -13,7 +13,8 @@
 /*
  * Offline verification of the J604 3D Desk View equidistant fisheye
  * projection, 180-deg user-facing orientation, circular lens-circle guard,
- * 115-deg sitting-angle sensor span, and Main Camera preset0 optical center.
+ * 115-deg sitting-angle sensor span, Main Camera rectilinear pinhole
+ * projection (68-deg default), and legacy preset0 crop fallback.
  */
 
 static void draw_dot_y(uint8_t *img, uint32_t w, uint32_t h,
@@ -106,9 +107,11 @@ int main(void)
 	}
 
 	camerad_config_defaults(&cfg);
-	if (fabsf(cfg.main_k1) > 1e-6f) {
-		fprintf(stderr, "FAIL: default main_k1=%.4f (expected 0.0 for zero-copy passthrough)\n",
-			cfg.main_k1);
+	if (fabsf(cfg.main_fov_deg - 68.0f) > 1e-6f ||
+	    fabsf(cfg.main_pitch_deg) > 1e-6f ||
+	    fabsf(cfg.main_k1) > 1e-6f) {
+		fprintf(stderr, "FAIL: defaults main_fov=%.2f main_pitch=%.2f main_k1=%.4f (expected 68.0, 0.0, 0.0)\n",
+			cfg.main_fov_deg, cfg.main_pitch_deg, cfg.main_k1);
 		return 1;
 	}
 	cfg.desk_sharpen = 0.0f;
@@ -303,16 +306,203 @@ int main(void)
 		}
 	}
 
-	/* 4. Verify Main Camera 3040x2880 crop matches preset0 (176, 606, 2688, 1512) */
-	struct camerad_config cfg_main0;
-	struct camerad_geom gm0;
+	/*
+	 * 4. Verify Main Camera rectilinear pinhole projection (68-deg default):
+	 *    - Center (0.5, 0.5) maps to optical center (1520.0, 1360.0) within 0.01 px
+	 *    - Center pixel aspect ratio (d(sx)/du)/(d(sy)/dv) == 16/9 within 1e-4
+	 *    - Straight 3D horizontal/vertical grid lines project to straight lines (< 0.05 px analytic, < 0.30 px rendered)
+	 *    - All 4 corners strictly inside [0.05, 0.95]^2 and r_norm < 0.70 < 0.908
+	 *    - Pitch tilt + non-zero k1/k2 match independent equidistant forward model (< 0.05 px)
+	 *    - 1920x1080 preset0 fallback maps center & corners cleanly inside [0.05, 0.95]^2
+	 *    - main_fov_deg = 0.0 falls back to legacy preset0 crop (176, 606, 2688, 1512) and 1080p identity
+	 */
+	struct camerad_config cfg_main_rect, cfg_main_pitch, cfg_main_legacy;
+	struct camerad_geom gm_rect, gm_pitch, gm_fb, gm_leg3040, gm_leg1080;
 	float msu = 0.0f, msv = 0.0f;
-	camerad_config_defaults(&cfg_main0);
-	camerad_compute_geom(&cfg_main0, sw, sh, &gm0);
-	camerad_main_map_uv(&gm0, 0.0f, 0.0f, &msu, &msv);
-	double crop_err_tl = hypot(msu * sw - 176.0, msv * sh - 606.0);
-	camerad_main_map_uv(&gm0, 1.0f, 1.0f, &msu, &msv);
-	double crop_err_br = hypot(msu * sw - (176.0 + 2688.0), msv * sh - (606.0 + 1512.0));
+	const double main_aspect = (double)MAIN_OUT_WIDTH / (double)MAIN_OUT_HEIGHT;
+
+	camerad_config_defaults(&cfg_main_rect);
+	camerad_compute_geom(&cfg_main_rect, sw, sh, &gm_rect);
+
+	if (!camerad_main_map_uv(&gm_rect, 0.5f, 0.5f, &msu, &msv)) {
+		fprintf(stderr, "FAIL: main rectilinear center OOB\n");
+		return 1;
+	}
+	double main_cen_err = hypot((double)msu * sw - 1520.0, (double)msv * sh - 1360.0);
+
+	const float eps = 2e-3f;
+	float su_l = 0.0f, sv_l = 0.0f, su_r = 0.0f, sv_r = 0.0f;
+	float su_t = 0.0f, sv_t = 0.0f, su_b = 0.0f, sv_b = 0.0f;
+	camerad_main_map_uv(&gm_rect, 0.5f - eps, 0.5f, &su_l, &sv_l);
+	camerad_main_map_uv(&gm_rect, 0.5f + eps, 0.5f, &su_r, &sv_r);
+	camerad_main_map_uv(&gm_rect, 0.5f, 0.5f - eps, &su_t, &sv_t);
+	camerad_main_map_uv(&gm_rect, 0.5f, 0.5f + eps, &su_b, &sv_b);
+	double dsx_du = ((double)su_r - (double)su_l) * (double)sw / (2.0 * eps);
+	double dsy_dv = ((double)sv_b - (double)sv_t) * (double)sh / (2.0 * eps);
+	double main_aspect_got = dsx_du / dsy_dv;
+	double main_aspect_err = fabs(main_aspect_got - main_aspect);
+
+	/* Analytic + end-to-end rendered 3D straight-line rectilinear verification */
+	double f_rect_ref = 1.0 / tan((double)cfg_main_rect.main_fov_deg * (M_PI / 360.0));
+	double main_grid_analytic_max = 0.0;
+	uint8_t *main_dst = malloc((size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT * 3u / 2u);
+	if (!main_dst) {
+		fprintf(stderr, "OOM\n");
+		return 1;
+	}
+	memset(src, 16, (size_t)sw * sh);
+	for (int iy = 0; iy < 5; iy++) {
+		double v = 0.1 + 0.2 * iy;
+		for (int ix = 0; ix < 7; ix++) {
+			double u = 0.08 + (0.84 / 6.0) * ix;
+			double rx = (u - 0.5) * 2.0;
+			double ry = (v - 0.5) * 2.0 / main_aspect;
+			double r_xy = hypot(rx, ry);
+			double theta = atan2(r_xy, f_rect_ref);
+			double t2 = theta * theta;
+			double r_px = f_px * theta * (1.0 + cfg_main_rect.k1 * t2 + cfg_main_rect.k2 * t2 * t2);
+			double sc = (r_xy > 1e-6) ? (r_px / r_xy) : 0.0;
+			double ref_sx = cx + rx * sc;
+			double ref_sy = cy + ry * sc;
+
+			if (!camerad_main_map_uv(&gm_rect, (float)u, (float)v, &msu, &msv)) {
+				fprintf(stderr, "FAIL: main rectilinear grid (%d,%d) OOB\n", ix, iy);
+				return 1;
+			}
+			double aerr = hypot((double)msu * sw - ref_sx, (double)msv * sh - ref_sy);
+			if (aerr > main_grid_analytic_max)
+				main_grid_analytic_max = aerr;
+			draw_dot_y(src, sw, sh, ref_sx, ref_sy, 1.5);
+		}
+	}
+	if (cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst) < 0) {
+		fprintf(stderr, "FAIL: cpu_pipe_render_main failed\n");
+		return 1;
+	}
+	double main_render_max_err = 0.0;
+	double main_hline_max_dev = 0.0;
+	double main_vline_max_dev = 0.0;
+	double grid_x[5][7], grid_y[5][7];
+	for (int iy = 0; iy < 5; iy++) {
+		double v = 0.1 + 0.2 * iy;
+		double exp_y = v * MAIN_OUT_HEIGHT;
+		for (int ix = 0; ix < 7; ix++) {
+			double u = 0.08 + (0.84 / 6.0) * ix;
+			double exp_x = u * MAIN_OUT_WIDTH;
+			double gx = 0.0, gy = 0.0;
+			find_centroid(main_dst, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT,
+				      exp_x, exp_y, 24, &gx, &gy);
+			grid_x[iy][ix] = gx;
+			grid_y[iy][ix] = gy;
+			double rerr = hypot(gx - exp_x, gy - exp_y);
+			if (rerr > main_render_max_err)
+				main_render_max_err = rerr;
+		}
+	}
+	for (int iy = 0; iy < 5; iy++) {
+		double y_min = grid_y[iy][0], y_max = grid_y[iy][0];
+		for (int ix = 1; ix < 7; ix++) {
+			if (grid_y[iy][ix] < y_min) y_min = grid_y[iy][ix];
+			if (grid_y[iy][ix] > y_max) y_max = grid_y[iy][ix];
+		}
+		if (y_max - y_min > main_hline_max_dev)
+			main_hline_max_dev = y_max - y_min;
+	}
+	for (int ix = 0; ix < 7; ix++) {
+		double x_min = grid_x[0][ix], x_max = grid_x[0][ix];
+		for (int iy = 1; iy < 5; iy++) {
+			if (grid_x[iy][ix] < x_min) x_min = grid_x[iy][ix];
+			if (grid_x[iy][ix] > x_max) x_max = grid_x[iy][ix];
+		}
+		if (x_max - x_min > main_vline_max_dev)
+			main_vline_max_dev = x_max - x_min;
+	}
+	free(main_dst);
+
+	/* Corners check at main_fov_deg=68.0 */
+	static const float main_corners[4][2] = {
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f },
+		{ 0.0f, 1.0f }, { 1.0f, 1.0f },
+	};
+	int main_corners_ok = 1;
+	double main_corner_max_rn = 0.0;
+	for (int c = 0; c < 4; c++) {
+		float cu = 0.0f, cv = 0.0f;
+		if (!camerad_main_map_uv(&gm_rect, main_corners[c][0], main_corners[c][1], &cu, &cv) ||
+		    cu <= 0.05f || cu >= 0.95f || cv <= 0.05f || cv >= 0.95f)
+			main_corners_ok = 0;
+		double rn = hypot((double)cu * sw - cx, (double)cv * sh - cy) / (0.5 * (double)sw);
+		if (rn > main_corner_max_rn)
+			main_corner_max_rn = rn;
+		if (rn >= 0.70)
+			main_corners_ok = 0;
+	}
+
+	/* Pitch + k1/k2 analytic check */
+	camerad_config_defaults(&cfg_main_pitch);
+	cfg_main_pitch.main_pitch_deg = 8.0f;
+	cfg_main_pitch.k1 = 0.04f;
+	cfg_main_pitch.k2 = -0.015f;
+	camerad_compute_geom(&cfg_main_pitch, sw, sh, &gm_pitch);
+	double pr = 8.0 * (M_PI / 180.0);
+	double cp_ref = cos(pr), sp_ref = sin(pr);
+	double main_pitch_max_err = 0.0;
+	for (int iy = 0; iy < 3; iy++) {
+		double v = 0.15 + 0.35 * iy;
+		for (int ix = 0; ix < 3; ix++) {
+			double u = 0.15 + 0.35 * ix;
+			double rx = (u - 0.5) * 2.0;
+			double ry = (v - 0.5) * 2.0 / main_aspect;
+			double ry2 = cp_ref * ry - sp_ref * f_rect_ref;
+			double rz2 = sp_ref * ry + cp_ref * f_rect_ref;
+			double r_xy = hypot(rx, ry2);
+			double theta = atan2(r_xy, rz2);
+			double t2 = theta * theta;
+			double r_px = f_px * theta * (1.0 + 0.04 * t2 - 0.015 * t2 * t2);
+			double sc = (r_xy > 1e-6) ? (r_px / r_xy) : 0.0;
+			double ref_sx = cx + rx * sc;
+			double ref_sy = cy + ry2 * sc;
+			if (!camerad_main_map_uv(&gm_pitch, (float)u, (float)v, &msu, &msv)) {
+				fprintf(stderr, "FAIL: main pitch/k1/k2 (%d,%d) OOB\n", ix, iy);
+				return 1;
+			}
+			double perr = hypot((double)msu * sw - ref_sx, (double)msv * sh - ref_sy);
+			if (perr > main_pitch_max_err)
+				main_pitch_max_err = perr;
+		}
+	}
+
+	/* 1920x1080 preset0 fallback in rectilinear mode */
+	camerad_compute_geom(&cfg_main_rect, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT, &gm_fb);
+	int main_fb_ok = 1;
+	if (!camerad_main_map_uv(&gm_fb, 0.5f, 0.5f, &msu, &msv) ||
+	    fabs((double)msu - 0.5) > 1e-4 ||
+	    fabs((double)msv - ((1360.0 - 606.0) / 1512.0)) > 1e-4)
+		main_fb_ok = 0;
+	for (int c = 0; c < 4; c++) {
+		float cu = 0.0f, cv = 0.0f;
+		if (!camerad_main_map_uv(&gm_fb, main_corners[c][0], main_corners[c][1], &cu, &cv) ||
+		    cu <= 0.05f || cu >= 0.95f || cv <= 0.05f || cv >= 0.95f)
+			main_fb_ok = 0;
+	}
+
+	/* Legacy fallback: main_fov_deg = 0.0 matches preset0 (176, 606, 2688, 1512) & 1080p identity */
+	camerad_config_defaults(&cfg_main_legacy);
+	cfg_main_legacy.main_fov_deg = 0.0f;
+	camerad_compute_geom(&cfg_main_legacy, sw, sh, &gm_leg3040);
+	camerad_main_map_uv(&gm_leg3040, 0.0f, 0.0f, &msu, &msv);
+	double crop_err_tl = hypot((double)msu * sw - 176.0, (double)msv * sh - 606.0);
+	camerad_main_map_uv(&gm_leg3040, 1.0f, 1.0f, &msu, &msv);
+	double crop_err_br = hypot((double)msu * sw - (176.0 + 2688.0), (double)msv * sh - (606.0 + 1512.0));
+
+	camerad_compute_geom(&cfg_main_legacy, MAIN_OUT_WIDTH, MAIN_OUT_HEIGHT, &gm_leg1080);
+	float l0u = 0.0f, l0v = 0.0f, l1u = 0.0f, l1v = 0.0f;
+	int legacy_ok = (gm_leg3040.main_f_rect == 0.0f &&
+			 gm_leg1080.main_f_rect == 0.0f &&
+			 camerad_main_map_uv(&gm_leg1080, 0.0f, 0.0f, &l0u, &l0v) &&
+			 camerad_main_map_uv(&gm_leg1080, 1.0f, 1.0f, &l1u, &l1v) &&
+			 fabsf(l0u) < 1e-5f && fabsf(l0v) < 1e-5f &&
+			 fabsf(l1u - 1.0f) < 1e-5f && fabsf(l1v - 1.0f) < 1e-5f);
 
 	printf("Grid warp accuracy over %d points: mean_err=%.4f px (< 0.10), max_err=%.4f px (< 0.30)\n",
 	       n_pts, mean_err_px, max_err_px);
@@ -320,8 +510,14 @@ int main(void)
 	       f_max_err, orient_ok);
 	printf("115-deg sitting angle: near=%.3f far=%.3f sy=[%.1f..%.1f] span=%.1f px (>= 260)\n",
 	       lid115_near, lid115_far, lid115_ymin, lid115_ymax, lid115_span);
-	printf("Main 3040x2880 preset0 (176,606,2688,1512) crop error: TL=%.4f px, BR=%.4f px\n",
-	       crop_err_tl, crop_err_br);
+	printf("Main rectilinear (68 deg): center_err=%.5f px (< 0.01), aspect=%.6f (err=%.6f < 1e-4)\n",
+	       main_cen_err, main_aspect_got, main_aspect_err);
+	printf("Main rectilinear 3D grid: analytic_max=%.5f px (< 0.05), render_max=%.4f px (< 0.30), hline_dev=%.4f px, vline_dev=%.4f px\n",
+	       main_grid_analytic_max, main_render_max_err, main_hline_max_dev, main_vline_max_dev);
+	printf("Main rectilinear corners: ok=%d max_r_norm=%.4f (< 0.70), pitch+k1/k2_err=%.5f px (< 0.05), fb1080_ok=%d\n",
+	       main_corners_ok, main_corner_max_rn, main_pitch_max_err, main_fb_ok);
+	printf("Main legacy (fov=0) preset0 crop error: TL=%.4f px, BR=%.4f px, legacy_ok=%d\n",
+	       crop_err_tl, crop_err_br, legacy_ok);
 
 	cpu_pipe_destroy(cp);
 	free(src);
@@ -330,7 +526,11 @@ int main(void)
 	if (total_oob != 0 || global_max_rn > 0.908f ||
 	    lid115_span < 260.0f || !orient_ok ||
 	    mean_err_px >= 0.10 || max_err_px >= 0.30 ||
-	    crop_err_tl > 0.01 || crop_err_br > 0.01) {
+	    main_cen_err >= 0.01 || main_aspect_err >= 1e-4 ||
+	    main_grid_analytic_max >= 0.05 || main_render_max_err >= 0.30 ||
+	    main_hline_max_dev >= 0.30 || main_vline_max_dev >= 0.30 ||
+	    !main_corners_ok || main_pitch_max_err >= 0.05 || !main_fb_ok ||
+	    !legacy_ok || crop_err_tl > 0.01 || crop_err_br > 0.01) {
 		fprintf(stderr, "HOMOGRAPHY TEST FAILED\n");
 		return 1;
 	}

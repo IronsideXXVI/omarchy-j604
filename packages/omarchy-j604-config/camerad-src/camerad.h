@@ -43,6 +43,8 @@ struct camerad_config {
 	float desk_lift;
 	float desk_contrast;
 	float desk_chroma;
+	float main_fov_deg;
+	float main_pitch_deg;
 	float main_k1;
 	int force_cpu;
 };
@@ -71,7 +73,18 @@ struct camerad_geom {
 	float desk_contrast;
 	float desk_chroma;
 
-	/* Main camera source crop in normalized [0, 1] source coords */
+	/* Main camera rectilinear projection and legacy crop fallback */
+	float main_fov_deg;
+	float main_f_rect;
+	float main_cos_p;
+	float main_sin_p;
+	float main_cx;
+	float main_cy;
+	float main_f_px;
+	float main_win_x0;
+	float main_win_y0;
+	float main_win_w;
+	float main_win_h;
 	float main_crop_x0;
 	float main_crop_y0;
 	float main_crop_w;

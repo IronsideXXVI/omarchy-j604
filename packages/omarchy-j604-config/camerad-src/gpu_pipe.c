@@ -26,6 +26,9 @@ struct main_prog {
 	GLint u_out_size;
 	GLint u_crop;
 	GLint u_main_k1;
+	GLint u_intr;       /* main_cx, main_cy, main_f_px, main_f_rect */
+	GLint u_dist;       /* k1, k2, main_cos_p, main_sin_p */
+	GLint u_sensor_win; /* main_win_x0, main_win_y0, main_win_w, main_win_h */
 };
 
 struct desk_prog {
@@ -78,6 +81,9 @@ static const char *k_fs_main_y =
 	"uniform vec2 u_out_size;\n"
 	"uniform vec4 u_crop;\n"
 	"uniform float u_main_k1;\n"
+	"uniform vec4 u_intr;\n"
+	"uniform vec4 u_dist;\n"
+	"uniform vec4 u_sensor_win;\n"
 	"out vec4 fragColor;\n"
 	"\n"
 	"float sample_catmull(vec2 uv) {\n"
@@ -110,6 +116,25 @@ static const char *k_fs_main_y =
 	"\n"
 	"vec2 map_main(float u, float v) {\n"
 	"    float aspect = u_out_size.x / u_out_size.y;\n"
+	"    if (u_intr.w > 0.0) {\n"
+	"        float rx = (u - 0.5) * 2.0;\n"
+	"        float ry = (v - 0.5) * 2.0 / aspect;\n"
+	"        float rz = u_intr.w;\n"
+	"        float ry2 = u_dist.z * ry - u_dist.w * rz;\n"
+	"        float rz2 = u_dist.w * ry + u_dist.z * rz;\n"
+	"        if (rz2 <= 1e-4)\n"
+	"            return vec2(-1.0, -1.0);\n"
+	"        float r_xy = length(vec2(rx, ry2));\n"
+	"        float theta = atan(r_xy, rz2);\n"
+	"        float t2 = theta * theta;\n"
+	"        float r_px = u_intr.z * theta * (1.0 + u_dist.x * t2 + u_dist.y * t2 * t2);\n"
+	"        if (r_px < 0.0)\n"
+	"            return vec2(-1.0, -1.0);\n"
+	"        float sc = (r_xy > 1e-6) ? (r_px / r_xy) : 0.0;\n"
+	"        float sx = u_intr.x + rx * sc;\n"
+	"        float sy = u_intr.y + ry2 * sc;\n"
+	"        return (vec2(sx, sy) - u_sensor_win.xy) / u_sensor_win.zw;\n"
+	"    }\n"
 	"    float nx = (u - 0.5) * 2.0;\n"
 	"    float ny = (v - 0.5) * 2.0;\n"
 	"    float inv_diag = inversesqrt(aspect * aspect + 1.0);\n"
@@ -142,6 +167,9 @@ static const char *k_fs_main_uv =
 	"uniform vec2 u_out_size;\n"
 	"uniform vec4 u_crop;\n"
 	"uniform float u_main_k1;\n"
+	"uniform vec4 u_intr;\n"
+	"uniform vec4 u_dist;\n"
+	"uniform vec4 u_sensor_win;\n"
 	"out vec4 fragColor;\n"
 	"\n"
 	"vec2 sample_uv(vec2 uv) {\n"
@@ -152,6 +180,25 @@ static const char *k_fs_main_uv =
 	"\n"
 	"vec2 map_main(float u, float v) {\n"
 	"    float aspect = u_out_size.x / u_out_size.y;\n"
+	"    if (u_intr.w > 0.0) {\n"
+	"        float rx = (u - 0.5) * 2.0;\n"
+	"        float ry = (v - 0.5) * 2.0 / aspect;\n"
+	"        float rz = u_intr.w;\n"
+	"        float ry2 = u_dist.z * ry - u_dist.w * rz;\n"
+	"        float rz2 = u_dist.w * ry + u_dist.z * rz;\n"
+	"        if (rz2 <= 1e-4)\n"
+	"            return vec2(-1.0, -1.0);\n"
+	"        float r_xy = length(vec2(rx, ry2));\n"
+	"        float theta = atan(r_xy, rz2);\n"
+	"        float t2 = theta * theta;\n"
+	"        float r_px = u_intr.z * theta * (1.0 + u_dist.x * t2 + u_dist.y * t2 * t2);\n"
+	"        if (r_px < 0.0)\n"
+	"            return vec2(-1.0, -1.0);\n"
+	"        float sc = (r_xy > 1e-6) ? (r_px / r_xy) : 0.0;\n"
+	"        float sx = u_intr.x + rx * sc;\n"
+	"        float sy = u_intr.y + ry2 * sc;\n"
+	"        return (vec2(sx, sy) - u_sensor_win.xy) / u_sensor_win.zw;\n"
+	"    }\n"
 	"    float nx = (u - 0.5) * 2.0;\n"
 	"    float ny = (v - 0.5) * 2.0;\n"
 	"    float inv_diag = inversesqrt(aspect * aspect + 1.0);\n"
@@ -399,6 +446,9 @@ static int init_main_prog(struct main_prog *mp, const char *fs_src)
 	mp->u_out_size = glGetUniformLocation(mp->prog, "u_out_size");
 	mp->u_crop = glGetUniformLocation(mp->prog, "u_crop");
 	mp->u_main_k1 = glGetUniformLocation(mp->prog, "u_main_k1");
+	mp->u_intr = glGetUniformLocation(mp->prog, "u_intr");
+	mp->u_dist = glGetUniformLocation(mp->prog, "u_dist");
+	mp->u_sensor_win = glGetUniformLocation(mp->prog, "u_sensor_win");
 	return 0;
 }
 
@@ -652,6 +702,12 @@ static void draw_main_pass(struct gpu_pipe *gp, const struct main_prog *mp,
 	glUniform4f(mp->u_crop, g->main_crop_x0, g->main_crop_y0,
 		    g->main_crop_w, g->main_crop_h);
 	glUniform1f(mp->u_main_k1, g->main_k1);
+	glUniform4f(mp->u_intr, g->main_cx, g->main_cy,
+		    g->main_f_px, g->main_f_rect);
+	glUniform4f(mp->u_dist, g->k1, g->k2,
+		    g->main_cos_p, g->main_sin_p);
+	glUniform4f(mp->u_sensor_win, g->main_win_x0, g->main_win_y0,
+		    g->main_win_w, g->main_win_h);
 
 	glBindVertexArray(gp->vao);
 	glDrawArrays(GL_TRIANGLES, 0, 3);

@@ -160,8 +160,86 @@ int main(void)
 	}
 	mean_diff_sharp /= (double)desk_sz;
 
-	printf("GPU vs CPU Main NV12 (stride=%u): mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
+	/* Verify Main rectilinear with non-zero pitch + k1 + k2 matches CPU */
+	camerad_config_defaults(&cfg);
+	cfg.main_pitch_deg = 8.0f;
+	cfg.k1 = 0.05f;
+	cfg.k2 = -0.02f;
+	camerad_compute_geom(&cfg, sw, sh, &g);
+	gpu_pipe_render_main(gp, &g, gpu_main);
+	cpu_pipe_render_main(cp, &g, src, stride, cpu_main);
+	GLenum err3 = glGetError();
+	int max_diff_main_pitch = 0;
+	double mean_diff_main_pitch = 0.0;
+	for (size_t i = 0; i < main_sz; i++) {
+		int d = abs((int)gpu_main[i] - (int)cpu_main[i]);
+		if (d > max_diff_main_pitch) max_diff_main_pitch = d;
+		mean_diff_main_pitch += d;
+	}
+	mean_diff_main_pitch /= (double)main_sz;
+
+	/* Verify Main legacy fallback (main_fov_deg = 0.0, main_k1 = -0.05) matches CPU */
+	camerad_config_defaults(&cfg);
+	cfg.main_fov_deg = 0.0f;
+	cfg.main_k1 = -0.05f;
+	camerad_compute_geom(&cfg, sw, sh, &g);
+	gpu_pipe_render_main(gp, &g, gpu_main);
+	cpu_pipe_render_main(cp, &g, src, stride, cpu_main);
+	GLenum err4 = glGetError();
+	int max_diff_main_leg = 0;
+	double mean_diff_main_leg = 0.0;
+	for (size_t i = 0; i < main_sz; i++) {
+		int d = abs((int)gpu_main[i] - (int)cpu_main[i]);
+		if (d > max_diff_main_leg) max_diff_main_leg = d;
+		mean_diff_main_leg += d;
+	}
+	mean_diff_main_leg /= (double)main_sz;
+
+	/* Verify Main rectilinear 1920x1080 preset0 fallback matches CPU */
+	const uint32_t sw_fb = 1920u, sh_fb = 1080u;
+	size_t src_fb_sz = (size_t)sw_fb * sh_fb * 3u / 2u;
+	uint8_t *src_fb = malloc(src_fb_sz);
+	if (!src_fb) {
+		fprintf(stderr, "OOM\n");
+		return 1;
+	}
+	for (uint32_t y = 0; y < sh_fb; y++) {
+		uint8_t *row = src_fb + (size_t)y * sw_fb;
+		for (uint32_t x = 0; x < sw_fb; x++)
+			row[x] = (uint8_t)(20u + (x * 100u) / sw_fb + (y * 100u) / sh_fb);
+	}
+	uint8_t *uv_fb = src_fb + (size_t)sw_fb * sh_fb;
+	for (uint32_t y = 0; y < sh_fb / 2u; y++) {
+		uint8_t *row = uv_fb + (size_t)y * sw_fb;
+		for (uint32_t x = 0; x < sw_fb / 2u; x++) {
+			row[2u * x]     = (uint8_t)(40u + (x * 160u) / (sw_fb / 2u));
+			row[2u * x + 1] = (uint8_t)(200u - (y * 160u) / (sh_fb / 2u));
+		}
+	}
+	camerad_config_defaults(&cfg);
+	camerad_compute_geom(&cfg, sw_fb, sh_fb, &g);
+	gpu_pipe_upload_nv12(gp, src_fb, sw_fb, sh_fb, sw_fb);
+	gpu_pipe_render_main(gp, &g, gpu_main);
+	cpu_pipe_render_main(cp, &g, src_fb, sw_fb, cpu_main);
+	GLenum err5 = glGetError();
+	int max_diff_main_fb = 0;
+	double mean_diff_main_fb = 0.0;
+	for (size_t i = 0; i < main_sz; i++) {
+		int d = abs((int)gpu_main[i] - (int)cpu_main[i]);
+		if (d > max_diff_main_fb) max_diff_main_fb = d;
+		mean_diff_main_fb += d;
+	}
+	mean_diff_main_fb /= (double)main_sz;
+	free(src_fb);
+
+	printf("GPU vs CPU Main NV12 rectilinear 68 deg (stride=%u): mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
 	       stride, mean_diff_main, max_diff_main, err);
+	printf("GPU vs CPU Main NV12 pitch=8 k1=0.05 k2=-0.02: mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
+	       mean_diff_main_pitch, max_diff_main_pitch, err3);
+	printf("GPU vs CPU Main NV12 legacy fov=0 k1=-0.05: mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
+	       mean_diff_main_leg, max_diff_main_leg, err4);
+	printf("GPU vs CPU Main NV12 1080p preset0 fallback: mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
+	       mean_diff_main_fb, max_diff_main_fb, err5);
 	printf("GPU vs CPU Desk NV12 (stride=%u, sharpen=0.00): mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
 	       stride, mean_diff_desk, max_diff_desk, err);
 	printf("GPU vs CPU Desk NV12 (stride=%u, sharpen=%.2f): mean_diff=%.4f, max_diff=%d, glErr=0x%x\n",
@@ -172,7 +250,10 @@ int main(void)
 	free(src); free(gpu_main); free(cpu_main); free(gpu_desk); free(cpu_desk);
 
 	if (err != GL_NO_ERROR || err2 != GL_NO_ERROR ||
-	    max_diff_main > 2 || max_diff_desk > 2 || max_diff_sharp > 2) {
+	    err3 != GL_NO_ERROR || err4 != GL_NO_ERROR || err5 != GL_NO_ERROR ||
+	    max_diff_main > 2 || max_diff_main_pitch > 2 ||
+	    max_diff_main_leg > 2 || max_diff_main_fb > 2 ||
+	    max_diff_desk > 2 || max_diff_sharp > 2) {
 		fprintf(stderr, "GPU SHADER VERIFICATION FAILED\n");
 		return 1;
 	}
