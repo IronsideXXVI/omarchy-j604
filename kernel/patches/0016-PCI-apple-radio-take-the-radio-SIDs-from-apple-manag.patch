@@ -1,0 +1,841 @@
+From dd8d58535e008fcaaf403fa82c2b53e978b855e5 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 8 Dec 2026 15:46:50 -0600
+Subject: [PATCH] PCI: apple: radio: take the radio SIDs from
+ apple,managed-sids and admit port 2
+
+Carry aurora-silicon/linux#1962 (356e3f2787a0).
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../boot/dts/apple/t8132-apcie-port2.dtsi     |   8 +-
+ arch/arm64/boot/dts/apple/t8132-j604.dts      |  14 +-
+ drivers/pci/controller/pcie-apple-radio.c     | 306 +++++++++++++++++-
+ drivers/pci/controller/pcie-apple.c           |  58 +++-
+ tools/asahi/pcie-apple-pwren-link-tests.py    |   1 +
+ tools/asahi/radio-pm-tests.c                  |  37 +++
+ tools/asahi/radio-sleep-snapshot-tests.c      |  26 +-
+ .../drivers/apple/bcm4377-radio-sids.py       |  14 +-
+ 8 files changed, 430 insertions(+), 34 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t8132-apcie-port2.dtsi b/arch/arm64/boot/dts/apple/t8132-apcie-port2.dtsi
+index 14e449b35940..138d5bfe7e49 100644
+--- a/arch/arm64/boot/dts/apple/t8132-apcie-port2.dtsi
++++ b/arch/arm64/boot/dts/apple/t8132-apcie-port2.dtsi
+@@ -4,9 +4,11 @@
+  * pci-bridge2, with its own DART dart-apcie2): the J604 SD card reader
+  * and the J773g Ethernet. Values from the J604 and J773g ADTs.
+  *
+- * The managed radio contract admits only port 0, so this port and its
+- * DART stay disabled by default. The J773g enables both by opting out of
+- * the contract and mapping the Ethernet controller to this DART.
++ * The controller's managed radio contract covers port 0. This port runs
++ * ordinary RID-to-SID routing behind its own DART, which carries no
++ * apple,managed-sids; a board enables both (or opts out of the managed
++ * contract, as on J773g Ethernet) and maps the port's bus in the host's
++ * iommu-map.
+  *
+  * Copyright The Asahi Linux Contributors
+  */
+diff --git a/arch/arm64/boot/dts/apple/t8132-j604.dts b/arch/arm64/boot/dts/apple/t8132-j604.dts
+index 8104f7707b9a..82547c449462 100644
+--- a/arch/arm64/boot/dts/apple/t8132-j604.dts
++++ b/arch/arm64/boot/dts/apple/t8132-j604.dts
+@@ -427,10 +427,22 @@ &dispext1_dart {
+ 
+ /*
+  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
+- * the SMC's gP19 (function-sd_pwr_en).
++ * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
++ * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
++ * ordinary RID-to-SID routing next to the managed radio port.
+  */
+ &port02 {
+ 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
++	status = "okay";
++};
++
++&dart_apcie2 {
++	status = "okay";
++};
++
++&pcie0 {
++	iommu-map = <0x100 &dart_apcie0 1 2>,
++		    <0x200 &dart_apcie2 1 1>;
+ };
+ 
+ /*
+diff --git a/drivers/pci/controller/pcie-apple-radio.c b/drivers/pci/controller/pcie-apple-radio.c
+index 37cbaee8aab7..ce705e745b1d 100644
+--- a/drivers/pci/controller/pcie-apple-radio.c
++++ b/drivers/pci/controller/pcie-apple-radio.c
+@@ -33,11 +33,21 @@ struct apple_radio_function {
+ 	void (*finish)(struct device *dev);
+ };
+ 
++/* Another port of the host: ordinary routing, behind a DART of its own */
++struct apple_radio_port {
++	struct apple_pcie_port *port;
++	struct device *dart;
++	bool up;
++	u32 msi[32], msicfg, msibase, msiaddr, msiaddr_hi;
++};
++
+ struct apple_radio_sleep {
+ 	struct apple_pcie *pcie;
+ 	struct apple_pcie_port *port;
+ 	struct apple_dart_sleep dart;
+ 	struct apple_radio_function fn[2];
++	/* Each function's SID, in RID order, from the host's apple,managed-sids */
++	unsigned int sid[2];
+ 	struct task_struct *owner;
+ 	u64 generation;
+ 	enum apple_radio_phase phase;
+@@ -50,6 +60,11 @@ struct apple_radio_sleep {
+ 	u32 rid[16], msi[32], msicfg, msibase, msiaddr, msiaddr_hi;
+ 	DECLARE_BITMAP(vectors, 32);
+ 	DECLARE_BITMAP(sids, 16);
++	struct apple_radio_port other[2];
++	unsigned int nothers;
++	/* A DART of another port had not probed at bind: bound before a sleep */
++	bool ports_pending;
++	struct notifier_block pm_nb;
+ };
+ 
+ /* A single exact board/controller may own this publication during system PM. */
+@@ -259,10 +274,10 @@ static int apple_radio_snapshot(struct apple_radio_sleep *s, bool verify)
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(s->fn); i++) {
+ 		expected = 0;
+-		if (apple_pcie_managed_word(pcie->managed_sids, 0x100 + i, 1 + i, &expected) ||
+-		    s->rid[1 + i] != expected)
+-			return apple_radio_snapshot_error(s, "rid-admission", 1 + i, s->rid[1 + i],
+-							  expected);
++		if (apple_pcie_managed_word(pcie->managed_sids, 0x100 + i, s->sid[i], &expected) ||
++		    s->rid[s->sid[i]] != expected)
++			return apple_radio_snapshot_error(s, "rid-admission", s->sid[i],
++							  s->rid[s->sid[i]], expected);
+ 	}
+ 	for (i = 0; i < pcie->nvecs; i++) {
+ 		value = apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
+@@ -627,6 +642,231 @@ static int apple_radio_recovery_gpio(struct apple_radio_sleep *s)
+ 	return 0;
+ }
+ 
++/*
++ * The host's other ports run ordinary routing behind DARTs of their own (the
++ * J604's SD card reader on port 2, behind dart-apcie2). The firmware suspend
++ * powers the whole block down, so each of those DARTs waits gated after the
++ * wake until its port is clocked again (apple_dart_set_host_resumes()), and
++ * the port comes back after the radio's own recovery: brought up as probe
++ * does it, with its MSI and RID-to-SID routes as they were. A port that does
++ * not come back keeps its DART gated and its interrupt off; the radio's
++ * transaction does not depend on it.
++ */
++static void apple_radio_unbind_ports(struct apple_radio_sleep *s)
++{
++	while (s->nothers) {
++		struct apple_radio_port *o = &s->other[--s->nothers];
++
++		device_link_remove(s->pcie->dev, o->dart);
++		apple_dart_clear_host_resumes(o->dart);
++		put_device(o->dart);
++		o->dart = NULL;
++		o->port = NULL;
++	}
++}
++
++static int __apple_radio_bind_ports(struct apple_radio_sleep *s)
++{
++	struct apple_pcie *pcie = s->pcie;
++	struct apple_pcie_port *port;
++
++	list_for_each_entry(port, &pcie->ports, entry) {
++		struct of_phandle_args map = {};
++		struct platform_device *dart = NULL;
++		struct apple_radio_port *o;
++		u32 bus;
++		int ret;
++
++		if (port == s->port)
++			continue;
++		if (port->managed || !port->phy || s->nothers == ARRAY_SIZE(s->other))
++			return -EINVAL;
++		ret = of_property_read_u32_index(port->np, "bus-range", 0, &bus);
++		if (!ret)
++			ret = of_map_iommu_id(pcie->dev->of_node, bus << 8, &map);
++		if (!ret && (!map.np || map.np == s->dart.provider->of_node))
++			ret = -EINVAL;
++		if (!ret)
++			dart = of_find_device_by_node(map.np);
++		of_node_put(map.np);
++		if (ret)
++			return ret;
++		if (!dart)
++			return -EPROBE_DEFER;
++		ret = apple_dart_set_host_resumes(&dart->dev);
++		/* The DART resumes, and gates itself, before this host. */
++		if (!ret && !device_link_add(pcie->dev, &dart->dev, DL_FLAG_STATELESS)) {
++			apple_dart_clear_host_resumes(&dart->dev);
++			ret = -EINVAL;
++		}
++		if (ret) {
++			put_device(&dart->dev);
++			return ret;
++		}
++		o = &s->other[s->nothers++];
++		o->port = port;
++		/* Dropped by apple_radio_unbind_ports(). */
++		o->dart = &dart->dev;
++	}
++	return 0;
++}
++
++/* All of the other ports or none: a failure undoes the ports already bound. */
++static int apple_radio_bind_ports(struct apple_radio_sleep *s)
++{
++	int ret = __apple_radio_bind_ports(s);
++
++	if (ret)
++		apple_radio_unbind_ports(s);
++	return ret;
++}
++
++/*
++ * A DART of another port that had not probed when the host bound the radio
++ * is bound here, before devices are prepared, so the device link orders this
++ * sleep. Until then, prepare refuses a firmware suspend.
++ */
++static int apple_radio_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
++{
++	struct apple_radio_sleep *s = container_of(nb, struct apple_radio_sleep, pm_nb);
++	int ret;
++
++	if (action != PM_SUSPEND_PREPARE || !s->ports_pending)
++		return NOTIFY_DONE;
++	ret = apple_radio_bind_ports(s);
++	if (ret == -EPROBE_DEFER)
++		dev_dbg(s->pcie->dev, "radio sleep: another port's DART is not bound yet\n");
++	else if (ret)
++		dev_warn(s->pcie->dev, "radio sleep: other ports not admitted: %d\n", ret);
++	else
++		s->ports_pending = false;
++	return NOTIFY_DONE;
++}
++
++static void apple_radio_ports_irq(struct apple_radio_sleep *s, bool enable)
++{
++	for (unsigned int i = 0; i < s->nothers; i++) {
++		if (!enable)
++			apple_pcie_port_disable_irq(s->other[i].port);
++		else if (!READ_ONCE(s->other[i].port->link_failed))
++			apple_pcie_port_enable_irq(s->other[i].port);
++	}
++}
++
++/* Each other port's link state and routes, as the wake gives them back. */
++static void apple_radio_ports_save(struct apple_radio_sleep *s)
++{
++	const struct hw_info *hw = s->pcie->hw;
++
++	for (unsigned int i = 0; i < s->nothers; i++) {
++		struct apple_radio_port *o = &s->other[i];
++		struct apple_pcie_port *port = o->port;
++		int idx;
++
++		o->up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
++		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
++		for_each_set_bit(idx, port->sid_map, port->sid_map_sz)
++			port->saved_rid2sid[idx] =
++				apple_pcie_port_readl(port, port_rid2sid_offset(port, idx));
++		for (unsigned int v = 0; v < ARRAY_SIZE(o->msi); v++)
++			o->msi[v] = apple_pcie_port_readl(port, hw->port_msimap + 4 * v);
++		o->msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
++		o->msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
++		o->msiaddr = apple_pcie_port_readl(port, hw->port_msiaddr);
++		o->msiaddr_hi = apple_pcie_port_readl(port, hw->port_msiaddr_hi);
++	}
++}
++
++static int apple_radio_port_routes(struct apple_radio_port *o)
++{
++	struct apple_pcie_port *port = o->port;
++	const struct hw_info *hw = port->pcie->hw;
++	int idx;
++
++	apple_pcie_port_writel(port, o->msicfg & ~PORT_MSICFG_EN, PORT_MSICFG);
++	for_each_set_bit(idx, port->sid_map, port->sid_map_sz)
++		if (apple_pcie_rid2sid_write(port, idx, port->saved_rid2sid[idx]) !=
++		    port->saved_rid2sid[idx])
++			return -EIO;
++	for (unsigned int v = 0; v < ARRAY_SIZE(o->msi); v++) {
++		apple_pcie_port_writel(port, o->msi[v], hw->port_msimap + 4 * v);
++		if (apple_pcie_port_readl(port, hw->port_msimap + 4 * v) != o->msi[v])
++			return -EIO;
++	}
++	apple_pcie_port_writel(port, o->msibase, PORT_MSIBASE);
++	apple_pcie_port_writel(port, o->msiaddr, hw->port_msiaddr);
++	apple_pcie_port_writel(port, o->msiaddr_hi, hw->port_msiaddr_hi);
++	apple_pcie_port_writel(port, o->msicfg, PORT_MSICFG);
++	if (apple_pcie_port_readl(port, PORT_MSIBASE) != o->msibase ||
++	    apple_pcie_port_readl(port, hw->port_msiaddr) != o->msiaddr ||
++	    apple_pcie_port_readl(port, hw->port_msiaddr_hi) != o->msiaddr_hi ||
++	    apple_pcie_port_readl(port, PORT_MSICFG) != o->msicfg)
++		return -EIO;
++	return 0;
++}
++
++/*
++ * The commit leaves the reference buffer off on the port's PHY glue, which
++ * the loader clears at boot and probe relies on. A port that was down (an
++ * empty reader's) is only clocked again, for its DART.
++ */
++static int apple_radio_port_relink(struct apple_radio_port *o)
++{
++	struct apple_pcie_port *port = o->port;
++	struct apple_pcie *pcie = port->pcie;
++	u32 stat;
++	int ret;
++
++	if (!o->up) {
++		rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
++		rmw_clear(PHY_LANE_CFG_REFBUF_OFF, port->phy + PHY_LANE_CFG);
++		udelay(1);
++		return apple_pcie_setup_refclk(pcie, port);
++	}
++	rmw_clear(PHY_LANE_CFG_REFBUF_OFF, port->phy + PHY_LANE_CFG);
++	udelay(1);
++	ret = apple_pcie_setup_link(pcie, port, port->np);
++	if (ret)
++		return ret;
++	if (!pcie->hw->retain_clocks) {
++		if (pcie->hw->port_refclk)
++			rmw_clear(PORT_REFCLK_CGDIS, port->base + pcie->hw->port_refclk);
++		else
++			rmw_set(PHY_LANE_CFG_REFCLKCGEN, port->phy + PHY_LANE_CFG);
++		rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
++	}
++	ret = apple_radio_port_routes(o);
++	if (ret)
++		return ret;
++	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++	ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat, stat & PORT_LINKSTS_UP,
++					 1000, link_up_timeout * USEC_PER_MSEC);
++	if (ret)
++		return ret;
++	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
++	apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
++	return 0;
++}
++
++/* After the radio's recovery is published: each other port, then its DART. */
++static void apple_radio_ports_restore(struct apple_radio_sleep *s)
++{
++	for (unsigned int i = 0; i < s->nothers; i++) {
++		struct apple_radio_port *o = &s->other[i];
++		int ret = apple_radio_port_relink(o);
++
++		/* A DART whose port is not clocked again stays gated, unread. */
++		if (!ret)
++			ret = apple_dart_host_resume(o->dart);
++		if (ret) {
++			dev_err(s->pcie->dev, "port %pOF not back after the deep sleep: %d\n",
++				o->port->np, ret);
++			WRITE_ONCE(o->port->link_failed, true);
++		}
++	}
++	apple_radio_ports_irq(s, true);
++}
++
+ /* The retained hierarchy cannot be removed while these references are held. */
+ static void apple_radio_put_devices(void *data)
+ {
+@@ -636,6 +876,9 @@ static void apple_radio_put_devices(void *data)
+ 		apple_radio_terminal();
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(s->fn); i++)
+ 		pci_dev_put(s->fn[i].pdev);
++	if (s->pm_nb.notifier_call)
++		unregister_pm_notifier(&s->pm_nb);
++	apple_radio_unbind_ports(s);
+ 	pci_dev_put(s->root);
+ }
+ 
+@@ -685,7 +928,7 @@ static int apple_radio_bind(struct platform_device *pdev, struct apple_radio_sle
+ 		if (ret)
+ 			break;
+ 		if (map[i].np != s->dart.provider->of_node || map[i].args_count != 1 ||
+-		    map[i].args[0] != 1 + i) {
++		    map[i].args[0] != s->sid[i]) {
+ 			ret = -EINVAL;
+ 			break;
+ 		}
+@@ -694,28 +937,57 @@ static int apple_radio_bind(struct platform_device *pdev, struct apple_radio_sle
+ 		of_node_put(map[i].np);
+ 	if (ret)
+ 		return ret;
++	ret = apple_radio_bind_ports(s);
++	if (ret == -EPROBE_DEFER) {
++		s->pm_nb.notifier_call = apple_radio_pm_notify;
++		ret = register_pm_notifier(&s->pm_nb);
++		if (ret) {
++			s->pm_nb.notifier_call = NULL;
++			return ret;
++		}
++		s->ports_pending = true;
++		dev_dbg(s->pcie->dev, "radio sleep: other ports wait for their DARTs\n");
++	} else if (ret) {
++		return ret;
++	}
+ 	s->bound = s->recovery_ready = true;
+ 	return 0;
+ }
+ 
+ static void apple_radio_register(struct platform_device *pdev, struct apple_pcie *pcie)
+ {
++	struct apple_pcie_port *port;
+ 	struct apple_radio_sleep *s;
+ 	int ret;
+ 
+ 	if (!pcie->managed_sids)
+ 		return;
++	/*
++	 * A T8132 host whose apple,managed-sids names the radio's two functions,
++	 * with port 0 and its PHY glue as its one managed port, and the MSI
++	 * routing the transaction restores. The bind checks the endpoints and the
++	 * host's iommu-map against the same SIDs. The host's other ports, with
++	 * ordinary routing behind DARTs of their own, are taken down and brought
++	 * back with it.
++	 */
+ 	if (!of_device_is_compatible(pcie->dev->of_node, "apple,t8132-pcie") ||
+-	    pcie->managed_sids != (BIT(1) | BIT(2)) || pcie->piodma_supplier ||
+-	    !list_is_singular(&pcie->ports) || pcie->nvecs != 32 || !pcie->hw->port_msiaddr_hi ||
+-	    !pcie->hw->port_msimap)
++	    hweight16(pcie->managed_sids) != ARRAY_SIZE(s->sid) || pcie->piodma_supplier ||
++	    pcie->nvecs != 32 || !pcie->hw->port_msiaddr_hi || !pcie->hw->port_msimap)
+ 		return;
+ 	s = devm_kzalloc(pcie->dev, sizeof(*s), GFP_KERNEL);
+ 	if (!s)
+ 		return;
+ 	s->pcie = pcie;
+-	s->port = list_first_entry(&pcie->ports, struct apple_pcie_port, entry);
+-	if (s->port->idx || !s->port->phy || s->port->sid_map_sz != 16)
++	s->sid[0] = __ffs(pcie->managed_sids);
++	s->sid[1] = __fls(pcie->managed_sids);
++	list_for_each_entry(port, &pcie->ports, entry) {
++		if (!port->managed)
++			continue;
++		if (s->port)
++			return;
++		s->port = port;
++	}
++	if (!s->port || s->port->idx || !s->port->phy || s->port->sid_map_sz != 16)
+ 		return;
+ 	ret = apple_radio_bind(pdev, s);
+ 	if (ret) {
+@@ -738,6 +1010,9 @@ static int apple_radio_prepare(struct device *dev)
+ 		return 0;
+ 	if (!s || !s->bound || s->generation == U64_MAX)
+ 		return -EBUSY;
++	/* Without its DART held, another port would not come back. */
++	if (s->ports_pending)
++		return -EBUSY;
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(s->fn); i++) {
+ 		struct device *ep = &s->fn[i].pdev->dev;
+ 
+@@ -757,11 +1032,14 @@ static int apple_radio_suspend_noirq(struct apple_pcie *pcie)
+ 	if (!s || READ_ONCE(apple_radio_active) != s || s->phase != APPLE_RADIO_OPEN)
+ 		return -EBUSY;
+ 	apple_pcie_port_disable_irq(s->port);
++	apple_radio_ports_irq(s, false);
+ 	s->host_suspended = true;
+ 	ret = apple_radio_seal(s, s->generation);
+ 	if (!ret &&
+ 	    (!s->root->state_saved || !s->fn[0].pdev->state_saved || !s->fn[1].pdev->state_saved))
+ 		ret = -EUCLEAN;
++	if (!ret)
++		apple_radio_ports_save(s);
+ 	if (!ret)
+ 		ret = apple_dart_sleep_power_off(&s->dart);
+ 	if (ret) {
+@@ -769,6 +1047,7 @@ static int apple_radio_suspend_noirq(struct apple_pcie *pcie)
+ 		if (apple_radio_abort(s, s->generation))
+ 			apple_radio_terminal();
+ 		apple_pcie_port_enable_irq(s->port);
++		apple_radio_ports_irq(s, true);
+ 		return ret;
+ 	}
+ 	/* The final SoC commit owns PERST and the port clocks. A refusal leaves them on. */
+@@ -787,6 +1066,7 @@ static int apple_radio_resume_noirq(struct apple_pcie *pcie)
+ 		return 0;
+ 	if (s->phase == APPLE_RADIO_OPEN || s->phase == APPLE_RADIO_ABORTED) {
+ 		apple_pcie_port_enable_irq(s->port);
++		apple_radio_ports_irq(s, true);
+ 		return 0;
+ 	}
+ 	if (s->phase != APPLE_RADIO_STOPPED || current != s->owner)
+@@ -813,8 +1093,12 @@ static int apple_radio_resume_noirq(struct apple_pcie *pcie)
+ 	/* Host writers must observe that same restored state. */
+ 	smp_store_release(&pcie->radio_closed, false);
+ 	apple_pcie_port_enable_irq(s->port);
+-	if (pm_resume_via_firmware())
++	if (pm_resume_via_firmware()) {
+ 		apple_sleep_radio_port_up();
++		apple_radio_ports_restore(s);
++	} else {
++		apple_radio_ports_irq(s, true);
++	}
+ 	dev_info(pcie->dev, "native radio %s recovery complete\n",
+ 		 pm_resume_via_firmware() ? "power-loss" : "retained");
+ 	return 0;
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 1db35fb4dba1..39099ab08a2f 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -815,6 +815,8 @@ struct apple_pcie_port {
+ 	unsigned int		storm_trips;
+ 	struct delayed_work	storm_work;
+ 	bool			no_refclk_gating;
++	/* Under the host's managed contract: its DART carries apple,managed-sids */
++	bool			managed;
+ 	void __iomem		*intr2axi;	/* adopt_link: this port's */
+ 	u8			adopted_bus;	/* adopt_link: the secondary bus */
+ 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
+@@ -2168,7 +2170,7 @@ static void apple_pcie_port_teardown(struct apple_pcie_port *port)
+ 	/* Busy managed admission has not acquired or programmed this IRQ block. */
+ 	if (port->base &&
+ 	    (port->domain ||
+-	     (!port->pcie->managed_sids && !port->pcie->hw->adopt_link)))
++	     (!port->managed && !port->pcie->hw->adopt_link)))
+ 		apple_pcie_port_writel(port, ~0, PORT_INTMSK);
+ 
+ 	if (port->pcie->hw->adopt_link && port->domain)
+@@ -3472,6 +3474,29 @@ static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
+ 					  stat & PORT_STATUS_READY, 100, 250000);
+ }
+ 
++/*
++ * A port of a managed host runs the managed contract when the DART its bus
++ * maps to through the host's iommu-map carries apple,managed-sids, as the
++ * radio's does. Any other port (the J604's SD card reader, behind a DART of
++ * its own) uses the ordinary RID-to-SID routing. A port whose DART cannot be
++ * told keeps the managed contract.
++ */
++static bool apple_pcie_port_is_managed(struct apple_pcie_port *port)
++{
++	struct of_phandle_args dart = {};
++	bool managed = true;
++	u32 bus;
++
++	if (!port->pcie->managed_sids)
++		return false;
++	if (of_property_read_u32_index(port->np, "bus-range", 0, &bus) ||
++	    of_map_iommu_id(port->pcie->dev->of_node, bus << 8, &dart) || !dart.np)
++		return true;
++	managed = of_property_present(dart.np, "apple,managed-sids");
++	of_node_put(dart.np);
++	return managed;
++}
++
+ static void apple_pcie_t6030_unlink_port_dart(void *data)
+ {
+ 	struct apple_pcie_port *port = data;
+@@ -3694,7 +3719,8 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 		port->base = NULL;
+ 		goto err_teardown;
+ 	}
+-	if (pcie->managed_sids) {
++	port->managed = apple_pcie_port_is_managed(port);
++	if (port->managed) {
+ 		ret = apple_pcie_managed_admit(port);
+ 		if (ret)
+ 			goto err_teardown;
+@@ -3790,7 +3816,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 		/* U-Boot may already have brought up a conventional root port. */
+ 		link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
+ 		if (!(link_stat & PORT_LINKSTS_UP)) {
+-			if (pcie->managed_sids) {
++			if (port->managed) {
+ 				ret = apple_pcie_radio_check_cold(port);
+ 				if (ret)
+ 					goto err_teardown;
+@@ -3818,7 +3844,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 	if (ret)
+ 		goto err_teardown;
+ 
+-	if (pcie->managed_sids || pcie->hw->adopt_link)
++	if (port->managed || pcie->hw->adopt_link)
+ 		goto rid2sid_ready;
+ 
+ 	/* Reset all RID/SID mappings, and check for RAZ/WI registers */
+@@ -3907,7 +3933,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 		if (left)
+ 			dev_info(pcie->dev, "%pOF link up after %ldms\n", np,
+ 				 (timeout - left) * 1000 / HZ);
+-		else if (pcie->managed_sids) {
++		else if (port->managed) {
+ 			ret = -ETIMEDOUT;
+ 			goto err_teardown;
+ 		}
+@@ -4536,10 +4562,10 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
+ 		return -EBUSY;
+ 	}
+ 
+-	if (port->pcie->managed_sids || port->pcie->hw->sid_indexed_rid2sid) {
++	if (port->managed || port->pcie->hw->sid_indexed_rid2sid) {
+ 		if (sid >= port->sid_map_sz ||
+-		    (pcie->managed_sids && (!rid || !sid || sid >= 16 ||
+-					  !(pcie->managed_sids & BIT(sid)))))
++		    (port->managed && (!rid || !sid || sid >= 16 ||
++				       !(pcie->managed_sids & BIT(sid)))))
+ 			idx = -EINVAL;
+ 		else if (test_and_set_bit(sid, port->sid_map))
+ 			idx = -EBUSY;
+@@ -4550,7 +4576,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
+ 		if (idx < 0)
+ 			idx = -ENOSPC;
+ 	}
+-	if (idx >= 0 && pcie->managed_sids) {
++	if (idx >= 0 && port->managed) {
+ 		unsigned int other;
+ 
+ 		for (other = 0; other < 16; other++) {
+@@ -4565,7 +4591,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
+ 		}
+ 	}
+ 	if (idx >= 0) {
+-		if (pcie->managed_sids) {
++		if (port->managed) {
+ 			err = apple_pcie_managed_word(pcie->managed_sids, rid, sid, &val);
+ 			if (err) {
+ 				bitmap_release_region(port->sid_map, idx, 0);
+@@ -4576,7 +4602,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
+ 			val = PORT_RID2SID_VALID | (sid << PORT_RID2SID_SID_SHIFT) | rid;
+ 		}
+ 		readback = apple_pcie_rid2sid_write(port, idx, val);
+-		if ((pcie->managed_sids || pcie->hw->sid_indexed_rid2sid) && readback != val) {
++		if ((port->managed || pcie->hw->sid_indexed_rid2sid) && readback != val) {
+ 			dev_err(&pdev->dev, "RID-to-SID readback %#x expected %#x\n",
+ 				readback, val);
+ 			/* Reserve the failed slot; do not enable or recycle it. */
+@@ -4614,7 +4640,7 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
+ 					    port_rid2sid_offset(port, idx));
+ 		if ((val & 0xffff) == rid) {
+ 			val = apple_pcie_rid2sid_write(port, idx, 0);
+-			if (port->pcie->managed_sids && val) {
++			if (port->managed && val) {
+ 				dev_err(&pdev->dev,
+ 					"RID invalidation failed; retaining SID slot %d\n", idx);
+ 				break;
+@@ -7248,12 +7274,14 @@ static int apple_pcie_probe(struct platform_device *pdev)
+ 		u32 ids[15];
+ 		int count = of_property_count_u32_elems(dev->of_node, "apple,managed-sids");
+ 
++		/*
++		 * The node names the managed SIDs. The radio's bind checks
++		 * them against each function's iommu-map entry and IDs.
++		 */
+ 		if (!of_device_is_compatible(dev->of_node, "apple,t8132-pcie") ||
+-		    !apple_t8132_managed_radio() || count <= 0 || count > 15)
++		    count <= 0 || count > 15)
+ 			return -EINVAL;
+ 		ret = of_property_read_u32_array(dev->of_node, "apple,managed-sids", ids, count);
+-		if (!ret && (count != 2 || ids[0] != 1 || ids[1] != 2))
+-			ret = -EINVAL;
+ 		if (!ret)
+ 			ret = apple_pcie_managed_sid_mask(ids, count, &pcie->managed_sids);
+ 		if (ret)
+diff --git a/tools/asahi/pcie-apple-pwren-link-tests.py b/tools/asahi/pcie-apple-pwren-link-tests.py
+index 2ee6bbcc05d6..a6363e87e022 100755
+--- a/tools/asahi/pcie-apple-pwren-link-tests.py
++++ b/tools/asahi/pcie-apple-pwren-link-tests.py
+@@ -206,6 +206,7 @@ struct apple_pcie_port {
+ 	int idx;
+ 	bool hib_link_up;
+ 	bool hib_cold;
++	bool managed;
+ };
+ 
+ static struct fwnode_handle fake_fwnode;
+diff --git a/tools/asahi/radio-pm-tests.c b/tools/asahi/radio-pm-tests.c
+index 4075d2623440..f6537311ef82 100644
+--- a/tools/asahi/radio-pm-tests.c
++++ b/tools/asahi/radio-pm-tests.c
+@@ -199,6 +199,33 @@ static void apple_sleep_radio_port_up(void)
+ {
+ 	port_up++;
+ }
++
++/* The host's other ports: held with the radio port, back only after its recovery. */
++static int ports_off, ports_on, ports_saved, ports_restored;
++
++static void apple_radio_ports_irq(struct apple_radio_sleep *rs, bool enable)
++{
++	(void)rs;
++	if (enable)
++		ports_on++;
++	else
++		ports_off++;
++}
++
++static void apple_radio_ports_save(struct apple_radio_sleep *rs)
++{
++	assert(rs->phase == APPLE_RADIO_SEALED && rs->pcie->radio_closed &&
++	       ports_off && irq_disabled && !off_calls);
++	ports_saved++;
++}
++
++static void apple_radio_ports_restore(struct apple_radio_sleep *rs)
++{
++	assert(rs->phase == APPLE_RADIO_VERIFIED && !rs->pcie->radio_closed &&
++	       !irq_disabled && port_up);
++	ports_restored++;
++}
++
+ /* ACTUAL_FUNCTIONS */
+ static struct apple_radio_sleep s;
+ static struct apple_pcie host;
+@@ -233,6 +260,10 @@ static void fresh(void)
+ 		recover_error = 0;
+ 	snapshot_reads = finish_calls = config_reads = off_calls =
+ 		restore_calls = recover_calls = port_up = 0;
++	ports_off = 0;
++	ports_on = 0;
++	ports_saved = 0;
++	ports_restored = 0;
+ }
+ int main(void)
+ {
+@@ -244,6 +275,7 @@ int main(void)
+ 	assert(apple_radio_suspend_noirq(&host) == -EBUSY);
+ 	assert(!wifi.writes && !host.radio_closed && !off_calls &&
+ 	       !irq_disabled);
++	assert(ports_off == 1 && ports_on == 1 && !ports_saved);
+ 	fresh();
+ 	host.radio_writers = 1;
+ 	assert(apple_radio_suspend_noirq(&host) == -EBUSY);
+@@ -260,15 +292,18 @@ int main(void)
+ 	root.state_saved = false;
+ 	assert(apple_radio_suspend_noirq(&host) == -EUCLEAN);
+ 	assert(!off_calls && wifi.command == 7);
++	assert(!ports_saved && ports_on == 1);
+ 	fresh();
+ 	assert(!apple_radio_suspend_noirq(&host));
+ 	assert(s.phase == APPLE_RADIO_STOPPED && host.radio_closed &&
+ 	       off_calls == 1 && irq_disabled);
++	assert(ports_off == 1 && ports_saved == 1 && !ports_on);
+ 	assert(!apple_radio_config_allowed(&host));
+ 	assert(wifi.command == 3 && bt.command == 3);
+ 	/* Refusal/pm_test: no port reset or retrain, but translations and BME must return. */
+ 	assert(!apple_radio_resume_noirq(&host));
+ 	assert(restore_calls == 1 && !recover_calls && !port_up);
++	assert(!ports_restored && ports_on == 1);
+ 	assert(wifi.command == 7 && bt.command == 7 &&
+ 	       s.phase == APPLE_RADIO_VERIFIED && !host.radio_closed &&
+ 	       !irq_disabled);
+@@ -283,6 +318,7 @@ int main(void)
+ 	fw_resume = true;
+ 	assert(!apple_radio_resume_noirq(&host));
+ 	assert(recover_calls == 1 && !restore_calls && port_up == 1);
++	assert(ports_restored == 1 && !ports_on);
+ 	assert(apple_radio_config_allowed(&host) && !host.radio_closed &&
+ 	       !irq_disabled);
+ 	assert(apple_radio_finish(&s, 9) ==
+@@ -301,6 +337,7 @@ int main(void)
+ 			apple_radio_resume_noirq(&host);
+ 			assert(!"failed restore released endpoints");
+ 		}
++		assert(!ports_restored && !ports_on);
+ 		assert(host.radio_closed && irq_disabled &&
+ 		       s.phase == APPLE_RADIO_FAILED &&
+ 		       !apple_radio_config_allowed(&host));
+diff --git a/tools/asahi/radio-sleep-snapshot-tests.c b/tools/asahi/radio-sleep-snapshot-tests.c
+index 6a2ef00a5e11..aedc893e1ddc 100644
+--- a/tools/asahi/radio-sleep-snapshot-tests.c
++++ b/tools/asahi/radio-sleep-snapshot-tests.c
+@@ -30,6 +30,7 @@ struct apple_radio_sleep {
+ 	struct apple_pcie *pcie;
+ 	struct apple_pcie_port *port;
+ 	int fn[2];
++	unsigned int sid[2];
+ 	u32 rid[16], msi[32], msicfg, msibase, msiaddr, msiaddr_hi, intmask,
+ 		appclk;
+ 	unsigned long vectors[1], sids[1];
+@@ -83,7 +84,7 @@ int main(void)
+ 		.bitmap = &vectors, .hw = &hw, .managed_sids = 6, .nvecs = 32
+ 	};
+ 	struct apple_pcie_port port = { .sid_map_sz = 16, .sid_map = { 6 } };
+-	struct apple_radio_sleep s = { .pcie = &host, .port = &port };
++	struct apple_radio_sleep s = { .pcie = &host, .port = &port, .sid = { 1, 2 } };
+ 
+ 	regs[PORT_STATUS / 4] = PORT_STATUS_READY;
+ 	/* An operating radio link may assert both UP and BUSY. */
+@@ -129,5 +130,26 @@ int main(void)
+ 	regs[0x3004 / 4] ^= 1;
+ 	regs[PORT_MSICFG / 4] = 0;
+ 	assert(apple_radio_snapshot(&s, false) == -EUCLEAN);
+-	puts("PASS: live-link status and RID/MSI snapshot validation");
++	regs[PORT_MSICFG / 4] = PORT_MSICFG_EN;
++	/* The admitted SIDs are the host's apple,managed-sids, not fixed ones. */
++	regs[0x3004 / 4] = 0;
++	regs[0x3008 / 4] = 0;
++	regs[0x300c / 4] = 0x80030100;
++	regs[0x3014 / 4] = 0x80050101;
++	host.managed_sids = BIT(3) | BIT(5);
++	port.sid_map[0] = BIT(3) | BIT(5);
++	s.sid[0] = 3;
++	s.sid[1] = 5;
++	assert(apple_radio_snapshot(&s, false) == 0);
++	assert(apple_radio_snapshot(&s, true) == 0);
++	/* A function routed to the other admitted SID is not its admission. */
++	regs[0x300c / 4] = 0x80030101;
++	regs[0x3014 / 4] = 0x80050100;
++	assert(apple_radio_snapshot(&s, false) == -EUCLEAN);
++	/* Nor is a SID outside apple,managed-sids. */
++	regs[0x300c / 4] = 0x80030100;
++	regs[0x3014 / 4] = 0x80050101;
++	host.managed_sids = BIT(3);
++	assert(apple_radio_snapshot(&s, false) == -EUCLEAN);
++	puts("PASS: live-link status, RID/MSI snapshot, managed SIDs");
+ }
+diff --git a/tools/testing/selftests/drivers/apple/bcm4377-radio-sids.py b/tools/testing/selftests/drivers/apple/bcm4377-radio-sids.py
+index 9ff0f12af6ab..13207c6830e0 100755
+--- a/tools/testing/selftests/drivers/apple/bcm4377-radio-sids.py
++++ b/tools/testing/selftests/drivers/apple/bcm4377-radio-sids.py
+@@ -337,7 +337,7 @@ struct apple_pcie_port {
+     u32 entries[16];
+     void *base, *domain, *np;
+     struct device_node *commit_perst_np;
+-    bool started, needs_stop;
++    bool started, needs_stop, managed;
+     unsigned long adopted_slots;
+     unsigned irq;
+     u32 status, link;
+@@ -703,7 +703,8 @@ int main(void)
+     ids[1]=16; assert(apple_pcie_managed_sid_mask(ids,2,&mask)==-EINVAL);
+     struct apple_pcie_hw pci_hw={0};
+     struct apple_pcie pci={.managed_sids=BIT(1)|BIT(2),.hw=&pci_hw};
+-    struct apple_pcie_port port={.pcie=&pci};
++    /* The radio's port: its bus maps to the DART that carries the managed SIDs. */
++    struct apple_pcie_port port={.pcie=&pci,.managed=true};
+     port.entries[3]=0x80030300; /* foreign association */
+     u32 entries[16]; memcpy(entries,port.entries,sizeof(entries));
+     assert(apple_pcie_managed_admit(&port)==0 && port.sid_map_sz==16);
+@@ -720,6 +721,15 @@ int main(void)
+     port.domain=&port; port.irq=1;
+     apple_pcie_port_teardown(&port);
+     assert(pci_irq_writes==1 && !port.domain && !port.irq);
++    /*
++     * Another port of the same managed host whose bus maps to a DART without
++     * managed SIDs (the J604's SD reader on port 2) runs ordinary routing and
++     * owns its IRQ block: teardown masks it even before a domain exists.
++     */
++    struct apple_pcie_port other={.pcie=&pci};
++    other.base=&other; other.np=&other;
++    apple_pcie_port_teardown(&other);
++    assert(pci_irq_writes==2 && !pci_tunnel_stops && !other.np);
+     const struct apple_dart_hw hw={.type=DART_T8110,.tcr_disabled=0,.tcr_bypass=6,
+         .ttbr_count=1,.ttbr_valid=BIT(0),.enable_streams=0xc00,.tcr_enabled=1,
+         .tcr_4level=BIT(3),.ttbr_shift=14,.ttbr_addr_field_shift=2,.invalidate_tlb=test_invalidate_tlb};
+-- 
+2.55.0
+

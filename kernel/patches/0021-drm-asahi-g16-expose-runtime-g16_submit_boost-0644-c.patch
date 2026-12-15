@@ -1,0 +1,126 @@
+From 00c3e98e0e9d187e70f1b399b15fdd2fb115ab2e Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 8 Dec 2026 15:51:26 -0600
+Subject: [PATCH] drm/asahi: g16: expose runtime g16_submit_boost (0644)
+ controlling feed and submit priority
+
+Expose /sys/module/aurora/parameters/g16_submit_boost (mode 0644, default 3)
+so power-profile tooling can toggle CPU cpufreq feed boosting (bit 1) while
+retaining high-priority submit workers (bit 0).
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/asahi/g16/feed.rs   | 11 ++++++++---
+ drivers/gpu/drm/asahi/g16/glue.c    | 10 ++++++++++
+ drivers/gpu/drm/asahi/g16/glue.h    |  1 +
+ drivers/gpu/drm/asahi/g16/job.rs    |  6 +++++-
+ drivers/gpu/drm/asahi/g16/params.rs | 11 +++++++++++
+ 5 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16/feed.rs b/drivers/gpu/drm/asahi/g16/feed.rs
+index 26e8f3e09e10..660295fe08cd 100644
+--- a/drivers/gpu/drm/asahi/g16/feed.rs
++++ b/drivers/gpu/drm/asahi/g16/feed.rs
+@@ -330,7 +330,9 @@ pub(crate) fn take_pending(&self) -> bool {
+     #[cfg(CONFIG_CPU_FREQ)]
+     fn apply(&self, enabled: bool) {
+         let mut requests = self.requests.lock();
+-        let enabled = enabled && !self.detector.is_stopped_or_paused();
++        let enabled = enabled
++            && !self.detector.is_stopped_or_paused()
++            && (super::params::submit_boost() & 2 != 0);
+         let applied = requests.as_mut().apply(enabled);
+         self.applied.store(applied, Ordering::Relaxed);
+     }
+@@ -341,14 +343,17 @@ fn apply(&self, _enabled: bool) {}
+     /// Worker context; keeps the CPU floor active until the linger deadline expires.
+     pub(crate) fn run(&self) {
+         loop {
+-            if self.detector.wanted(Self::now()) {
++            if (super::params::submit_boost() & 2 != 0) && self.detector.wanted(Self::now()) {
+                 self.apply(true);
+                 fsleep(Delta::from_millis(POLL_MS));
+                 continue;
+             }
+             self.apply(false);
+             self.detector.clear_active();
+-            if self.detector.wanted(Self::now()) && self.detector.try_claim_active() {
++            if (super::params::submit_boost() & 2 != 0)
++                && self.detector.wanted(Self::now())
++                && self.detector.try_claim_active()
++            {
+                 continue;
+             }
+             return;
+diff --git a/drivers/gpu/drm/asahi/g16/glue.c b/drivers/gpu/drm/asahi/g16/glue.c
+index ce501147c543..bd5447ff0f5b 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.c
++++ b/drivers/gpu/drm/asahi/g16/glue.c
+@@ -862,3 +862,13 @@ void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)
+ {
+ 	apple_clpc_gpu_put(gpu);
+ }
++
++static unsigned int g16_submit_boost = 3;
++module_param(g16_submit_boost, uint, 0644);
++MODULE_PARM_DESC(g16_submit_boost,
++		 "G16: bit 0: submit on a high-priority ordered workqueue; bit 1: raise CPU cpufreq floor during GPU refill gaps (default 3: both; 0: off; runtime 0644)");
++
++u32 asahi_g16_submit_boost(void)
++{
++	return READ_ONCE(g16_submit_boost) & 3;
++}
+diff --git a/drivers/gpu/drm/asahi/g16/glue.h b/drivers/gpu/drm/asahi/g16/glue.h
+index 2996f882fd22..c44263d7b62a 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.h
++++ b/drivers/gpu/drm/asahi/g16/glue.h
+@@ -6,6 +6,7 @@ struct asahi_g16_cooling;
+ struct device;
+ 
+ u32 asahi_g16_timebase_hz(void);
++u32 asahi_g16_submit_boost(void);
+ int asahi_g16_cooling_bind_cdev(struct asahi_g16_cooling *cooling,
+ 				struct device *dev, const u32 *freqs_mhz,
+ 				u32 rows);
+diff --git a/drivers/gpu/drm/asahi/g16/job.rs b/drivers/gpu/drm/asahi/g16/job.rs
+index af874ae6acfc..db91302d102e 100644
+--- a/drivers/gpu/drm/asahi/g16/job.rs
++++ b/drivers/gpu/drm/asahi/g16/job.rs
+@@ -799,7 +799,11 @@ pub(crate) fn new(dev: &device::Device) -> Result<Self> {
+         // nice=-20 submit queue collides with `aurora_g16_events_unbound`'s per-cluster worker
+         // pools and lets background clients on another cluster pin unpinned submitters across
+         // clusters via wake-affine.
+-        let submit = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?;
++        let submit = if super::params::submit_boost() & 1 != 0 {
++            workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?
++        } else {
++            workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_g16"))?
++        };
+         let scheduler = sched::Scheduler::new_with_queues(
+             dev,
+             1,
+diff --git a/drivers/gpu/drm/asahi/g16/params.rs b/drivers/gpu/drm/asahi/g16/params.rs
+index 101229acd4d8..8adc592d801d 100644
+--- a/drivers/gpu/drm/asahi/g16/params.rs
++++ b/drivers/gpu/drm/asahi/g16/params.rs
+@@ -83,6 +83,17 @@ pub(crate) fn recovery() -> bool {
+     module_parameters::g16_recovery.value() != 0
+ }
+ 
++extern "C" {
++    fn asahi_g16_submit_boost() -> u32;
++}
++
++/// Runtime `g16_submit_boost` (0644, default 3): bit 0 enables the high-priority
++/// submit workqueue; bit 1 enables CPU cpufreq feed boosting during GPU refill gaps.
++pub(crate) fn submit_boost() -> u32 {
++    // SAFETY: Atomic read of the module parameter defined in g16/glue.c.
++    unsafe { asahi_g16_submit_boost() }
++}
++
+ /// Fills the generation part of GET_PARAMS group 0.
+ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
+     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
+-- 
+2.55.0
+

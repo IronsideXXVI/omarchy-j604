@@ -1,0 +1,527 @@
+From 8e47a60c7c20120f7c8cffbee9db0d2fa8f9dba8 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sun, 13 Dec 2026 00:27:26 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: handle D594 backlight enable and hold
+ EDR across power cycles
+
+On T8132 (M4) Mini-LED XDR panels waking from deep sleep, the first
+present submitted during DRM resume arrives while the DCP backlight gate
+is still disabled (blm_en=1, ltm_en=0).  Roughly 12 ms later, DCP
+enables stage-1 LTM and sends D594 (enable_backlight_message_ap_gated)
+to the AP.  Unlike iomfb_template.c, iomfb_m4 silently ignored D594, so
+on a static lockscreen no second present followed and the Mini-LED
+backlight glowed behind a blank LCD until user input triggered another
+commit.
+
+Wire D594 through a new optional backlight_enable callback in
+dcp_m4_callback_ops and implement the matching internal-panel power-cycle
+sequence in iomfb_m4:
+
+- Mark edr_bl_off on internal setPowerState(0) and clear any stale
+  bl_enable_resend latch.
+- On D594(enabled=1), clear edr_bl_off and call dcp_backlight_resend()
+  plus iomfb_m4_backlight_kick(); if Swap #1's backlight state is still
+  in flight, latch bl_enable_resend and retry immediately after
+  dcp_backlight_complete() and on async flight promotion.
+- Hold EDR at 1.0 (SDR white, scale 1/1, headroom 1/1) on presents after
+  power-off until D594 clears edr_bl_off, keeping edr.restart armed so
+  the first present after D594 ramps normally from 1.0.
+- Wind EDR scale and headroom down to 1.0 on the power-off clear swap
+  without setting BL_UPDATE or BL_NITS when EDR headroom was raised.
+- Add KUnit coverage for D594 callback dispatch, EDR hold/release, and
+  clear-swap EDR wind-down.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-callback.h |  36 ++++--
+ drivers/gpu/drm/apple/dcp-m4-edr-test.c | 147 ++++++++++++++++++++++++
+ drivers/gpu/drm/apple/dcp-m4-edr.h      |  39 ++++++-
+ drivers/gpu/drm/apple/iomfb_m4.c        |  85 +++++++++++---
+ 4 files changed, 284 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback.h b/drivers/gpu/drm/apple/dcp-m4-callback.h
+index 9d4d6fcea650..a4375ed96fef 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-callback.h
++++ b/drivers/gpu/drm/apple/dcp-m4-callback.h
+@@ -32,6 +32,11 @@ struct dcp_m4_callback_ops {
+ 	 * or -ENOENT if the window is not described (answered with status 1).
+ 	 */
+ 	int (*map_reg)(void *cookie, u32 index, u32 flags, u64 *addr, u64 *size);
++	/*
++	 * D594 enable_backlight_message_ap_gated: firmware notification that
++	 * the internal panel backlight gate has been enabled or disabled.
++	 */
++	int (*backlight_enable)(void *cookie, bool enabled);
+ };
+ 
+ struct dcp_m4_callback_shape {
+@@ -118,9 +123,11 @@ static inline int dcp_m4_nested_call(const struct dcp_m4_callback_ops *ops, void
+  * input/output spans. It must poison the session on any error here, and send an
+  * ACK only after successful dispatch and device-visible output publication.
+  */
+-static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops, void *cookie,
+-					 u32 tag, bool remote, const void *input, u32 input_size,
+-					 void *output, u32 output_size)
++static inline int dcp_m4_callback_dispatch_panel(const struct dcp_m4_callback_ops *ops,
++						 void *cookie, u32 tag, bool remote,
++						 const void *input, u32 input_size,
++						 void *output, u32 output_size,
++						 const struct dcp_m4_panel *panel)
+ {
+ 	const u8 *in = input;
+ 	u8 *out = output;
+@@ -155,10 +162,15 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 	case 300: case 406: case 576: case 588:
+ 		return 0;
+ 	/*
+-	 * will_power_off_signal, set_power_trace_enable, swap_complete_intent,
+-	 * enable_backlight_message_ap_gated: notifications.
++	 * will_power_off_signal, set_power_trace_enable, swap_complete_intent:
++	 * notifications.
+ 	 */
+-	case 2: case 8: case 592: case 594:
++	case 2: case 8: case 592:
++		return 0;
++	case 594: /* enable_backlight_message_ap_gated */
++		if (ops->backlight_enable)
++			return dcp_m4_callback_result(ops->backlight_enable(cookie,
++								    get_unaligned_le32(in) != 0));
+ 		return 0;
+ 	/*
+ 	 * set_idle_caching_state_ap, idle_fence_create, idle_fence_complete,
+@@ -180,9 +192,9 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 	case 122: case 123: case 582:
+ 		return 0; /* False, not an unimplemented service returning success. */
+ 	case 101:
+-		if (!dcp_m4_panel)
++		if (!panel)
+ 			return -ENODEV;
+-		put_unaligned_le32(dcp_m4_panel->boot_stride, out);
++		put_unaligned_le32(panel->boot_stride, out);
+ 		return 0;
+ 	case 125:
+ 		value = get_unaligned_le32(in + 64);
+@@ -271,6 +283,14 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 	}
+ }
+ 
++static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops, void *cookie,
++					   u32 tag, bool remote, const void *input, u32 input_size,
++					   void *output, u32 output_size)
++{
++	return dcp_m4_callback_dispatch_panel(ops, cookie, tag, remote, input, input_size,
++					      output, output_size, dcp_m4_panel);
++}
++
+ struct dcp_m4_rt_bw_stats {
+ 	u32 calls;
+ 	u32 granted;
+diff --git a/drivers/gpu/drm/apple/dcp-m4-edr-test.c b/drivers/gpu/drm/apple/dcp-m4-edr-test.c
+index 15d42da45de2..afb96a1816a6 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-edr-test.c
++++ b/drivers/gpu/drm/apple/dcp-m4-edr-test.c
+@@ -14,6 +14,7 @@
+ #include <linux/string.h>
+ #include <linux/unaligned.h>
+ 
++#include "dcp-m4-callback.h"
+ #include "dcp-m4-edr.h"
+ 
+ #define J604_PEAK	1600U
+@@ -453,6 +454,149 @@ static void edr_standing_level(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_m4_edr_level(&st, 140), 0U);
+ }
+ 
++/*
++ * After a power-off, EDR holds at 1.0 (SDR white, scale 1/1, headroom 1/1)
++ * while edr_bl_off is set, keeping restart armed so the first present after
++ * D594 clears edr_bl_off ramps normally from 1.0 (both EDR and XDR modes).
++ */
++static void edr_hold_until_backlight_enabled(struct kunit *test)
++{
++	const struct dcp_m4_xdr_sdr v = { .hm = 1200, .used = 1200 };
++	struct dcp_m4_edr_state st = {};
++	struct dcp_m4_edr_words w = {};
++	u64 next;
++
++	edr_settle(&st, 140);
++	st.restart = true;
++
++	/* Not held when bl_off is false, inactive, or sdr is 0. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_edr_hold(&st, false, true, 140, &w));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_edr_hold(&st, true, false, 140, &w));
++	KUNIT_EXPECT_FALSE(test, dcp_m4_edr_hold(&st, true, true, 0, &w));
++
++	/* Held at 1.0 on Swap #1 after power-off; restart stays armed. */
++	KUNIT_ASSERT_TRUE(test, dcp_m4_edr_hold(&st, true, true, 140, &w));
++	KUNIT_EXPECT_EQ(test, w.nits, 140U);
++	KUNIT_EXPECT_EQ(test, w.hm, 1000U);
++	KUNIT_EXPECT_EQ(test, w.used, 1000U);
++	KUNIT_EXPECT_EQ(test, w.limit, 0U);
++	KUNIT_EXPECT_TRUE(test, st.restart);
++	KUNIT_EXPECT_FALSE(test, st.xdr_sdr);
++	KUNIT_EXPECT_EQ(test, st.last.hm, 1000U);
++
++	/* After D594 clears bl_off, hold stops and HDR ramps from 1.0. */
++	KUNIT_EXPECT_FALSE(test, dcp_m4_edr_hold(&st, false, true, 140, &w));
++	KUNIT_ASSERT_TRUE(test, dcp_m4_edr_step(&st, true, true, 140, J604_PEAK,
++						J604_CEILING, &w));
++	KUNIT_EXPECT_EQ(test, w.hm, 1048U);
++	KUNIT_EXPECT_FALSE(test, st.restart);
++
++	/* Under panel_xdr_always on SDR: Swap #1 holds 1.0, Swap #2 restores 1.2. */
++	st = (struct dcp_m4_edr_state){ .restart = true };
++	KUNIT_ASSERT_TRUE(test, dcp_m4_edr_hold(&st, true, true, 140, &w));
++	KUNIT_EXPECT_EQ(test, w.nits, 140U);
++	KUNIT_EXPECT_EQ(test, w.hm, 1000U);
++	KUNIT_EXPECT_EQ(test, w.used, 1000U);
++	KUNIT_ASSERT_TRUE(test, dcp_m4_xdr_step(&st, false, false, 140, J604_PEAK,
++						J604_CEILING, &v, 0, &next, &w));
++	KUNIT_EXPECT_EQ(test, w.nits, 168U);
++	KUNIT_EXPECT_EQ(test, w.hm, 1200U);
++	KUNIT_EXPECT_EQ(test, w.used, 1200U);
++}
++
++/* Clear swap winds EDR scale and headroom to 1.0 without setting BL_UPDATE. */
++static void edr_clear_swap_winds_down_without_bl_update(struct kunit *test)
++{
++	u8 *swap = kunit_kzalloc(test, SWAP_SIZE, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, swap);
++	dcp_m4_swap_clear_edr(swap);
++	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_UPDATE], 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_BL_NITS), 0ULL);
++	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_FLAGS + 1], 0);
++	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_FLAGS + 2], 1);
++	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_FLAGS + 4], 1);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_SCALE),
++			0x3ff0000000000000ULL);
++	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_HEADROOM),
++			0x3ff0000000000000ULL);
++}
++
++#define DCP_M4_CB_TAG(a, b, c, d) \
++	((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
++
++struct dcp_m4_d594_ctx {
++	unsigned int calls;
++	bool last_enabled;
++	int ret;
++};
++
++static int d594_test_backlight_enable(void *cookie, bool enabled)
++{
++	struct dcp_m4_d594_ctx *ctx = cookie;
++
++	ctx->calls++;
++	ctx->last_enabled = enabled;
++	return ctx->ret;
++}
++
++/* D594 enable_backlight_message_ap_gated dispatch: enabled=1, 0, absent, errors. */
++static void d594_backlight_enable_dispatch(struct kunit *test)
++{
++	const u32 tag = DCP_M4_CB_TAG('D', '5', '9', '4');
++	struct dcp_m4_d594_ctx ctx = {};
++	const struct dcp_m4_callback_ops ops = {
++		.backlight_enable = d594_test_backlight_enable,
++	};
++	const struct dcp_m4_callback_ops empty_ops = {};
++	u8 in[4];
++
++	put_unaligned_le32(1, in);
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
++						       &dcp_m4_panel_j604),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
++	KUNIT_EXPECT_TRUE(test, ctx.last_enabled);
++
++	put_unaligned_le32(0, in);
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
++						       &dcp_m4_panel_j604),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
++	KUNIT_EXPECT_FALSE(test, ctx.last_enabled);
++
++	/* Optional hook absent: acknowledged as a no-op. */
++	put_unaligned_le32(1, in);
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&empty_ops, &ctx, tag, false, in, 4, NULL, 0,
++						       &dcp_m4_panel_j604),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
++
++	/* Negative error propagates; positive status becomes -EPROTO. */
++	ctx.ret = -EIO;
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
++						       &dcp_m4_panel_j604),
++			-EIO);
++	ctx.ret = 1;
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
++						       &dcp_m4_panel_j604),
++			-EPROTO);
++
++	/* Wrong payload shape is rejected before invoking the hook. */
++	ctx.ret = 0;
++	ctx.calls = 0;
++	KUNIT_EXPECT_EQ(test,
++			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 0, NULL, 0,
++						       &dcp_m4_panel_j604),
++			-EMSGSIZE);
++	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
++}
++
+ static struct kunit_case m4_edr_cases[] = {
+ 	KUNIT_CASE(xdr_macos_words_and_ramp),
+ 	KUNIT_CASE(edr_binary64),
+@@ -470,6 +614,9 @@ static struct kunit_case m4_edr_cases[] = {
+ 	KUNIT_CASE(xdr_sdr_hdr_sdr),
+ 	KUNIT_CASE(xdr_hold_follows_the_bound),
+ 	KUNIT_CASE(edr_standing_level),
++	KUNIT_CASE(edr_hold_until_backlight_enabled),
++	KUNIT_CASE(edr_clear_swap_winds_down_without_bl_update),
++	KUNIT_CASE(d594_backlight_enable_dispatch),
+ 	{}
+ };
+ 
+diff --git a/drivers/gpu/drm/apple/dcp-m4-edr.h b/drivers/gpu/drm/apple/dcp-m4-edr.h
+index 62b78a7c393d..c6965d8ca73e 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-edr.h
++++ b/drivers/gpu/drm/apple/dcp-m4-edr.h
+@@ -356,7 +356,30 @@ static inline void dcp_m4_swap_set_level(u8 *swap, u32 nits)
+ 	put_unaligned_le64(dcp_m4_binary64_ratio(nits, 1), swap + DCP_M4_SWAP_BL_NITS);
+ }
+ 
+-/* Write @w into an encoded swap record (after dcp_m4_swap_encode_full()). */
++/*
++ * After a power-off, hold EDR at 1.0 (SDR white, scale 1/1, headroom 1/1)
++ * until the firmware reports the backlight on (D594 clears @bl_off).  Keeps
++ * @st->restart armed so the first present after D594 ramps normally from 1.0.
++ */
++static inline bool dcp_m4_edr_hold(struct dcp_m4_edr_state *st, bool bl_off,
++				   bool active, u32 sdr,
++				   struct dcp_m4_edr_words *w)
++{
++	if (!st->restart || !bl_off || !active || !sdr)
++		return false;
++	*w = (struct dcp_m4_edr_words) {
++		.nits = sdr,
++		.hm = DCP_EDR_UNITY,
++		.used = DCP_EDR_UNITY,
++	};
++	st->last = *w;
++	st->xdr_sdr = false;
++	return true;
++}
++
++/*
++ * Write @w into an encoded swap record (after dcp_m4_swap_encode_full()).
++ */
+ static inline void dcp_m4_swap_set_edr(u8 *swap, const struct dcp_m4_edr_words *w)
+ {
+ 	swap[DCP_M4_SWAP_BL_UPDATE] = 1;
+@@ -376,4 +399,18 @@ static inline void dcp_m4_swap_set_edr(u8 *swap, const struct dcp_m4_edr_words *
+ 	}
+ }
+ 
++/*
++ * Wind EDR scale and headroom to 1.0 on a power-off clear swap without setting
++ * BL_UPDATE or BL_NITS (so the clear swap keeps the panel dark).
++ */
++static inline void dcp_m4_swap_clear_edr(u8 *swap)
++{
++	swap[DCP_M4_SWAP_BL_FLAGS + 2] = 1;
++	put_unaligned_le64(dcp_m4_binary64_ratio(1, 1),
++			   swap + DCP_M4_SWAP_EDR_SCALE);
++	swap[DCP_M4_SWAP_BL_FLAGS + 4] = 1;
++	put_unaligned_le64(dcp_m4_binary64_ratio(1, 1),
++			   swap + DCP_M4_SWAP_EDR_HEADROOM);
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index f0d94ee78971..419667297e52 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -682,6 +682,8 @@ struct iomfb_m4 {
+ 	bool output_edr, output_hlg, output_bt2020;
+ 	u32 boost_sent;
+ 	struct dcp_m4_edr_state edr;
++	bool edr_bl_off;
++	bool bl_enable_resend;
+ 	bool vrr_latched;
+ 	u32 vrr_offered_hz;
+ 	u32 vrr_min_sent, vrr_media_sent, vrr_status;
+@@ -1561,6 +1563,7 @@ struct dcp_m4_runtime {
+ 	bool idle_unavailable;
+ 	u64 idle_entries;
+ 	const struct dcp_m4_edr_words *edr;
++	bool edr_clear;
+ 	u32 level;
+ 	struct dcp_m4_xdr_lost int_lost;
+ 	bool int_probe;
+@@ -2267,6 +2270,9 @@ static void dcp_m4_int_flight_finish(struct dcp_m4_runtime *r)
+ 	 * active_frame.dva == 0 and exited without rescheduling;
+ 	 * re-kick once the active frame is promoted.
+ 	 */
++	if (READ_ONCE(dcp->bl_enable_resend) && dcp_has_panel(dcp->owner) &&
++	    dcp_backlight_resend(dcp->owner))
++		WRITE_ONCE(dcp->bl_enable_resend, false);
+ 	if (dcp->active_frame.dva && dcp_backlight_pending(dcp->owner))
+ 		iomfb_m4_backlight_kick(dcp->owner);
+ 	dcp->flips++;
+@@ -2520,6 +2526,24 @@ static int dcp_m4_runtime_map_reg(void *cookie, u32 index, u32 flags,
+ 	return 0;
+ }
+ 
++static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
++{
++	struct dcp_m4_runtime *r = cookie;
++	struct iomfb_m4 *dcp = r->dcp;
++
++	if (dcp->external || !enabled)
++		return 0;
++	WRITE_ONCE(dcp->edr_bl_off, false);
++	if (dcp_has_panel(dcp->owner)) {
++		if (dcp_backlight_resend(dcp->owner) ||
++		    dcp_backlight_pending(dcp->owner))
++			iomfb_m4_backlight_kick(dcp->owner);
++		else
++			WRITE_ONCE(dcp->bl_enable_resend, true);
++	}
++	return 0;
++}
++
+ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
+ 	.call = dcp_m4_runtime_call,
+ 	.property = dcp_m4_runtime_property,
+@@ -2529,6 +2553,7 @@ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
+ 	.idle = dcp_m4_runtime_idle_cache,
+ 	.bandwidth = dcp_m4_runtime_bandwidth,
+ 	.map_reg = dcp_m4_runtime_map_reg,
++	.backlight_enable = dcp_m4_runtime_backlight_enable,
+ };
+ 
+ static void dcp_m4_runtime_bad_word(struct dcp_m4_runtime *r, u64 word, int error)
+@@ -3417,6 +3442,8 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		dcp_m4_swap_set_level(input, r->level);
+ 	if (!ret && primary && frame && !intent && r->edr)
+ 		dcp_m4_swap_set_edr(input, r->edr);
++	if (!ret && primary && !frame && !intent && r->edr_clear)
++		dcp_m4_swap_clear_edr(input);
+ 	if (!ret)
+ 		ret = dcp_m4_runtime_call(r, 407, false, input, DCP_M4_SWAP_SIZE,
+ 					 submitted, sizeof(submitted));
+@@ -5467,7 +5494,7 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 	u32 limit, below, key, sdr, asked = 0, us;
+ 	u64 now_ms = ktime_get_mono_fast_ns() / NSEC_PER_MSEC;
+ 	u64 next_ms = 0, budget_ms = 0;
+-	bool carries, level = false, shown;
++	bool carries, level = false, edr_hold = false, shown;
+ 	ktime_t start;
+ 	int prepared = -ENODATA, ret;
+ 
+@@ -5483,6 +5510,9 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 						    !prepared, present.nits);
+ 		if (!prepared)
+ 			dcp_backlight_complete(dcp->owner, present.sequence, !ret);
++		if (xchg(&dcp->bl_enable_resend, false) && dcp_has_panel(dcp->owner) &&
++		    (dcp_backlight_resend(dcp->owner) || dcp_backlight_pending(dcp->owner)))
++			iomfb_m4_backlight_kick(dcp->owner);
+ 		return ret;
+ 	}
+ 	iomfb_m4_xdr_sync(dcp);
+@@ -5508,24 +5538,38 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 		level = true;
+ 		asked = sdr;
+ 	}
+-	if (frame && dcp->edr_capable &&
+-	    (READ_ONCE(panel_xdr_always) ?
+-	     dcp_m4_xdr_step(&dcp->edr, frame->pq || frame->hlg, carries, sdr,
+-			     min(dcp->panel_peak, limit), dcp->edr_ceiling,
+-			     &dcp_m4_xdr_sdr_words, now_ms, &next_ms, &words) :
+-	     dcp_m4_edr_step(&dcp->edr, frame->pq, carries, sdr,
+-			     min(dcp->panel_peak, limit), dcp->edr_ceiling, &words))) {
+-		words.limit = min_t(u64, words.limit, (u64)limit * 10);
+-		dcp->runtime->edr = &words;
+-		asked = max(asked, words.nits);
++	if (frame && dcp->edr_capable) {
++		bool xdr_always = READ_ONCE(panel_xdr_always);
++
++		if (dcp_m4_edr_hold(&dcp->edr, READ_ONCE(dcp->edr_bl_off),
++				    xdr_always || frame->pq || dcp->edr.hm,
++				    sdr, &words)) {
++			edr_hold = true;
++			dcp->runtime->edr = &words;
++			asked = max(asked, words.nits);
++		} else if (xdr_always ?
++			   dcp_m4_xdr_step(&dcp->edr, frame->pq || frame->hlg, carries, sdr,
++					   min(dcp->panel_peak, limit), dcp->edr_ceiling,
++					   &dcp_m4_xdr_sdr_words, now_ms, &next_ms, &words) :
++			   dcp_m4_edr_step(&dcp->edr, frame->pq, carries, sdr,
++					   min(dcp->panel_peak, limit), dcp->edr_ceiling, &words)) {
++			words.limit = min_t(u64, words.limit, (u64)limit * 10);
++			dcp->runtime->edr = &words;
++			asked = max(asked, words.nits);
++		}
+ 	}
+ 	if (frame && sdr) {
+ 		asked = max(asked, sdr);
+-		if (dcp->edr_capable)
++		if (dcp->edr_capable && !edr_hold)
+ 			asked = max(asked, dcp_m4_edr_level(&dcp->edr, sdr));
+ 	}
+-	if (!frame)
++	if (!frame) {
+ 		dcp->edr.restart = true;
++		dcp->edr.wind_hm = 0;
++		if (dcp->edr_capable &&
++		    (dcp->edr.hm > DCP_EDR_UNITY || dcp->edr.last.hm > DCP_EDR_UNITY))
++			dcp->runtime->edr_clear = true;
++	}
+ 	if (budget_ms && (!next_ms || budget_ms < next_ms))
+ 		next_ms = budget_ms;
+ 	if (next_ms && dcp->runtime->wq)
+@@ -5549,12 +5593,20 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
+ 	}
+ 	if (dcp->runtime->edr && !ret)
+ 		dcp->edr_swaps++;
++	if (dcp->runtime->edr_clear && !ret) {
++		dcp->edr.last = (struct dcp_m4_edr_words){};
++		dcp->edr.xdr_sdr = false;
++	}
+ 	if (level && !ret)
+ 		dcp->boost_sent = key;
+ 	dcp->runtime->edr = NULL;
++	dcp->runtime->edr_clear = false;
+ 	dcp->runtime->level = 0;
+ 	if (!prepared)
+ 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
++	if (xchg(&dcp->bl_enable_resend, false) && dcp_has_panel(dcp->owner) &&
++	    (dcp_backlight_resend(dcp->owner) || dcp_backlight_pending(dcp->owner)))
++		iomfb_m4_backlight_kick(dcp->owner);
+ 	return ret;
+ }
+ 
+@@ -6036,8 +6088,13 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
+ 		dcp_m4_failed(dcp, ret);
+ 	}
+ 	/* The firmware may lose the panel's matrix with the display off. */
+-	if (!ret && !on)
++	if (!ret && !on) {
+ 		iomfb_m4_matrix_lost(dcp);
++		if (!dcp->external) {
++			WRITE_ONCE(dcp->edr_bl_off, true);
++			WRITE_ONCE(dcp->bl_enable_resend, false);
++		}
++	}
+ 	/* A display powered back up starts outside the idle cache. */
+ 	if (!ret && on) {
+ 		dcp->runtime->idle_state = 0;
+-- 
+2.55.0
+
