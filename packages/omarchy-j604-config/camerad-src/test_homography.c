@@ -109,9 +109,13 @@ int main(void)
 	camerad_config_defaults(&cfg);
 	if (fabsf(cfg.main_fov_deg - 68.0f) > 1e-6f ||
 	    fabsf(cfg.main_pitch_deg) > 1e-6f ||
-	    fabsf(cfg.main_k1) > 1e-6f) {
-		fprintf(stderr, "FAIL: defaults main_fov=%.2f main_pitch=%.2f main_k1=%.4f (expected 68.0, 0.0, 0.0)\n",
-			cfg.main_fov_deg, cfg.main_pitch_deg, cfg.main_k1);
+	    fabsf(cfg.main_k1) > 1e-6f ||
+	    fabsf(cfg.main_denoise - 0.65f) > 1e-6f ||
+	    fabsf(cfg.main_gamma - 1.15f) > 1e-6f ||
+	    fabsf(cfg.main_black_floor - 0.03f) > 1e-6f) {
+		fprintf(stderr, "FAIL: defaults main_fov=%.2f main_pitch=%.2f main_k1=%.4f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f\n",
+			cfg.main_fov_deg, cfg.main_pitch_deg, cfg.main_k1,
+			cfg.main_denoise, cfg.main_gamma, cfg.main_black_floor);
 		return 1;
 	}
 	cfg.desk_sharpen = 0.0f;
@@ -417,6 +421,25 @@ int main(void)
 		if (x_max - x_min > main_vline_max_dev)
 			main_vline_max_dev = x_max - x_min;
 	}
+	/* Verify Main Y tone curve (main_black_floor=0.03, main_gamma=1.15) */
+	size_t main_mid = (size_t)(MAIN_OUT_HEIGHT / 2u) * MAIN_OUT_WIDTH + (MAIN_OUT_WIDTH / 2u);
+	memset(src, 16, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
+	uint8_t my16 = main_dst[main_mid];
+	memset(src, 53, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
+	uint8_t my53 = main_dst[main_mid];
+	memset(src, 120, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
+	uint8_t my120 = main_dst[main_mid];
+	memset(src, 235, (size_t)sw * sh);
+	cpu_pipe_render_main(cp, &gm_rect, src, sw, main_dst);
+	uint8_t my235 = main_dst[main_mid];
+	int main_tone_ok = (my16 == 16 && my53 >= 38 && my53 <= 41 &&
+			    my120 >= 104 && my120 <= 107 && my235 == 235);
+	printf("Main tone curve (floor=0.03 gamma=1.15): Y(16=%u, 53=%u, 120=%u, 235=%u) ok=%d\n",
+	       my16, my53, my120, my235, main_tone_ok);
+
 	free(main_dst);
 
 	/* Corners check at main_fov_deg=68.0 */
@@ -529,6 +552,7 @@ int main(void)
 	    main_cen_err >= 0.01 || main_aspect_err >= 1e-4 ||
 	    main_grid_analytic_max >= 0.05 || main_render_max_err >= 0.30 ||
 	    main_hline_max_dev >= 0.30 || main_vline_max_dev >= 0.30 ||
+	    !main_tone_ok ||
 	    !main_corners_ok || main_pitch_max_err >= 0.05 || !main_fb_ok ||
 	    !legacy_ok || crop_err_tl > 0.01 || crop_err_br > 0.01) {
 		fprintf(stderr, "HOMOGRAPHY TEST FAILED\n");

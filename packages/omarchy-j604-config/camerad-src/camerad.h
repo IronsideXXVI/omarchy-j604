@@ -46,6 +46,9 @@ struct camerad_config {
 	float main_fov_deg;
 	float main_pitch_deg;
 	float main_k1;
+	float main_denoise;
+	float main_gamma;
+	float main_black_floor;
 	int force_cpu;
 };
 
@@ -90,6 +93,9 @@ struct camerad_geom {
 	float main_crop_w;
 	float main_crop_h;
 	float main_k1;
+	float main_denoise;
+	float main_gamma;
+	float main_black_floor;
 };
 
 /* config.c */
@@ -186,6 +192,7 @@ struct gpu_pipe;
 
 struct gpu_pipe *gpu_pipe_create(const char *render_node);
 void gpu_pipe_destroy(struct gpu_pipe *gp);
+void gpu_pipe_reset_history(struct gpu_pipe *gp);
 int gpu_pipe_upload_nv12(struct gpu_pipe *gp, const uint8_t *nv12,
 			 uint32_t src_w, uint32_t src_h, uint32_t stride);
 int gpu_pipe_render_main(struct gpu_pipe *gp, const struct camerad_geom *g,

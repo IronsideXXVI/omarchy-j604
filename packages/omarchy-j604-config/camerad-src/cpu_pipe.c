@@ -193,6 +193,7 @@ static inline float sample_y_bilinear_f(const uint8_t *src_y,
 static void warp_plane_y(const struct lut_cache *c, const uint8_t *src_y,
 			 uint32_t src_w, uint32_t src_h, uint32_t src_stride,
 			 float desk_sharpen, float desk_lift, float desk_contrast,
+			 float main_black_floor, float main_gamma,
 			 uint8_t *dst_y)
 {
 	uint32_t out_w = c->out_w;
@@ -201,6 +202,9 @@ static void warp_plane_y(const struct lut_cache *c, const uint8_t *src_y,
 	bool do_lift = desk_lift > 0.001f;
 	bool do_contrast = desk_contrast > 0.001f;
 	bool do_tone = do_lift || do_contrast;
+	bool do_main_floor = main_black_floor > 0.0f;
+	bool do_main_gamma = fabsf(main_gamma - 1.0f) > 1e-4f;
+	bool do_main_tone = do_main_floor || do_main_gamma;
 
 	for (uint32_t y = 0; y < out_h; y++) {
 		const struct lut_entry *lrow = c->y_lut + (size_t)y * out_w;
@@ -269,6 +273,19 @@ static void warp_plane_y(const struct lut_cache *c, const uint8_t *src_y,
 						   0.0f, 1.0f);
 				}
 				yf = L * (219.0f / 255.0f) + (16.0f / 255.0f);
+			}
+
+			if (do_main_tone) {
+				float t = clampf((yf - (16.0f / 255.0f)) *
+						 (255.0f / 219.0f),
+						 0.0f, 1.0f);
+				if (do_main_floor)
+					t = clampf((t - main_black_floor) /
+						   (1.0f - main_black_floor),
+						   0.0f, 1.0f);
+				if (do_main_gamma && t > 0.0f)
+					t = powf(t, main_gamma);
+				yf = (16.0f / 255.0f) + t * (219.0f / 255.0f);
 			}
 
 			drow[x] = clamp_u8((int)lroundf(yf * 255.0f), 16, 235);
@@ -366,7 +383,8 @@ int cpu_pipe_render_main(struct cpu_pipe *cp, const struct camerad_geom *g,
 	if (rc < 0)
 		return rc;
 	warp_plane_y(&cp->main_cache, src_nv12, g->src_w, g->src_h, src_stride,
-		     0.0f, 0.0f, 0.0f, out_nv12);
+		     0.0f, 0.0f, 0.0f, g->main_black_floor, g->main_gamma,
+		     out_nv12);
 	warp_plane_uv(&cp->main_cache, src_nv12 + (size_t)src_stride * g->src_h,
 		      g->src_w, g->src_h, src_stride, 1.0f,
 		      out_nv12 + (size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT);
@@ -385,7 +403,8 @@ int cpu_pipe_render_desk(struct cpu_pipe *cp, const struct camerad_geom *g,
 	if (rc < 0)
 		return rc;
 	warp_plane_y(&cp->desk_cache, src_nv12, g->src_w, g->src_h, src_stride,
-		     g->desk_sharpen, g->desk_lift, g->desk_contrast, out_nv12);
+		     g->desk_sharpen, g->desk_lift, g->desk_contrast,
+		     0.0f, 1.0f, out_nv12);
 	warp_plane_uv(&cp->desk_cache, src_nv12 + (size_t)src_stride * g->src_h,
 		      g->src_w, g->src_h, src_stride, g->desk_chroma,
 		      out_nv12 + (size_t)DESK_OUT_WIDTH * DESK_OUT_HEIGHT);

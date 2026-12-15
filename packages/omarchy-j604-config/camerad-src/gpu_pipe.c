@@ -22,6 +22,7 @@ struct fbo_target {
 struct main_prog {
 	GLuint prog;
 	GLint u_tex;
+	GLint u_prev_tex;
 	GLint u_src_size;
 	GLint u_out_size;
 	GLint u_crop;
@@ -29,6 +30,10 @@ struct main_prog {
 	GLint u_intr;       /* main_cx, main_cy, main_f_px, main_f_rect */
 	GLint u_dist;       /* k1, k2, main_cos_p, main_sin_p */
 	GLint u_sensor_win; /* main_win_x0, main_win_y0, main_win_w, main_win_h */
+	GLint u_main_denoise;
+	GLint u_main_gamma;
+	GLint u_main_black_floor;
+	GLint u_main_hist_valid;
 };
 
 struct desk_prog {
@@ -54,8 +59,10 @@ struct gpu_pipe {
 	uint32_t src_w;
 	uint32_t src_h;
 
-	struct fbo_target main_y;
-	struct fbo_target main_uv;
+	struct fbo_target main_y[2];
+	struct fbo_target main_uv[2];
+	int main_idx;
+	bool main_hist_valid;
 	struct fbo_target desk_y;
 	struct fbo_target desk_uv;
 
@@ -77,6 +84,7 @@ static const char *k_fs_main_y =
 	"#version 300 es\n"
 	"precision highp float;\n"
 	"uniform sampler2D u_tex;\n"
+	"uniform sampler2D u_prev_tex;\n"
 	"uniform vec2 u_src_size;\n"
 	"uniform vec2 u_out_size;\n"
 	"uniform vec4 u_crop;\n"
@@ -84,6 +92,10 @@ static const char *k_fs_main_y =
 	"uniform vec4 u_intr;\n"
 	"uniform vec4 u_dist;\n"
 	"uniform vec4 u_sensor_win;\n"
+	"uniform float u_main_denoise;\n"
+	"uniform float u_main_gamma;\n"
+	"uniform float u_main_black_floor;\n"
+	"uniform float u_main_hist_valid;\n"
 	"out vec4 fragColor;\n"
 	"\n"
 	"float sample_mitchell(vec2 uv) {\n"
@@ -112,6 +124,17 @@ static const char *k_fs_main_y =
 	"        acc += wy[dy + 1] * row;\n"
 	"    }\n"
 	"    return clamp(acc, 16.0 / 255.0, 235.0 / 255.0);\n"
+	"}\n"
+	"\n"
+	"float tone_main_y(float y) {\n"
+	"    if (u_main_black_floor <= 0.0 && abs(u_main_gamma - 1.0) <= 1e-4)\n"
+	"        return y;\n"
+	"    float t = clamp((y - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);\n"
+	"    if (u_main_black_floor > 0.0)\n"
+	"        t = clamp((t - u_main_black_floor) / (1.0 - u_main_black_floor), 0.0, 1.0);\n"
+	"    if (abs(u_main_gamma - 1.0) > 1e-4 && t > 0.0)\n"
+	"        t = pow(t, u_main_gamma);\n"
+	"    return clamp((16.0 / 255.0) + t * (219.0 / 255.0), 16.0 / 255.0, 235.0 / 255.0);\n"
 	"}\n"
 	"\n"
 	"vec2 map_main(float u, float v) {\n"
@@ -152,17 +175,29 @@ static const char *k_fs_main_y =
 	"    int fy = int(gl_FragCoord.y);\n"
 	"    float v = (float(fy) + 0.5) / u_out_size.y;\n"
 	"    float x0 = float(fx * 4);\n"
-	"    float y0 = sample_mitchell(map_main((x0 + 0.5) / u_out_size.x, v));\n"
-	"    float y1 = sample_mitchell(map_main((x0 + 1.5) / u_out_size.x, v));\n"
-	"    float y2 = sample_mitchell(map_main((x0 + 2.5) / u_out_size.x, v));\n"
-	"    float y3 = sample_mitchell(map_main((x0 + 3.5) / u_out_size.x, v));\n"
-	"    fragColor = vec4(y0, y1, y2, y3);\n"
+	"    float y0 = tone_main_y(sample_mitchell(map_main((x0 + 0.5) / u_out_size.x, v)));\n"
+	"    float y1 = tone_main_y(sample_mitchell(map_main((x0 + 1.5) / u_out_size.x, v)));\n"
+	"    float y2 = tone_main_y(sample_mitchell(map_main((x0 + 2.5) / u_out_size.x, v)));\n"
+	"    float y3 = tone_main_y(sample_mitchell(map_main((x0 + 3.5) / u_out_size.x, v)));\n"
+	"    vec4 cur = vec4(y0, y1, y2, y3);\n"
+	"    if (u_main_hist_valid > 0.5 && u_main_denoise > 0.001) {\n"
+	"        vec4 prev = texelFetch(u_prev_tex, ivec2(fx, fy), 0);\n"
+	"        vec4 diff = abs(cur - prev);\n"
+	"        float d_quad = max(max(diff.x, diff.y), max(diff.z, diff.w));\n"
+	"        vec4 d = max(diff, vec4(d_quad * 0.75));\n"
+	"        vec4 motion = smoothstep(vec4(4.0 / 255.0), vec4(14.0 / 255.0), d);\n"
+	"        float min_alpha = 1.0 - clamp(u_main_denoise, 0.0, 0.85);\n"
+	"        vec4 alpha = mix(vec4(min_alpha), vec4(1.0), motion);\n"
+	"        cur = clamp(mix(prev, cur, alpha), 16.0 / 255.0, 235.0 / 255.0);\n"
+	"    }\n"
+	"    fragColor = cur;\n"
 	"}\n";
 
 static const char *k_fs_main_uv =
 	"#version 300 es\n"
 	"precision highp float;\n"
 	"uniform sampler2D u_tex;\n"
+	"uniform sampler2D u_prev_tex;\n"
 	"uniform vec2 u_src_size;\n"
 	"uniform vec2 u_out_size;\n"
 	"uniform vec4 u_crop;\n"
@@ -170,6 +205,8 @@ static const char *k_fs_main_uv =
 	"uniform vec4 u_intr;\n"
 	"uniform vec4 u_dist;\n"
 	"uniform vec4 u_sensor_win;\n"
+	"uniform float u_main_denoise;\n"
+	"uniform float u_main_hist_valid;\n"
 	"out vec4 fragColor;\n"
 	"\n"
 	"vec2 sample_uv(vec2 uv) {\n"
@@ -220,7 +257,18 @@ static const char *k_fs_main_uv =
 	"    float u1 = (float(fx * 2 + 1) + 0.5) / half_out.x;\n"
 	"    vec2 c0 = sample_uv(map_main(u0, v));\n"
 	"    vec2 c1 = sample_uv(map_main(u1, v));\n"
-	"    fragColor = vec4(c0.x, c0.y, c1.x, c1.y);\n"
+	"    vec4 cur = vec4(c0.x, c0.y, c1.x, c1.y);\n"
+	"    if (u_main_hist_valid > 0.5 && u_main_denoise > 0.001) {\n"
+	"        vec4 prev = texelFetch(u_prev_tex, ivec2(fx, fy), 0);\n"
+	"        vec4 diff = abs(cur - prev);\n"
+	"        float d_quad = max(max(diff.x, diff.y), max(diff.z, diff.w));\n"
+	"        vec4 d = max(diff, vec4(d_quad * 0.75));\n"
+	"        vec4 motion = smoothstep(vec4(3.0 / 255.0), vec4(10.0 / 255.0), d);\n"
+	"        float min_alpha = 1.0 - clamp(u_main_denoise * 1.15, 0.0, 0.88);\n"
+	"        vec4 alpha = mix(vec4(min_alpha), vec4(1.0), motion);\n"
+	"        cur = clamp(mix(prev, cur, alpha), 16.0 / 255.0, 240.0 / 255.0);\n"
+	"    }\n"
+	"    fragColor = cur;\n"
 	"}\n";
 
 static const char *k_fs_desk_y =
@@ -442,6 +490,7 @@ static int init_main_prog(struct main_prog *mp, const char *fs_src)
 	if (!mp->prog)
 		return -1;
 	mp->u_tex = glGetUniformLocation(mp->prog, "u_tex");
+	mp->u_prev_tex = glGetUniformLocation(mp->prog, "u_prev_tex");
 	mp->u_src_size = glGetUniformLocation(mp->prog, "u_src_size");
 	mp->u_out_size = glGetUniformLocation(mp->prog, "u_out_size");
 	mp->u_crop = glGetUniformLocation(mp->prog, "u_crop");
@@ -449,6 +498,10 @@ static int init_main_prog(struct main_prog *mp, const char *fs_src)
 	mp->u_intr = glGetUniformLocation(mp->prog, "u_intr");
 	mp->u_dist = glGetUniformLocation(mp->prog, "u_dist");
 	mp->u_sensor_win = glGetUniformLocation(mp->prog, "u_sensor_win");
+	mp->u_main_denoise = glGetUniformLocation(mp->prog, "u_main_denoise");
+	mp->u_main_gamma = glGetUniformLocation(mp->prog, "u_main_gamma");
+	mp->u_main_black_floor = glGetUniformLocation(mp->prog, "u_main_black_floor");
+	mp->u_main_hist_valid = glGetUniformLocation(mp->prog, "u_main_hist_valid");
 	return 0;
 }
 
@@ -600,11 +653,15 @@ struct gpu_pipe *gpu_pipe_create(const char *render_node)
 	    init_desk_prog(&gp->prog_desk_uv, k_fs_desk_uv) < 0)
 		goto fail;
 
-	if (create_fbo_target(&gp->main_y, MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT) < 0 ||
-	    create_fbo_target(&gp->main_uv, MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT / 2u) < 0 ||
+	if (create_fbo_target(&gp->main_y[0], MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT) < 0 ||
+	    create_fbo_target(&gp->main_y[1], MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT) < 0 ||
+	    create_fbo_target(&gp->main_uv[0], MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT / 2u) < 0 ||
+	    create_fbo_target(&gp->main_uv[1], MAIN_OUT_WIDTH / 4u, MAIN_OUT_HEIGHT / 2u) < 0 ||
 	    create_fbo_target(&gp->desk_y, DESK_OUT_WIDTH / 4u, DESK_OUT_HEIGHT) < 0 ||
 	    create_fbo_target(&gp->desk_uv, DESK_OUT_WIDTH / 4u, DESK_OUT_HEIGHT / 2u) < 0)
 		goto fail;
+	gp->main_idx = 0;
+	gp->main_hist_valid = false;
 
 	LOG_INFO("GPU pipeline ready on %s (EGL %d.%d, renderer='%s')",
 		 render_node, major, minor,
@@ -622,8 +679,10 @@ void gpu_pipe_destroy(struct gpu_pipe *gp)
 		return;
 	if (gp->dpy != EGL_NO_DISPLAY && gp->ctx != EGL_NO_CONTEXT) {
 		eglMakeCurrent(gp->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, gp->ctx);
-		destroy_fbo_target(&gp->main_y);
-		destroy_fbo_target(&gp->main_uv);
+		destroy_fbo_target(&gp->main_y[0]);
+		destroy_fbo_target(&gp->main_y[1]);
+		destroy_fbo_target(&gp->main_uv[0]);
+		destroy_fbo_target(&gp->main_uv[1]);
 		destroy_fbo_target(&gp->desk_y);
 		destroy_fbo_target(&gp->desk_uv);
 		if (gp->prog_main_y.prog)
@@ -652,6 +711,13 @@ void gpu_pipe_destroy(struct gpu_pipe *gp)
 	free(gp);
 }
 
+void gpu_pipe_reset_history(struct gpu_pipe *gp)
+{
+	if (!gp)
+		return;
+	gp->main_hist_valid = false;
+}
+
 int gpu_pipe_upload_nv12(struct gpu_pipe *gp, const uint8_t *nv12,
 			 uint32_t src_w, uint32_t src_h, uint32_t stride)
 {
@@ -669,6 +735,7 @@ int gpu_pipe_upload_nv12(struct gpu_pipe *gp, const uint8_t *nv12,
 			     (GLsizei)(src_h / 2u), 0, GL_RG, GL_UNSIGNED_BYTE, NULL);
 		gp->src_w = src_w;
 		gp->src_h = src_h;
+		gp->main_hist_valid = false;
 	}
 
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -689,6 +756,7 @@ int gpu_pipe_upload_nv12(struct gpu_pipe *gp, const uint8_t *nv12,
 
 static void draw_main_pass(struct gpu_pipe *gp, const struct main_prog *mp,
 			   const struct fbo_target *dst, GLuint src_tex,
+			   GLuint prev_tex, float hist_valid,
 			   const struct camerad_geom *g, uint8_t *out_bytes)
 {
 	glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
@@ -697,6 +765,11 @@ static void draw_main_pass(struct gpu_pipe *gp, const struct main_prog *mp,
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, src_tex);
 	glUniform1i(mp->u_tex, 0);
+	if (mp->u_prev_tex >= 0) {
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, prev_tex);
+		glUniform1i(mp->u_prev_tex, 1);
+	}
 	glUniform2f(mp->u_src_size, (float)g->src_w, (float)g->src_h);
 	glUniform2f(mp->u_out_size, (float)MAIN_OUT_WIDTH, (float)MAIN_OUT_HEIGHT);
 	glUniform4f(mp->u_crop, g->main_crop_x0, g->main_crop_y0,
@@ -708,9 +781,23 @@ static void draw_main_pass(struct gpu_pipe *gp, const struct main_prog *mp,
 		    g->main_cos_p, g->main_sin_p);
 	glUniform4f(mp->u_sensor_win, g->main_win_x0, g->main_win_y0,
 		    g->main_win_w, g->main_win_h);
+	if (mp->u_main_denoise >= 0)
+		glUniform1f(mp->u_main_denoise, g->main_denoise);
+	if (mp->u_main_gamma >= 0)
+		glUniform1f(mp->u_main_gamma, g->main_gamma);
+	if (mp->u_main_black_floor >= 0)
+		glUniform1f(mp->u_main_black_floor, g->main_black_floor);
+	if (mp->u_main_hist_valid >= 0)
+		glUniform1f(mp->u_main_hist_valid, hist_valid);
 
 	glBindVertexArray(gp->vao);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
+
+	if (mp->u_prev_tex >= 0) {
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glActiveTexture(GL_TEXTURE0);
+	}
 
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	glReadPixels(0, 0, (GLsizei)dst->w, (GLsizei)dst->h,
@@ -720,14 +807,28 @@ static void draw_main_pass(struct gpu_pipe *gp, const struct main_prog *mp,
 int gpu_pipe_render_main(struct gpu_pipe *gp, const struct camerad_geom *g,
 			 uint8_t *out_nv12)
 {
+	int read_idx;
+	int write_idx;
+	float hist_valid;
+
 	if (!gp || !out_nv12)
 		return -EINVAL;
 
-	draw_main_pass(gp, &gp->prog_main_y, &gp->main_y, gp->tex_src_y,
-		       g, out_nv12);
-	draw_main_pass(gp, &gp->prog_main_uv, &gp->main_uv, gp->tex_src_uv,
-		       g, out_nv12 + (size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT);
+	read_idx = gp->main_idx & 1;
+	write_idx = read_idx ^ 1;
+	hist_valid = gp->main_hist_valid ? 1.0f : 0.0f;
+
+	draw_main_pass(gp, &gp->prog_main_y, &gp->main_y[write_idx],
+		       gp->tex_src_y, gp->main_y[read_idx].tex,
+		       hist_valid, g, out_nv12);
+	draw_main_pass(gp, &gp->prog_main_uv, &gp->main_uv[write_idx],
+		       gp->tex_src_uv, gp->main_uv[read_idx].tex,
+		       hist_valid, g,
+		       out_nv12 + (size_t)MAIN_OUT_WIDTH * MAIN_OUT_HEIGHT);
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+	gp->main_idx = write_idx;
+	gp->main_hist_valid = true;
 	return 0;
 }
 

@@ -51,6 +51,9 @@ void camerad_config_defaults(struct camerad_config *cfg)
 	cfg->main_fov_deg = 68.0f;
 	cfg->main_pitch_deg = 0.0f;
 	cfg->main_k1 = 0.0f;
+	cfg->main_denoise = 0.65f;
+	cfg->main_gamma = 1.15f;
+	cfg->main_black_floor = 0.03f;
 	cfg->force_cpu = 0;
 }
 
@@ -185,6 +188,18 @@ int camerad_config_load(struct camerad_config *cfg, const char *path)
 			float v = strtof(val, &endptr);
 			if (endptr != val)
 				cfg->main_k1 = clampf(v, -0.35f, 0.35f);
+		} else if (strcmp(key, "main_denoise") == 0) {
+			float v = strtof(val, &endptr);
+			if (endptr != val)
+				cfg->main_denoise = clampf(v, 0.0f, 0.85f);
+		} else if (strcmp(key, "main_gamma") == 0) {
+			float v = strtof(val, &endptr);
+			if (endptr != val)
+				cfg->main_gamma = clampf(v, 0.70f, 1.60f);
+		} else if (strcmp(key, "main_black_floor") == 0) {
+			float v = strtof(val, &endptr);
+			if (endptr != val)
+				cfg->main_black_floor = clampf(v, 0.00f, 0.12f);
 		} else if (strcmp(key, "force_cpu") == 0) {
 			cfg->force_cpu = (atoi(val) != 0);
 		} else {
@@ -275,6 +290,9 @@ void camerad_compute_geom(const struct camerad_config *cfg,
 	g->main_cos_p = (float)cos(main_pitch_rad);
 	g->main_sin_p = (float)sin(main_pitch_rad);
 	g->main_k1 = cfg->main_k1;
+	g->main_denoise = cfg->main_denoise;
+	g->main_gamma = cfg->main_gamma;
+	g->main_black_floor = cfg->main_black_floor;
 
 	/*
 	 * Sensor intrinsics and active window for Main Camera rectilinear

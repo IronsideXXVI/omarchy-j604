@@ -402,18 +402,27 @@ static int run_self_test(const struct camerad_config *cfg)
 		return 1;
 	}
 
+	size_t main_mid = (size_t)(MAIN_OUT_HEIGHT / 2u) * MAIN_OUT_WIDTH +
+			  (MAIN_OUT_WIDTH / 2u);
 	size_t desk_mid = (size_t)(DESK_OUT_HEIGHT / 2u) * DESK_OUT_WIDTH +
 			  (DESK_OUT_WIDTH / 2u);
 	size_t desk_uv_mid = (size_t)DESK_OUT_WIDTH * DESK_OUT_HEIGHT +
 			     (size_t)(DESK_OUT_HEIGHT / 4u) * DESK_OUT_WIDTH +
 			     (DESK_OUT_WIDTH / 2u);
 	uint8_t dy_16 = 0, dy_75 = 0, dy_120 = 0, dy_235 = 0;
-	uint8_t my = 0, du = 0, dv = 0;
+	uint8_t my_16 = 0, my_53 = 0, my = 0, my_235 = 0, du = 0, dv = 0;
 
 	memset(src, 16, y_sz);
-	if (cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
+	if (cpu_pipe_render_main(cp, &g, src, sw, main_buf) < 0 ||
+	    cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
 		goto fail_render;
+	my_16 = main_buf[main_mid];
 	dy_16 = desk_buf[desk_mid];
+
+	memset(src, 53, y_sz);
+	if (cpu_pipe_render_main(cp, &g, src, sw, main_buf) < 0)
+		goto fail_render;
+	my_53 = main_buf[main_mid];
 
 	memset(src, 75, y_sz);
 	if (cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
@@ -424,15 +433,16 @@ static int run_self_test(const struct camerad_config *cfg)
 	if (cpu_pipe_render_main(cp, &g, src, sw, main_buf) < 0 ||
 	    cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
 		goto fail_render;
-	my = main_buf[(size_t)(MAIN_OUT_HEIGHT / 2u) * MAIN_OUT_WIDTH +
-		      (MAIN_OUT_WIDTH / 2u)];
+	my = main_buf[main_mid];
 	dy_120 = desk_buf[desk_mid];
 	du = desk_buf[desk_uv_mid];
 	dv = desk_buf[desk_uv_mid + 1u];
 
 	memset(src, 235, y_sz);
-	if (cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
+	if (cpu_pipe_render_main(cp, &g, src, sw, main_buf) < 0 ||
+	    cpu_pipe_render_desk(cp, &g, src, sw, desk_buf) < 0)
 		goto fail_render;
+	my_235 = main_buf[main_mid];
 	dy_235 = desk_buf[desk_mid];
 
 	free(src);
@@ -440,7 +450,26 @@ static int run_self_test(const struct camerad_config *cfg)
 	free(desk_buf);
 	cpu_pipe_destroy(cp);
 
-	bool tone_ok = (my >= 118 && my <= 122) &&
+	/* Compute expected Main Y tone curve outputs for 53 and 120 */
+	double t53 = (53.0 - 16.0) / 219.0;
+	double t120 = (120.0 - 16.0) / 219.0;
+	if (g.main_black_floor > 0.0f) {
+		t53 = (t53 - (double)g.main_black_floor) / (1.0 - (double)g.main_black_floor);
+		if (t53 < 0.0) t53 = 0.0;
+		t120 = (t120 - (double)g.main_black_floor) / (1.0 - (double)g.main_black_floor);
+		if (t120 < 0.0) t120 = 0.0;
+	}
+	if (fabs((double)g.main_gamma - 1.0) > 1e-4) {
+		if (t53 > 0.0) t53 = pow(t53, (double)g.main_gamma);
+		if (t120 > 0.0) t120 = pow(t120, (double)g.main_gamma);
+	}
+	int exp_my53 = (int)lround(16.0 + t53 * 219.0);
+	int exp_my120 = (int)lround(16.0 + t120 * 219.0);
+
+	bool tone_ok = (my_16 == 16) &&
+		       (abs((int)my_53 - exp_my53) <= 2) &&
+		       (abs((int)my - exp_my120) <= 2) &&
+		       (my_235 == 235) &&
 		       (dy_16 == 16) &&
 		       (dy_75 >= 84 && dy_75 <= 102) &&
 		       (dy_120 >= 134 && dy_120 <= 156) &&
@@ -448,16 +477,18 @@ static int run_self_test(const struct camerad_config *cfg)
 		       (du == 128 && dv == 128);
 
 	if (!tone_ok) {
-		LOG_ERR("self-test failed: main_Y=%u desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
-			my, dy_16, dy_75, dy_120, dy_235, du, dv);
+		LOG_ERR("self-test failed: main_Y(16=%u,53=%u[exp=%d],120=%u[exp=%d],235=%u) desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
+			my_16, my_53, exp_my53, my, exp_my120, my_235,
+			dy_16, dy_75, dy_120, dy_235, du, dv);
 		return 1;
 	}
 
-	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f main_fov=%.1f main_pitch=%.1f lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_mid_Y=%u desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
+	LOG_INFO("self-test PASS: lid_angles=10 oob=0 max_r_norm=%.4f f_px=%.1f cy=%.1f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f lid115(near=%.3f,far=%.3f,y=[%.1f..%.1f],span=%.1f) orient_F=OK(TL=%u,TR=%u,BL=%u,BR=%u) main_Y(16=%u,53=%u,120=%u,235=%u) desk_Y(16=%u,75=%u,120=%u,235=%u) desk_UV=(%u,%u)",
 		 global_max_rnorm, g.f_px, g.cy, cfg->main_fov_deg, cfg->main_pitch_deg,
+		 cfg->main_denoise, cfg->main_gamma, cfg->main_black_floor,
 		 lid115_near, lid115_far, lid115_ymin, lid115_ymax, lid115_span,
 		 f_tl, f_tr, f_bl, f_br,
-		 my, dy_16, dy_75, dy_120, dy_235, du, dv);
+		 my_16, my_53, my, my_235, dy_16, dy_75, dy_120, dy_235, du, dv);
 	return 0;
 
 fail_render:
@@ -482,6 +513,7 @@ int main(int argc, char **argv)
 	struct gpu_pipe *gp = NULL;
 	struct cpu_pipe *cp = NULL;
 	bool gpu_tried = false;
+	bool was_main_active = false;
 	bool was_desk_active = false;
 	float active_pitch_deg;
 	float geom_pitch_deg = NAN;
@@ -580,10 +612,11 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f, main_fov=%.1f main_pitch=%.1f)",
+	LOG_INFO("ready (raw=%s, main=%s, desk=%s, auto_pitch=%d, pitch=%.1f, offset=%.1f, fov=%.1f, k1=%.3f, k2=%.3f, main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f)",
 		 raw_path, main_path, desk_path, cfg.auto_pitch, cfg.pitch_deg,
 		 cfg.pitch_offset_deg, cfg.fov_deg, cfg.k1, cfg.k2,
-		 cfg.main_fov_deg, cfg.main_pitch_deg);
+		 cfg.main_fov_deg, cfg.main_pitch_deg,
+		 cfg.main_denoise, cfg.main_gamma, cfg.main_black_floor);
 
 	while (running) {
 		enum isp_mode want_mode = ISP_MODE_CLOSED;
@@ -592,14 +625,16 @@ int main(int argc, char **argv)
 		int timeout_ms = -1;
 		int prc;
 
-		if (desk_out.active)
+		if (desk_out.active || (main_out.active && cfg.main_fov_deg >= 1.0f))
 			want_mode = ISP_MODE_FULL_SENSOR;
 		else if (main_out.active)
 			want_mode = ISP_MODE_MAIN_1080P;
 
 		if (want_mode == ISP_MODE_CLOSED) {
-			if (isp.mode != ISP_MODE_CLOSED)
+			if (isp.mode != ISP_MODE_CLOSED) {
 				isp_stop(&isp);
+				gpu_pipe_reset_history(gp);
+			}
 			retry_backoff_ms = 0;
 		} else if (isp.mode != want_mode && retry_backoff_ms == 0) {
 			int rc;
@@ -618,6 +653,7 @@ int main(int argc, char **argv)
 					 strerror(-rc));
 				retry_backoff_ms = 250;
 			} else {
+				gpu_pipe_reset_history(gp);
 				geom_dirty = true;
 				update_geom_if_needed(&cfg, active_pitch_deg,
 						      isp.width, isp.height,
@@ -664,6 +700,7 @@ int main(int argc, char **argv)
 			if (isp.fd >= 0) {
 				LOG_WARN("raw ISP frame timeout (2000 ms), restarting stream");
 				isp_stop(&isp);
+				gpu_pipe_reset_history(gp);
 				retry_backoff_ms = 100;
 			}
 			continue;
@@ -696,20 +733,22 @@ int main(int argc, char **argv)
 						lid_sensor_reset(&lid);
 						active_pitch_deg = cfg.pitch_deg;
 					}
+					gpu_pipe_reset_history(gp);
 					geom_dirty = true;
 					if (isp.fd >= 0)
 						update_geom_if_needed(&cfg, active_pitch_deg,
 								      isp.width, isp.height,
 								      &geom, &geom_pitch_deg,
 								      &geom_dirty);
-					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_fov=%.1f main_pitch=%.1f main_k1=%.3f)",
+					LOG_INFO("reloaded %s (auto_pitch=%d pitch=%.1f offset=%.1f fov=%.1f k1=%.3f k2=%.3f near=%.2f far=%.2f sharpen=%.2f lift=%.2f contrast=%.2f chroma=%.2f main_fov=%.1f main_pitch=%.1f main_denoise=%.2f main_gamma=%.2f main_black_floor=%.3f main_k1=%.3f)",
 						 conf_path, cfg.auto_pitch, cfg.pitch_deg,
 						 cfg.pitch_offset_deg, cfg.fov_deg,
 						 cfg.k1, cfg.k2, cfg.desk_near, cfg.desk_far,
 						 cfg.desk_sharpen, cfg.desk_lift,
 						 cfg.desk_contrast, cfg.desk_chroma,
 						 cfg.main_fov_deg, cfg.main_pitch_deg,
-						 cfg.main_k1);
+						 cfg.main_denoise, cfg.main_gamma,
+						 cfg.main_black_floor, cfg.main_k1);
 				} else {
 					LOG_INFO("signal %u received, shutting down",
 						 si.ssi_signo);
@@ -724,6 +763,11 @@ int main(int argc, char **argv)
 			(void)loopback_poll_events(&main_out);
 		if (pfds[2].revents & POLLPRI)
 			(void)loopback_poll_events(&desk_out);
+
+		if (main_out.active != was_main_active) {
+			was_main_active = main_out.active;
+			gpu_pipe_reset_history(gp);
+		}
 
 		/* Track Desk View transitions for zero-idle-overhead lid polling */
 		if (!desk_out.active && was_desk_active) {
@@ -745,8 +789,10 @@ int main(int argc, char **argv)
 
 		/* Immediately release ISP if last client just closed */
 		if (!main_out.active && !desk_out.active) {
-			if (isp.mode != ISP_MODE_CLOSED)
+			if (isp.mode != ISP_MODE_CLOSED) {
 				isp_stop(&isp);
+				gpu_pipe_reset_history(gp);
+			}
 			continue;
 		}
 
@@ -760,6 +806,7 @@ int main(int argc, char **argv)
 				LOG_WARN("raw ISP DQBUF failed (%s), restarting",
 					 strerror(-rc));
 				isp_stop(&isp);
+				gpu_pipe_reset_history(gp);
 				retry_backoff_ms = 200;
 				continue;
 			}
@@ -780,6 +827,9 @@ int main(int argc, char **argv)
 				desk_out.active ||
 				cfg.main_fov_deg >= 1.0f ||
 				fabsf(cfg.main_k1) >= 1e-5f ||
+				cfg.main_denoise > 0.001f ||
+				cfg.main_black_floor > 0.0f ||
+				fabsf(cfg.main_gamma - 1.0f) > 1e-4f ||
 				isp.width != MAIN_OUT_WIDTH ||
 				isp.height != MAIN_OUT_HEIGHT ||
 				isp.stride != main_out.stride;
@@ -835,6 +885,7 @@ int main(int argc, char **argv)
 			if (isp_qbuf(&isp, idx) < 0) {
 				LOG_WARN("raw ISP QBUF failed, restarting");
 				isp_stop(&isp);
+				gpu_pipe_reset_history(gp);
 				retry_backoff_ms = 200;
 			}
 		}
