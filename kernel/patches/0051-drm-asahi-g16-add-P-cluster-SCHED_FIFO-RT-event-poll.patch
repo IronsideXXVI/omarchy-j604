@@ -1,0 +1,565 @@
+From ff79c15a73c068167042225670613fe1d67c3b59 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 10:42:21 -0600
+Subject: [PATCH] drm/asahi: g16: add P-cluster SCHED_FIFO RT event poller
+ (g16_rt_poll)
+
+Add a dedicated SCHED_FIFO (low) aurora-g16-poll kthread affined to the
+maximum-capacity (P-cluster) CPUs via kthread_affine_preferred(), controlled
+by the runtime 0644 module parameter g16_rt_poll (default 1).
+
+When g16_rt_poll is enabled, Shared::poll_now() wakes aurora-g16-poll
+directly from the RTKit mailbox interrupt, resnap hrtimer, and submit/poll
+kick sites instead of queueing FAST_POLL_WORK or UNBOUND_POLL_WORK onto CFS
+workqueues. Setting g16_rt_poll=0 (at boot or runtime) immediately restores
+the workqueue placement path.
+
+The poller handle lives per-device on Shared, flushes cleanly in
+sleep::join_workers() alongside the event workqueues, and stops/frees the
+kthread in Drop without allocating under any device or window lock.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/asahi/g16/boot.rs             | 117 +++++++++++++-
+ drivers/gpu/drm/asahi/g16/glue.c              | 146 ++++++++++++++++++
+ drivers/gpu/drm/asahi/g16/glue.h              |   6 +
+ drivers/gpu/drm/asahi/g16/mod.rs              |   9 ++
+ drivers/gpu/drm/asahi/g16/params.rs           |   8 +
+ drivers/gpu/drm/asahi/g16/poll.rs             |  10 +-
+ drivers/gpu/drm/asahi/g16/sleep.rs            |   1 +
+ .../drivers/gpu/asahi-m4/test-poll-retire.py  |  40 ++++-
+ 8 files changed, 331 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16/boot.rs b/drivers/gpu/drm/asahi/g16/boot.rs
+index 7ac982a42535..aa9f325b06b5 100644
+--- a/drivers/gpu/drm/asahi/g16/boot.rs
++++ b/drivers/gpu/drm/asahi/g16/boot.rs
+@@ -39,7 +39,7 @@
+ 
+ /// The C shim (`g16/glue.c`): helpers without Rust bindings.
+ pub(crate) mod glue {
+-    use core::sync::atomic::{AtomicBool, Ordering};
++    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+     use kernel::{device, prelude::*};
+ 
+     extern "C" {
+@@ -65,6 +65,13 @@ fn asahi_g16_reserved_region(
+             start: *mut u64,
+             size: *mut u64,
+         ) -> core::ffi::c_int;
++        fn asahi_g16_rt_start(
++            f: unsafe extern "C" fn(*mut core::ffi::c_void),
++            cookie: *mut core::ffi::c_void,
++        ) -> *mut core::ffi::c_void;
++        fn asahi_g16_rt_kick(rt: *mut core::ffi::c_void) -> bool;
++        fn asahi_g16_rt_flush(rt: *mut core::ffi::c_void);
++        fn asahi_g16_rt_stop(rt: *mut core::ffi::c_void);
+     }
+ 
+     /// A qualified T8132 board (J713, J773g).
+@@ -157,6 +164,86 @@ pub(crate) fn ioremap_wc(start: u64, size: usize) -> *mut core::ffi::c_void {
+         // SAFETY: Creates a new mapping of a device range; no other effect.
+         unsafe { asahi_g16_ioremap_wc(start, size) }
+     }
++
++    /// Per-device handle to the `aurora-g16-poll` SCHED_FIFO P-cluster kthread.
++    pub(crate) struct RtPoller {
++        raw: AtomicPtr<core::ffi::c_void>,
++    }
++
++    // SAFETY: The C helper uses atomic wakeups and a waitqueue flush; destruction runs only
++    // in `Drop` with exclusive ownership.
++    unsafe impl Send for RtPoller {}
++    // SAFETY: Same as above.
++    unsafe impl Sync for RtPoller {}
++
++    impl RtPoller {
++        pub(crate) const fn new() -> Self {
++            Self {
++                raw: AtomicPtr::new(core::ptr::null_mut()),
++            }
++        }
++
++        /// Starts the `aurora-g16-poll` kthread once and publishes its handle.
++        ///
++        /// # Safety
++        ///
++        /// `cookie` must stay valid for `f` for as long as `self` is alive (here: the leaked
++        /// RTKit `Arc<Shared>` cookie).
++        pub(crate) unsafe fn start(
++            &self,
++            f: unsafe extern "C" fn(*mut core::ffi::c_void),
++            cookie: *mut core::ffi::c_void,
++        ) -> Result {
++            if !self.raw.load(Ordering::Acquire).is_null() {
++                return Ok(());
++            }
++            // SAFETY: Caller guarantees `f` and `cookie` outlive this poller.
++            let rt = kernel::error::from_err_ptr(unsafe { asahi_g16_rt_start(f, cookie) })?;
++            if self
++                .raw
++                .compare_exchange(
++                    core::ptr::null_mut(),
++                    rt,
++                    Ordering::AcqRel,
++                    Ordering::Acquire,
++                )
++                .is_err()
++            {
++                // SAFETY: Lost a concurrent start race; stop the duplicate thread cleanly.
++                unsafe { asahi_g16_rt_stop(rt) };
++            }
++            Ok(())
++        }
++
++        /// Wakes the kthread if running. Callable from any context (including hard IRQ).
++        pub(crate) fn kick(&self) -> bool {
++            let rt = self.raw.load(Ordering::Acquire);
++            if rt.is_null() {
++                return false;
++            }
++            // SAFETY: `rt` remains live until `Drop`, which cannot race with `&self`.
++            unsafe { asahi_g16_rt_kick(rt) }
++        }
++
++        /// Waits for any pending or in-progress poll pass on the kthread to finish.
++        pub(crate) fn flush(&self) {
++            let rt = self.raw.load(Ordering::Acquire);
++            if !rt.is_null() {
++                // SAFETY: `rt` remains live until `Drop`, which cannot race with `&self`.
++                unsafe { asahi_g16_rt_flush(rt) };
++            }
++        }
++    }
++
++    impl Drop for RtPoller {
++        fn drop(&mut self) {
++            let rt = self.raw.swap(core::ptr::null_mut(), Ordering::AcqRel);
++            if !rt.is_null() {
++                // SAFETY: Unique ownership in `Drop`; stops and frees the kthread cleanly.
++                unsafe { asahi_g16_rt_stop(rt) };
++            }
++        }
++    }
+ }
+ 
+ /// `EPROTO` (not among the Rust kernel's named error codes).
+@@ -216,6 +303,22 @@ unsafe fn shared<'a>(cookie: *mut c_void) -> ArcBorrow<'a, Shared> {
+     }
+ }
+ 
++/// The RT event poller's pass (`g16_rt_poll`): runs the same poll body as `FAST_POLL_WORK`.
++///
++/// # Safety
++///
++/// `cookie` must be the leaked Shared cookie registered with RTKit (live until reboot).
++unsafe extern "C" fn rt_poll_run(cookie: *mut c_void) {
++    // SAFETY: The thread was started with the RTKit cookie.
++    let shared = unsafe { shared(cookie) };
++    let this = Arc::<Shared>::from(shared);
++    if this.orphaned.load(Ordering::Acquire) {
++        this.drain_orphan();
++        return;
++    }
++    this.run_poll();
++}
++
+ /// EP 0x20 ring-service request, in the mailbox interrupt: wake only. The drain and the
+ /// backend's completion check run in the poll work; the shared state outlives the mailbox.
+ ///
+@@ -395,7 +498,17 @@ fn new(
+         });
+         match rtk {
+             // INVARIANT: The cookie stays leaked from here on.
+-            Ok(rtk) => Ok(Self { rtk }),
++            Ok(rtk) => {
++                // SAFETY: The cookie is a leaked `Arc<Shared>`, live until reboot.
++                if let Err(e) = unsafe { shared.rt_poller.start(rt_poll_run, cookie) } {
++                    dev_warn!(
++                        dev,
++                        "G16: RT event poller not started ({:?}); g16_rt_poll has no effect\n",
++                        e
++                    );
++                }
++                Ok(Self { rtk })
++            }
+             Err(e) => {
+                 // SAFETY: Init failed, so RTKit holds no copy of the cookie from `into_raw`.
+                 drop(unsafe { Arc::from_raw(cookie as *const Shared) });
+diff --git a/drivers/gpu/drm/asahi/g16/glue.c b/drivers/gpu/drm/asahi/g16/glue.c
+index bd5447ff0f5b..a54bbcd99164 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.c
++++ b/drivers/gpu/drm/asahi/g16/glue.c
+@@ -5,12 +5,15 @@
+  */
+ #include <linux/device.h>
+ #include <asm/arch_timer.h>
++#include <linux/arch_topology.h>
+ #include <linux/atomic.h>
++#include <linux/cpumask.h>
+ #include <linux/dma-map-ops.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/ioport.h>
+ #include <linux/jiffies.h>
++#include <linux/kthread.h>
+ #include <linux/ktime.h>
+ #include <linux/mm.h>
+ #include <linux/mfd/syscon.h>
+@@ -30,6 +33,7 @@
+ #include <linux/soc/apple/pmp-cooling.h>
+ #include <linux/soc/apple/pmp-telemetry.h>
+ #include <linux/thermal.h>
++#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ 
+ #include "glue.h"
+@@ -872,3 +876,145 @@ u32 asahi_g16_submit_boost(void)
+ {
+ 	return READ_ONCE(g16_submit_boost) & 3;
+ }
++
++static unsigned int g16_rt_poll = 1;
++module_param(g16_rt_poll, uint, 0644);
++MODULE_PARM_DESC(g16_rt_poll,
++		 "G16: run immediate event/completion polls on a SCHED_FIFO P-cluster kthread instead of workqueues (default 1; 0: off; runtime 0644)");
++
++bool asahi_g16_rt_poll_enabled(void)
++{
++	return READ_ONCE(g16_rt_poll) != 0;
++}
++
++/*
++ * Dedicated SCHED_FIFO (low) completion/event poller affined to the P-cluster
++ * CPUs. Woken directly from the RTKit mailbox interrupt, resnap hrtimer, or
++ * submit/poll kick sites without CFS workqueue scheduling delay.
++ */
++struct asahi_g16_rt {
++	struct task_struct *task;
++	atomic_t pending;
++	atomic_t running;
++	wait_queue_head_t idle_wq;
++	void (*fn)(void *cookie);
++	void *cookie;
++};
++
++static void asahi_g16_big_cpumask(struct cpumask *mask)
++{
++	unsigned long max = 0;
++	int cpu;
++
++	cpumask_clear(mask);
++	for_each_possible_cpu(cpu)
++		max = max_t(unsigned long, max, arch_scale_cpu_capacity(cpu));
++	for_each_possible_cpu(cpu) {
++		if (arch_scale_cpu_capacity(cpu) == max)
++			cpumask_set_cpu(cpu, mask);
++	}
++}
++
++static int asahi_g16_rt_thread(void *data)
++{
++	struct asahi_g16_rt *rt = data;
++
++	sched_set_fifo_low(current);
++	while (!kthread_should_stop()) {
++		set_current_state(TASK_INTERRUPTIBLE);
++		if (!atomic_read(&rt->pending)) {
++			if (kthread_should_stop()) {
++				__set_current_state(TASK_RUNNING);
++				break;
++			}
++			schedule();
++			continue;
++		}
++		__set_current_state(TASK_RUNNING);
++		atomic_set(&rt->running, 1);
++		/*
++		 * Publish running=1 before clearing pending=0 so
++		 * asahi_g16_rt_flush() never observes both zero while a pass
++		 * is about to run.
++		 */
++		smp_mb();
++		if (atomic_xchg(&rt->pending, 0))
++			rt->fn(rt->cookie);
++		atomic_set(&rt->running, 0);
++		/* Pairs with wait_event() in asahi_g16_rt_flush(). */
++		smp_mb();
++		if (wq_has_sleeper(&rt->idle_wq))
++			wake_up_all(&rt->idle_wq);
++	}
++	atomic_set(&rt->pending, 0);
++	atomic_set(&rt->running, 0);
++	/* Pairs with wait_event() in asahi_g16_rt_flush(). */
++	smp_mb();
++	if (wq_has_sleeper(&rt->idle_wq))
++		wake_up_all(&rt->idle_wq);
++	return 0;
++}
++
++struct asahi_g16_rt *asahi_g16_rt_start(void (*fn)(void *cookie), void *cookie)
++{
++	struct asahi_g16_rt *rt;
++	cpumask_var_t big_mask;
++	struct task_struct *t;
++
++	rt = kzalloc_obj(*rt);
++	if (!rt)
++		return ERR_PTR(-ENOMEM);
++	init_waitqueue_head(&rt->idle_wq);
++	rt->fn = fn;
++	rt->cookie = cookie;
++	t = kthread_create(asahi_g16_rt_thread, rt, "aurora-g16-poll");
++	if (IS_ERR(t)) {
++		kfree(rt);
++		return ERR_CAST(t);
++	}
++	if (alloc_cpumask_var(&big_mask, GFP_KERNEL)) {
++		asahi_g16_big_cpumask(big_mask);
++		if (!cpumask_empty(big_mask))
++			kthread_affine_preferred(t, big_mask);
++		free_cpumask_var(big_mask);
++	}
++	rt->task = t;
++	__module_get(THIS_MODULE);
++	wake_up_process(t);
++	return rt;
++}
++
++/* Any context. False when no thread runs: caller falls back to workqueues. */
++bool asahi_g16_rt_kick(struct asahi_g16_rt *rt)
++{
++	if (!rt)
++		return false;
++	atomic_set(&rt->pending, 1);
++	wake_up_process(rt->task);
++	return true;
++}
++
++static bool asahi_g16_rt_idle(struct asahi_g16_rt *rt)
++{
++	if (atomic_read(&rt->pending))
++		return false;
++	/* Order pending read before running read; pairs with smp_mb() in thread. */
++	smp_rmb();
++	return !atomic_read(&rt->running);
++}
++
++void asahi_g16_rt_flush(struct asahi_g16_rt *rt)
++{
++	if (!rt || current == rt->task)
++		return;
++	wait_event(rt->idle_wq, asahi_g16_rt_idle(rt));
++}
++
++void asahi_g16_rt_stop(struct asahi_g16_rt *rt)
++{
++	if (!rt)
++		return;
++	kthread_stop(rt->task);
++	kfree(rt);
++	module_put(THIS_MODULE);
++}
+diff --git a/drivers/gpu/drm/asahi/g16/glue.h b/drivers/gpu/drm/asahi/g16/glue.h
+index c44263d7b62a..75a7989c90be 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.h
++++ b/drivers/gpu/drm/asahi/g16/glue.h
+@@ -3,10 +3,16 @@
+ #define _ASAHI_G16_GLUE_H
+ 
+ struct asahi_g16_cooling;
++struct asahi_g16_rt;
+ struct device;
+ 
+ u32 asahi_g16_timebase_hz(void);
+ u32 asahi_g16_submit_boost(void);
++bool asahi_g16_rt_poll_enabled(void);
++struct asahi_g16_rt *asahi_g16_rt_start(void (*fn)(void *cookie), void *cookie);
++bool asahi_g16_rt_kick(struct asahi_g16_rt *rt);
++void asahi_g16_rt_flush(struct asahi_g16_rt *rt);
++void asahi_g16_rt_stop(struct asahi_g16_rt *rt);
+ int asahi_g16_cooling_bind_cdev(struct asahi_g16_cooling *cooling,
+ 				struct device *dev, const u32 *freqs_mhz,
+ 				u32 rows);
+diff --git a/drivers/gpu/drm/asahi/g16/mod.rs b/drivers/gpu/drm/asahi/g16/mod.rs
+index 490b8c4ed22d..5ca6c88f322f 100644
+--- a/drivers/gpu/drm/asahi/g16/mod.rs
++++ b/drivers/gpu/drm/asahi/g16/mod.rs
+@@ -335,6 +335,8 @@ pub(crate) struct Shared {
+     pub(crate) events: OwnedQueue,
+     /// Dedicated high-priority unbound workqueue for pipelined (`active_flights >= 2`) polling.
+     pub(crate) events_unbound: OwnedQueue,
++    /// Dedicated SCHED_FIFO P-cluster kthread for low-latency event/completion polling.
++    pub(crate) rt_poller: boot::glue::RtPoller,
+     /// Dedicated unbound workqueue for asynchronous off-lock pass-slot WC scrubbing.
+     pub(crate) scrub_wq: OwnedQueue,
+     /// Dedicated unbound workqueue that grows a VM's render memory again
+@@ -620,6 +622,12 @@ pub(crate) fn submitter_cpu(&self) -> Option<kernel::cpu::CpuId> {
+         kernel::cpu::CpuId::from_u32(self.submitter.load(Ordering::Relaxed))
+     }
+ 
++    /// Wakes the SCHED_FIFO P-cluster `aurora-g16-poll` kthread when `g16_rt_poll` is enabled.
++    /// Callable from any context (including hard IRQ).
++    pub(crate) fn try_rt_kick(&self) -> bool {
++        params::rt_poll() && self.rt_poller.kick()
++    }
++
+     /// Queues the poll work immediately. Callable from any context.
+     pub(crate) fn kick(self: &Arc<Self>) {
+         self.evented.store(true, Ordering::Release);
+@@ -847,6 +855,7 @@ pub(crate) fn new(
+                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
+                 events,
+                 events_unbound,
++                rt_poller: boot::glue::RtPoller::new(),
+                 scrub_wq,
+                 grow_wq,
+                 feed,
+diff --git a/drivers/gpu/drm/asahi/g16/params.rs b/drivers/gpu/drm/asahi/g16/params.rs
+index 8adc592d801d..3bea5767d303 100644
+--- a/drivers/gpu/drm/asahi/g16/params.rs
++++ b/drivers/gpu/drm/asahi/g16/params.rs
+@@ -85,6 +85,7 @@ pub(crate) fn recovery() -> bool {
+ 
+ extern "C" {
+     fn asahi_g16_submit_boost() -> u32;
++    fn asahi_g16_rt_poll_enabled() -> bool;
+ }
+ 
+ /// Runtime `g16_submit_boost` (0644, default 3): bit 0 enables the high-priority
+@@ -94,6 +95,13 @@ pub(crate) fn submit_boost() -> u32 {
+     unsafe { asahi_g16_submit_boost() }
+ }
+ 
++/// Runtime `g16_rt_poll` (0644, default 1): run immediate event/completion polls on the
++/// SCHED_FIFO P-cluster `aurora-g16-poll` kthread instead of workqueues.
++pub(crate) fn rt_poll() -> bool {
++    // SAFETY: Atomic read of the module parameter defined in g16/glue.c.
++    unsafe { asahi_g16_rt_poll_enabled() }
++}
++
+ /// Fills the generation part of GET_PARAMS group 0.
+ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
+     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
+diff --git a/drivers/gpu/drm/asahi/g16/poll.rs b/drivers/gpu/drm/asahi/g16/poll.rs
+index be8cc096aeec..cb4e0e40ffeb 100644
+--- a/drivers/gpu/drm/asahi/g16/poll.rs
++++ b/drivers/gpu/drm/asahi/g16/poll.rs
+@@ -536,10 +536,14 @@ fn sync_active_flights(&self, firmware: &Firmware) {
+             .store(firmware.engine.flights.len() as u32, Ordering::Release);
+     }
+ 
+-    /// Queues fast completion polling: pinned to the submitting CPU for single-flight (`d=1`)
+-    /// wakeups so the sleeping waiter stays cache-hot, and unbound when pipelined (`d>=2`) so
+-    /// completion polling does not preempt an actively recording submitter.
++    /// Queues fast completion polling: wakes the SCHED_FIFO P-cluster `aurora-g16-poll` kthread
++    /// when `g16_rt_poll` is enabled, otherwise pins to the submitting CPU for single-flight
++    /// (`d=1`) wakeups so the sleeping waiter stays cache-hot, and routes unbound when pipelined
++    /// (`d>=2`) so completion polling does not preempt an actively recording submitter.
+     pub(crate) fn poll_now(self: &Arc<Self>) {
++        if self.try_rt_kick() {
++            return;
++        }
+         if self.active_flights.load(Ordering::Acquire) >= 2 {
+             let _ = self
+                 .events_unbound
+diff --git a/drivers/gpu/drm/asahi/g16/sleep.rs b/drivers/gpu/drm/asahi/g16/sleep.rs
+index 28406fbce4fc..d4f43bee6bc1 100644
+--- a/drivers/gpu/drm/asahi/g16/sleep.rs
++++ b/drivers/gpu/drm/asahi/g16/sleep.rs
+@@ -208,6 +208,7 @@ fn join_workers(self: &Arc<Self>) {
+             // SAFETY: See above.
+             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+         }
++        self.rt_poller.flush();
+         self.events.drain();
+         self.events_unbound.drain();
+         // `sleeping` is already set, so draining queued scrubs under `scrub_queue`
+diff --git a/tools/testing/selftests/drivers/gpu/asahi-m4/test-poll-retire.py b/tools/testing/selftests/drivers/gpu/asahi-m4/test-poll-retire.py
+index 1fbcd015cd59..f92b618f77e1 100755
+--- a/tools/testing/selftests/drivers/gpu/asahi-m4/test-poll-retire.py
++++ b/tools/testing/selftests/drivers/gpu/asahi-m4/test-poll-retire.py
+@@ -32,6 +32,9 @@ assert (
+ assert (
+     'OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_events_unbound"), true)' in mod_source
+ ), 'aurora_g16_events_unbound must use new_unbound_reclaim(..., true)'
++assert (
++    'self.rt_poller.flush();' in sleep_source
++), 'sleep.rs must flush rt_poller on suspend'
+ assert (
+     'self.events_unbound.drain();' in sleep_source
+ ), 'sleep.rs must drain events_unbound on suspend'
+@@ -1950,7 +1953,7 @@ fn per_file_usage_union_deduplicates_pipelined_and_dual_pipe_siblings() {
+ mod poll_placement_test {
+     use std::sync::{
+         Arc, Mutex,
+-        atomic::{AtomicU32, Ordering},
++        atomic::{AtomicBool, AtomicU32, Ordering},
+     };
+ 
+     const FAST_POLL_WORK: u64 = 1;
+@@ -1975,6 +1978,8 @@ mod poll_placement_test {
+     }
+ 
+     struct Shared {
++        rt_poll: AtomicBool,
++        rt_kicks: AtomicU32,
+         active_flights: AtomicU32,
+         submitter: AtomicU32,
+         events: Queue,
+@@ -1983,12 +1988,22 @@ mod poll_placement_test {
+     impl Shared {
+         fn new() -> Arc<Self> {
+             Arc::new(Self {
++                rt_poll: AtomicBool::new(false),
++                rt_kicks: AtomicU32::new(0),
+                 active_flights: AtomicU32::new(0),
+                 submitter: AtomicU32::new(u32::MAX),
+                 events: Queue::default(),
+                 events_unbound: Queue::default(),
+             })
+         }
++        fn try_rt_kick(&self) -> bool {
++            if self.rt_poll.load(Ordering::Acquire) {
++                self.rt_kicks.fetch_add(1, Ordering::AcqRel);
++                true
++            } else {
++                false
++            }
++        }
+         fn submitter_cpu(&self) -> Option<u32> {
+             let v = self.submitter.load(Ordering::Relaxed);
+             (v != u32::MAX).then_some(v)
+@@ -1996,6 +2011,29 @@ mod poll_placement_test {
+         __POLL_NOW__
+     }
+ 
++    #[test]
++    fn poll_now_prefers_rt_poller_when_enabled() {
++        let shared = Shared::new();
++        shared.rt_poll.store(true, Ordering::Release);
++        shared.submitter.store(3, Ordering::Relaxed);
++
++        for depth in [0u32, 1, 2, 8] {
++            shared.active_flights.store(depth, Ordering::Release);
++            shared.poll_now();
++            assert!(shared.events.take().is_empty());
++            assert!(shared.events_unbound.take().is_empty());
++        }
++        assert_eq!(shared.rt_kicks.load(Ordering::Acquire), 4);
++
++        // Runtime disable immediately falls back to workqueue placement.
++        shared.rt_poll.store(false, Ordering::Release);
++        shared.active_flights.store(1, Ordering::Release);
++        shared.poll_now();
++        assert_eq!(shared.events.take(), vec![(Some(3), FAST_POLL_WORK)]);
++        assert!(shared.events_unbound.take().is_empty());
++        assert_eq!(shared.rt_kicks.load(Ordering::Acquire), 4);
++    }
++
+     #[test]
+     fn poll_now_pins_single_flight_and_routes_pipelined_flights_unbound() {
+         let shared = Shared::new();
+-- 
+2.55.0
+

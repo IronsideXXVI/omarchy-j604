@@ -1,0 +1,903 @@
+From 59fdc5caece04ac9feea9a7547bffe2bea811e12 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 04:11:30 -0600
+Subject: [PATCH] drm/apple: iomfb_m4: restore int_async_flip, int_early_flip,
+ swap_pace, and D590 backlight re-kick
+
+Restore the internal panel asynchronous and early page-flip pipeline and
+120 Hz ProMotion swap pacing on T8132:
+- int_async_flip (default Y): return from atomic commit once A407 is
+  accepted and promote/retire framebuffers asynchronously on D590 with
+  high-priority completion workqueue.
+- int_early_flip (default Y): send the page-flip completion event once
+  A407 is accepted while keeping one swap in flight and retiring the
+  previous framebuffer only on D590.
+- swap_pace + swap_pace_untrap (default Y): pace video-rate swaps onto
+  the 120 Hz ProMotion grid, settle open internal flight before pacing,
+  and break the 60 fps bistable latch when cadence recovers.
+- Re-kick pending backlight updates in dcp_m4_int_flight_finish() once
+  active_frame.dva is promoted, preventing the resume 0-nit backlight
+  race.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp.c      |  29 ++
+ drivers/gpu/drm/apple/dcp.h      |   1 +
+ drivers/gpu/drm/apple/iomfb.c    |   9 +-
+ drivers/gpu/drm/apple/iomfb_m4.c | 563 ++++++++++++++++++++++++++++++-
+ 4 files changed, 585 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 1a91364796dd..27808a8dc027 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -1157,6 +1157,35 @@ static void dcp_crtc_send_page_flip_event(struct apple_crtc *crtc,
+ 	send_vblank_event(dev, e, seq, flip);
+ }
+ 
++/*
++ * The pending flip event of @crtc, with the refresh count @seq and the time
++ * @when its frame went on screen (CLOCK_MONOTONIC), for a driver without
++ * drm_vblank_init(), whose events would say 0 and the time of sending.
++ */
++void dcp_drm_crtc_vblank_at(struct apple_crtc *crtc, u64 seq, ktime_t when)
++{
++	struct drm_device *dev = crtc->base.dev;
++	struct drm_pending_vblank_event *e;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->event_lock, flags);
++	e = crtc->event;
++	crtc->event = NULL;
++	if (e) {
++		e->pipe = drm_crtc_index(&crtc->base);
++		if (e->event.base.type == DRM_EVENT_FLIP_COMPLETE ||
++		    e->event.base.type == DRM_EVENT_VBLANK) {
++			struct timespec64 tv = ktime_to_timespec64(when);
++
++			e->event.vbl.sequence = seq;
++			e->event.vbl.tv_sec = tv.tv_sec;
++			e->event.vbl.tv_usec = tv.tv_nsec / 1000;
++		}
++		drm_send_event_timestamp_locked(dev, &e->base, when);
++	}
++	spin_unlock_irqrestore(&dev->event_lock, flags);
++}
++
+ /* HACK: moved here to avoid circular dependency between apple_drv and dcp */
+ void dcp_drm_crtc_vblank(struct apple_crtc *crtc)
+ {
+diff --git a/drivers/gpu/drm/apple/dcp.h b/drivers/gpu/drm/apple/dcp.h
+index e8e58411e976..7b3f0c4ea04e 100644
+--- a/drivers/gpu/drm/apple/dcp.h
++++ b/drivers/gpu/drm/apple/dcp.h
+@@ -146,6 +146,7 @@ void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp);
+ bool dcp_is_initialized(struct platform_device *pdev);
+ void apple_crtc_vblank(struct apple_crtc *apple);
+ void dcp_drm_crtc_vblank(struct apple_crtc *crtc);
++void dcp_drm_crtc_vblank_at(struct apple_crtc *crtc, u64 seq, ktime_t when);
+ void dcp_drm_crtc_error(struct apple_crtc *crtc,
+ 			struct drm_crtc_state *state, int error);
+ void dcp_drm_crtc_flip_lost(struct apple_crtc *crtc,
+diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
+index aab3d525b06e..c3428e2aa2b3 100644
+--- a/drivers/gpu/drm/apple/iomfb.c
++++ b/drivers/gpu/drm/apple/iomfb.c
+@@ -7856,12 +7856,13 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+ 			ret = obj ? iomfb_m4_present_at(dcp, plane->fb, obj->dma_addr,
+ 							obj->base.size, dst_y, &presented) :
+ 				    -EINVAL;
+-			if (!ret)
++			if (ret >= 0)
+ 				dcp_notch_scanned_out(dcp, dst_y);
+ 		}
+-		if (ret) {
++		/* 1: the frame's flip goes with its D590 (iomfb_m4 int_async_flip). */
++		if (ret < 0) {
+ 			dcp_drm_crtc_error(to_apple_crtc(crtc), new, -EIO);
+-		} else if (presented != KTIME_MIN) {
++		} else if (!ret && presented != KTIME_MIN) {
+ 			/*
+ 			 * The flip completed when the firmware's D590 message
+ 			 * came in, not when this worker got to run: stamp the
+@@ -7870,7 +7871,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+ 			 */
+ 			dcp->swap_start = KTIME_MIN;
+ 			dcp_drm_crtc_page_flip(dcp, presented);
+-		} else {
++		} else if (!ret) {
+ 			/*
+ 			 * No swap was sent (a CRTC-only commit): complete now,
+ 			 * with the flip sequence as it stands rather than 0.
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 03e3d2c7cb23..a8ee61fc8760 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -43,6 +43,7 @@
+ 
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/sched.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -147,6 +148,51 @@ module_param(idle_swap_timestamps, bool, 0644);
+ MODULE_PARM_DESC(idle_swap_timestamps,
+ 		 "Internal panel: stamp idle-cache swaps (intent 8) with the presentation deadline so M3 APT does not clamp to 60 Hz (default: Y)");
+ 
++static bool int_async_flip = true;
++module_param(int_async_flip, bool, 0644);
++MODULE_PARM_DESC(int_async_flip,
++		 "Internal panel: return from atomic commit once A407 is accepted and complete the swap on D590 (default: Y)");
++
++static bool int_early_flip = true;
++module_param(int_early_flip, bool, 0644);
++MODULE_PARM_DESC(int_early_flip,
++		 "Internal panel: with int_async_flip, send the page-flip event once A407 is accepted while keeping one swap in flight and retiring the previous framebuffer on D590 (default: Y)");
++
++static bool swap_pace = true;
++module_param(swap_pace, bool, 0644);
++MODULE_PARM_DESC(swap_pace,
++		 "Internal panel: pace video-rate swaps onto the 120 Hz ProMotion grid (default: Y)");
++
++static unsigned int swap_pace_min_us = 14600;
++module_param(swap_pace_min_us, uint, 0644);
++MODULE_PARM_DESC(swap_pace_min_us,
++		 "Internal panel: with swap_pace, hold frames only while smoothed interval is at least this long in us (default: 14600)");
++
++static unsigned int swap_pace_margin_us = 520;
++module_param(swap_pace_margin_us, uint, 0644);
++MODULE_PARM_DESC(swap_pace_margin_us,
++		 "Internal panel: with swap_pace, margin past the intermediate tick in us (default: 520)");
++
++static bool swap_pace_rt;
++module_param(swap_pace_rt, bool, 0644);
++MODULE_PARM_DESC(swap_pace_rt,
++		 "Internal panel: with swap_pace, sleep held swaps at SCHED_FIFO low priority (default: N)");
++
++static bool swap_pace_ramp = true;
++module_param(swap_pace_ramp, bool, 0644);
++MODULE_PARM_DESC(swap_pace_ramp,
++		 "Internal panel: with swap_pace, do not hold for a tick beyond the panel ramp step (default: Y)");
++
++static unsigned int swap_pace_lead_us;
++module_param(swap_pace_lead_us, uint, 0644);
++MODULE_PARM_DESC(swap_pace_lead_us,
++		 "Internal panel: with swap_pace, override learned start-to-completion lead in us (default: 0 = learned)");
++
++static bool swap_pace_untrap = true;
++module_param(swap_pace_untrap, bool, 0644);
++MODULE_PARM_DESC(swap_pace_untrap,
++		 "Internal panel: with swap_pace, probe two unheld frames after four consecutive tick-3->4 holds to break 60 fps bistable latch (default: Y)");
++
+ static unsigned int idle_macos_wire_mask = DCP_M4_IDLE_WIRE_INTERCHANGE;
+ module_param(idle_macos_wire_mask, uint, 0644);
+ MODULE_PARM_DESC(idle_macos_wire_mask,
+@@ -610,6 +656,12 @@ struct iomfb_m4 {
+ 	struct drm_framebuffer *active_fb;
+ 	struct drm_framebuffer *uncertain_fb;
+ 	struct drm_framebuffer *lost_fb;
++	struct drm_framebuffer *extra_fb;
++	bool active_unshown;
++	spinlock_t retire_lock;
++	struct drm_framebuffer *retire_q[16];
++	unsigned int retire_n;
++	struct work_struct retire_work;
+ 	struct dcp_m4_frame active_frame;
+ 	u64 flips, blanks, brightness_swaps, edr_swaps;
+ 	bool panel_adt_read, panel_p3, edr_latched, edr_capable;
+@@ -1441,12 +1493,16 @@ struct dcp_m4_runtime {
+ 	int queue_gen[32];
+ 	/* ... and the PM epoch it was received in (ext_pm_epoch) */
+ 	int queue_pm[32];
+-	/* ... and the monotonic arrival timestamp of each queued word */
++	/* ... and the monotonic arrival timestamp and counter of each queued word */
+ 	ktime_t queue_ts[32];
++	u64 queue_cnt[32];
++	ktime_t queue_kt[32];
+ 	/* ... of the word last taken, and of the callback being handled */
+ 	int word_gen, cb_gen;
+ 	int word_pm, cb_pm;
+ 	ktime_t word_ts, cb_ts;
++	u64 word_cnt;
++	ktime_t word_kt;
+ 	/* When the last panel swap's D590 came in; iomfb_m4_swap() clears it first */
+ 	ktime_t swap_done_ts;
+ 	/*
+@@ -1505,6 +1561,41 @@ struct dcp_m4_runtime {
+ 	bool int_probe;
+ 	enum dcp_m4_xdr_give_up int_given_up;
+ 	bool int_shown_valid, int_shown;
++	/* swap_pace and int_async_flip internal-panel presentation state */
++	u64 int_done_cnt;
++	ktime_t int_done_kt;
++	u64 int_start_cnt;
++	bool int_held;
++	bool int_gated;
++	u64 int_lat_min;
++	u64 int_lat_win;
++	u32 int_lat_n;
++	u64 pace_e;
++	u64 pace_start;
++	u64 pace_n[6];
++	u64 int_prev_done;
++	u64 int_iv_ewma;
++	u64 int_last_iv;
++	u8 pace_k3_held;
++	u8 pace_probe_left;
++	u8 pace_probe_fast;
++	u8 pace_probe_cool;
++	u64 pace_untraps;
++	struct {
++		struct dcp_m4_swap_state swap;
++		struct drm_framebuffer *fb;
++		struct dcp_m4_frame frame;
++		unsigned long deadline;
++		bool open;
++		bool flip_sent;
++	} int_fl;
++	struct delayed_work int_fl_work;
++	bool int_async_req, int_async_used;
++	struct drm_framebuffer *int_async_fb;
++	struct dcp_m4_frame int_async_frame;
++	u64 seq_last;
++	ktime_t seq_last_kt;
++	u64 int_async_flips, int_async_unshown, int_async_lost, int_async_settled, int_async_early;
+ 	/*
+ 	 * The sink generation of the chunked property under way, from its D127,
+ 	 * and whether it is one (a D127 began it, and every chunk and its D129
+@@ -1628,6 +1719,8 @@ static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word)
+ 		r->queue_pm[tail] = atomic_read(&dcp->ext_pm_epoch);
+ 		r->queue_gen[tail] = atomic_read(&dcp->ext_sink_gen);
+ 		r->queue_ts[tail] = ktime_get();
++		r->queue_cnt[tail] = __arch_counter_get_cntpct();
++		r->queue_kt[tail] = r->queue_ts[tail];
+ 		r->queue[tail] = word;
+ 		r->count++;
+ 		complete(&r->received);
+@@ -1664,6 +1757,8 @@ static int dcp_m4_runtime_next(struct dcp_m4_runtime *r, u64 *word, bool wait)
+ 		r->word_gen = r->queue_gen[idx];
+ 		r->word_pm = r->queue_pm[idx];
+ 		r->word_ts = r->queue_ts[idx];
++		r->word_cnt = r->queue_cnt[idx];
++		r->word_kt = r->queue_kt[idx];
+ 		*word = r->queue[idx];
+ 		r->head++;
+ 		r->count--;
+@@ -1936,6 +2031,321 @@ static bool dcp_m4_int_late_d590(struct dcp_m4_runtime *r, u32 id)
+ 	return true;
+ }
+ 
++#define DCP_M4_PACE_WINDOW	64
++#define DCP_M4_PACE_LEAD_MAX_US	600
++#define DCP_M4_PACE_UNTRAP_N	4
++
++static void dcp_m4_pace_learn(struct dcp_m4_runtime *r)
++{
++	u64 start = READ_ONCE(r->int_start_cnt), done = READ_ONCE(r->int_done_cnt), lat;
++	u64 e = READ_ONCE(r->pace_e), prev = r->int_prev_done, max;
++
++	if (r->int_prev_done && done > r->int_prev_done) {
++		u64 iv = done - r->int_prev_done;
++		u64 freq = arch_timer_get_cntfrq();
++		u64 idle = div_u64(freq, 20);
++
++		if (iv >= idle) {
++			WRITE_ONCE(r->int_iv_ewma, 0);
++			r->pace_k3_held = 0;
++			r->pace_probe_left = 0;
++			r->pace_probe_fast = 0;
++			r->pace_probe_cool = 0;
++		} else if (r->int_iv_ewma) {
++			WRITE_ONCE(r->int_iv_ewma, (r->int_iv_ewma * 7 + iv) / 8);
++		} else if (r->int_last_iv) {
++			WRITE_ONCE(r->int_iv_ewma, iv);
++		}
++		if (iv < idle && r->pace_probe_left) {
++			unsigned int min_us = READ_ONCE(swap_pace_min_us);
++			u64 min_cnt = div_u64(freq * min_us, USEC_PER_SEC);
++
++			r->pace_probe_left--;
++			if (min_us && iv < min_cnt)
++				r->pace_probe_fast++;
++			if (!r->pace_probe_left) {
++				if (r->pace_probe_fast >= 2) {
++					WRITE_ONCE(r->int_iv_ewma, iv);
++					r->pace_untraps++;
++				} else {
++					r->pace_probe_cool = 120;
++				}
++			}
++		}
++		WRITE_ONCE(r->int_last_iv, iv < idle ? iv : 0);
++	}
++	r->int_prev_done = done;
++	if (e) {
++		s64 half = div_u64(arch_timer_get_cntfrq(), 240), d = (s64)(done - e);
++
++		WRITE_ONCE(r->pace_e, 0);
++		r->pace_n[d < -half / 2 ? 3 : d < half / 2 ? 2 : d < half + half / 2 ? 4 : 5]++;
++	}
++	if (!start || done <= start)
++		return;
++	WRITE_ONCE(r->int_start_cnt, 0);
++	if (r->int_held || r->int_gated)
++		return;
++	if (prev && start < prev + div_u64(arch_timer_get_cntfrq(), 120))
++		return;
++	lat = done - start;
++	max = div_u64((u64)arch_timer_get_cntfrq() * DCP_M4_PACE_LEAD_MAX_US, USEC_PER_SEC);
++	if (!r->int_lat_n || lat < r->int_lat_win)
++		r->int_lat_win = lat;
++	if (lat <= max && (!READ_ONCE(r->int_lat_min) || lat < READ_ONCE(r->int_lat_min)))
++		WRITE_ONCE(r->int_lat_min, lat);
++	if (++r->int_lat_n >= DCP_M4_PACE_WINDOW) {
++		if (r->int_lat_win <= max)
++			WRITE_ONCE(r->int_lat_min, r->int_lat_win);
++		r->int_lat_n = 0;
++	}
++}
++
++static unsigned long dcp_m4_swap_pace_us(struct dcp_m4_runtime *r)
++{
++	u64 freq, half, margin, base, now, lead, k_raw, k, start, last;
++	unsigned int lead_us, min_us;
++
++	r->int_gated = false;
++	if (!READ_ONCE(swap_pace) || !dcp_refresh_is_promotion(r->timing.refresh_16_16))
++		return 0;
++	WRITE_ONCE(r->pace_e, 0);
++	r->pace_start = 0;
++	if (r->pace_probe_left)
++		return 0;
++	freq = arch_timer_get_cntfrq();
++	min_us = READ_ONCE(swap_pace_min_us);
++	if (min_us && READ_ONCE(r->int_iv_ewma) < div_u64(freq * min_us, USEC_PER_SEC)) {
++		r->pace_k3_held = 0;
++		return 0;
++	}
++	r->int_gated = true;
++	half = div_u64(freq, 240);
++	margin = half / 4;
++	base = READ_ONCE(r->int_done_cnt);
++	now = __arch_counter_get_cntpct();
++	if (!half || !base || base > now)
++		return 0;
++	lead_us = READ_ONCE(swap_pace_lead_us);
++	if (lead_us)
++		lead = div_u64(freq * lead_us, USEC_PER_SEC);
++	else
++		lead = READ_ONCE(r->int_lat_min) ?: div_u64(freq * 7, 20000);
++	k_raw = div64_u64(now + lead + margin - base + half - 1, half);
++	k = k_raw + (k_raw & 1);
++	last = READ_ONCE(r->int_last_iv);
++	if (READ_ONCE(swap_pace_ramp) && last &&
++	    k > div64_u64(last + half / 2, half) + 1) {
++		r->pace_k3_held = 0;
++		r->pace_n[1]++;
++		return 0;
++	}
++	start = base + (k - 1) * half - lead +
++		min_t(u64, div_u64(freq * READ_ONCE(swap_pace_margin_us), USEC_PER_SEC), margin);
++	if (start <= now) {
++		r->pace_k3_held = 0;
++		WRITE_ONCE(r->pace_e, base + k * half);
++		r->pace_n[1]++;
++		return 0;
++	}
++	if (READ_ONCE(swap_pace_untrap) && k == 4 && k_raw <= 3 && !r->pace_probe_cool) {
++		if (++r->pace_k3_held >= DCP_M4_PACE_UNTRAP_N) {
++			r->pace_k3_held = 0;
++			r->pace_probe_left = 2;
++			r->pace_probe_fast = 0;
++			r->int_gated = false;
++			return 0;
++		}
++	} else {
++		r->pace_k3_held = 0;
++		if (r->pace_probe_cool)
++			r->pace_probe_cool--;
++	}
++	WRITE_ONCE(r->pace_e, base + k * half);
++	r->pace_n[0]++;
++	r->pace_start = start;
++	return div64_u64((start - now) * USEC_PER_SEC, freq) + 1;
++}
++
++static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word);
++static int dcp_m4_runtime_drain(struct dcp_m4_runtime *r, unsigned int budget);
++static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
++
++static void iomfb_m4_retire_work(struct work_struct *work)
++{
++	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, retire_work);
++	struct drm_framebuffer *q[ARRAY_SIZE(dcp->retire_q)];
++	unsigned int n, i;
++
++	spin_lock_irq(&dcp->retire_lock);
++	n = dcp->retire_n;
++	memcpy(q, dcp->retire_q, n * sizeof(*q));
++	dcp->retire_n = 0;
++	spin_unlock_irq(&dcp->retire_lock);
++	for (i = 0; i < n; i++)
++		drm_framebuffer_put(q[i]);
++}
++
++static bool iomfb_m4_retire(struct iomfb_m4 *dcp, struct drm_framebuffer *fb)
++{
++	bool queued = true;
++
++	if (!fb)
++		return true;
++	spin_lock_irq(&dcp->retire_lock);
++	if (dcp->retire_n < ARRAY_SIZE(dcp->retire_q))
++		dcp->retire_q[dcp->retire_n++] = fb;
++	else
++		queued = false;
++	spin_unlock_irq(&dcp->retire_lock);
++	if (queued)
++		schedule_work(&dcp->retire_work);
++	else
++		dev_warn_ratelimited(dcp->dev, "retire queue full: a framebuffer kept until teardown\n");
++	return queued;
++}
++
++static u64 dcp_m4_int_seq(struct dcp_m4_runtime *r, ktime_t t)
++{
++	u32 rate = r->timing.refresh_16_16;
++	u64 period = rate ? div_u64((u64)NSEC_PER_SEC << 16, rate) : 0;
++	u64 n = 1;
++
++	if (period && r->seq_last_kt && ktime_after(t, r->seq_last_kt))
++		n = max_t(u64, 1, div64_u64(ktime_to_ns(ktime_sub(t, r->seq_last_kt)) +
++					      period / 2, period));
++	r->seq_last += n;
++	r->seq_last_kt = t;
++	return r->seq_last;
++}
++
++static void dcp_m4_int_flight_finish(struct dcp_m4_runtime *r)
++{
++	struct iomfb_m4 *dcp = r->dcp;
++	struct apple_crtc *crtc = READ_ONCE(dcp->owner->crtc);
++	bool shown = !r->int_shown_valid || r->int_shown;
++	struct drm_framebuffer *old = dcp->active_fb;
++	ktime_t t = r->int_done_kt ?: ktime_get();
++
++	r->int_fl.open = false;
++	cancel_delayed_work(&r->int_fl_work);
++	if (shown) {
++		if (!iomfb_m4_retire(dcp, old))
++			old = NULL;
++		if (iomfb_m4_retire(dcp, dcp->lost_fb))
++			dcp->lost_fb = NULL;
++		if (iomfb_m4_retire(dcp, dcp->extra_fb))
++			dcp->extra_fb = NULL;
++		dcp->active_unshown = false;
++	} else {
++		r->int_async_unshown++;
++		dev_info_ratelimited(dcp->dev, "swap %u: its D590 says not displayed: the frame on screen stays\n",
++				     r->int_fl.swap.id);
++		if (dcp->active_unshown)
++			iomfb_m4_retire(dcp, old);
++		else if (!dcp->lost_fb)
++			dcp->lost_fb = old;
++		else if (!dcp->extra_fb)
++			dcp->extra_fb = old;
++		else
++			dcp->uncertain_fb = old;
++		dcp->active_unshown = true;
++	}
++	dcp->active_fb = r->int_fl.fb;
++	dcp->active_frame = r->int_fl.frame;
++	r->int_fl.fb = NULL;
++	/*
++	 * Under int_async_flip, a backlight kick before D590 saw
++	 * active_frame.dva == 0 and exited without rescheduling;
++	 * re-kick once the active frame is promoted.
++	 */
++	if (dcp->active_frame.dva && dcp_backlight_pending(dcp->owner))
++		iomfb_m4_backlight_kick(dcp->owner);
++	dcp->flips++;
++	r->int_async_flips++;
++	if (crtc && !r->int_fl.flip_sent)
++		dcp_drm_crtc_vblank_at(crtc, dcp_m4_int_seq(r, t), t);
++}
++
++static int dcp_m4_int_flight_done(struct dcp_m4_runtime *r)
++{
++	int ret = dcp_m4_swap_record_done(&r->int_fl.swap, r->int_fl.swap.id);
++
++	if (!ret && dcp_m4_swap_take_completion(&r->int_fl.swap) != 1)
++		ret = -EPROTO;
++	if (ret)
++		return ret;
++	dcp_m4_int_flight_finish(r);
++	return 0;
++}
++
++static void dcp_m4_int_flight_lost(struct dcp_m4_runtime *r, int error)
++{
++	struct iomfb_m4 *dcp = r->dcp;
++	struct apple_crtc *crtc = READ_ONCE(dcp->owner->crtc);
++
++	if (!r->int_fl.open)
++		return;
++	r->int_fl.open = false;
++	r->int_async_lost++;
++	cancel_delayed_work(&r->int_fl_work);
++	if (!dcp->uncertain_fb)
++		dcp->uncertain_fb = r->int_fl.fb;
++	else if (!dcp->extra_fb)
++		dcp->extra_fb = r->int_fl.fb;
++	r->int_fl.fb = NULL;
++	dev_err(dcp->dev, "swap %u: no D590 after its A407: %d\n", r->int_fl.swap.id, error);
++	if (crtc && !r->int_fl.flip_sent)
++		dcp_drm_crtc_error(crtc, NULL, error);
++	dcp_m4_swap_fail(&r->int_fl.swap, error);
++	dcp_m4_transaction_fail(&dcp->transaction, error);
++	dcp_m4_failed(dcp, error);
++}
++
++static int dcp_m4_int_settle(struct dcp_m4_runtime *r)
++{
++	unsigned long deadline = r->deadline;
++	u64 word;
++	int ret = 0;
++
++	r->int_async_settled++;
++	r->deadline = r->int_fl.deadline;
++	while (!ret && r->int_fl.open) {
++		ret = dcp_m4_runtime_next(r, &word, true);
++		if (!ret)
++			ret = dcp_m4_runtime_callback(r, word);
++	}
++	r->deadline = deadline;
++	if (ret)
++		dcp_m4_int_flight_lost(r, ret);
++	return ret;
++}
++
++static void dcp_m4_int_fl_work(struct work_struct *work)
++{
++	struct dcp_m4_runtime *r = container_of(to_delayed_work(work), struct dcp_m4_runtime,
++						int_fl_work);
++	struct iomfb_m4 *dcp = r->dcp;
++	int ret;
++
++	mutex_lock(&dcp->lock);
++	if (r->int_fl.open && READ_ONCE(dcp->gated)) {
++		if (time_after_eq(jiffies, r->int_fl.deadline))
++			dcp_m4_int_flight_lost(r, -ETIMEDOUT);
++		else
++			queue_delayed_work(r->wq, &r->int_fl_work,
++					   max_t(long, (long)(r->int_fl.deadline - jiffies), 1));
++	} else if (r->int_fl.open) {
++		ret = READ_ONCE(dcp->error) ?: dcp_m4_runtime_drain(r, 32);
++		if (r->int_fl.open && (ret < 0 || time_after_eq(jiffies, r->int_fl.deadline)))
++			dcp_m4_int_flight_lost(r, ret < 0 ? ret : -ETIMEDOUT);
++		else if (r->int_fl.open)
++			queue_delayed_work(r->wq, &r->int_fl_work,
++					   max_t(long, (long)(r->int_fl.deadline - jiffies), 1));
++	}
++	mutex_unlock(&dcp->lock);
++}
++
+ static int dcp_m4_runtime_swap_done(void *cookie, u32 id)
+ {
+ 	struct dcp_m4_runtime *r = cookie;
+@@ -1945,6 +2355,11 @@ static int dcp_m4_runtime_swap_done(void *cookie, u32 id)
+ 	if (!r->dcp->external) {
+ 		if (dcp_m4_int_late_d590(r, id))
+ 			return 0;
++		WRITE_ONCE(r->int_done_cnt, r->word_cnt ?: __arch_counter_get_cntpct());
++		r->int_done_kt = r->word_kt ?: ktime_get();
++		dcp_m4_pace_learn(r);
++		if (r->int_fl.open && id == r->int_fl.swap.id)
++			return dcp_m4_int_flight_done(r);
+ 		ret = dcp_m4_swap_record_done(&r->swap, id);
+ 		if (!ret)
+ 			r->swap_done_ts = r->cb_ts;
+@@ -2683,6 +3098,15 @@ static int dcp_m4_runtime_call_stream(struct dcp_m4_runtime *r, unsigned int met
+ static int dcp_m4_runtime_call(void *cookie, unsigned int method, bool remote,
+ 			       const void *input, u32 input_size, void *output, u32 output_size)
+ {
++	struct dcp_m4_runtime *r = cookie;
++
++	/* No host call while an internal swap is open: its D590 first. */
++	if (!remote && r->int_fl.open) {
++		int ret = dcp_m4_int_settle(r);
++
++		if (ret)
++			return ret;
++	}
+ 	return dcp_m4_runtime_call_stream(cookie, method, 0, remote, input, input_size,
+ 					  output, output_size);
+ }
+@@ -2878,8 +3302,34 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		dcp_m4_failed(dcp, -ENOMEM);
+ 		return -ENOMEM;
+ 	}
++	/*
++	 * Settle any open internal swap before swap_pace and int_start_cnt:
++	 * otherwise settling inside A406 would feed the new swap's start time
++	 * into the old swap's D590 pace learner and read stale completion state.
++	 */
++	ret = 0;
++	if (!ext && primary && frame && r->int_fl.open)
++		ret = dcp_m4_int_settle(r);
++	if (!ret && !ext && primary && frame && !intent) {
++		unsigned long pace = dcp_m4_swap_pace_us(r);
++
++		if (pace) {
++			bool rt = READ_ONCE(swap_pace_rt) && !rt_task(current);
++			int nice = task_nice(current);
++
++			if (rt)
++				sched_set_fifo_low(current);
++			usleep_range(pace, pace + 50);
++			if (rt)
++				sched_set_normal(current, nice);
++		}
++		r->int_held = pace != 0;
++		WRITE_ONCE(r->int_start_cnt, __arch_counter_get_cntpct());
++	}
+ 	r->deadline = jiffies + msecs_to_jiffies(5000);
+-	ret = dcp_m4_runtime_call(r, 406, false, start, sizeof(start), started, sizeof(started));
++	if (!ret)
++		ret = dcp_m4_runtime_call(r, 406, false, start, sizeof(start),
++					  started, sizeof(started));
+ 	if (!ret)
+ 		ret = dcp_m4_swap_start_reply(started, sizeof(started), &id);
+ 	/*
+@@ -2962,6 +3412,44 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 		ret = dcp_m4_swap_record_reply(&r->swap, submitted, sizeof(submitted));
+ 		refused = ret && dcp_m4_swap_submit_reply(submitted, sizeof(submitted)) == -EPROTO;
+ 	}
++	/*
++	 * int_async_flip: an accepted client frame (not a blank, a probe, an
++	 * intent or an upper-only swap) does not wait for its D590 here: it
++	 * waits in r->int_fl, and its flip goes with the D590
++	 * (dcp_m4_int_flight_finish()), or early after A407 when int_early_flip
++	 * is enabled, while retiring the previous framebuffer only on D590.
++	 */
++	if (!ret && !ext && primary && frame && !upper && !intent && !r->int_probe &&
++	    r->int_async_req && !r->int_fl.open) {
++		ret = dcp_m4_swap_hand_off(&r->swap, &r->int_fl.swap);
++		if (!ret) {
++			r->deadline = 0;
++			kfree(input);
++			r->int_fl.fb = r->int_async_fb;
++			r->int_fl.frame = r->int_async_frame;
++			r->int_fl.deadline = jiffies + msecs_to_jiffies(5000);
++			r->int_fl.open = true;
++			r->int_fl.flip_sent = false;
++			r->int_async_used = true;
++			if (r->int_fl.swap.completed) {
++				r->int_fl.swap.completed = false;
++				return dcp_m4_int_flight_done(r);
++			}
++			if (READ_ONCE(int_early_flip)) {
++				struct apple_crtc *crtc = READ_ONCE(dcp->owner->crtc);
++
++				if (crtc) {
++					ktime_t t = ktime_get();
++
++					r->int_fl.flip_sent = true;
++					r->int_async_early++;
++					dcp_drm_crtc_vblank_at(crtc, dcp_m4_int_seq(r, t), t);
++				}
++			}
++			queue_delayed_work(r->wq, &r->int_fl_work, msecs_to_jiffies(5000));
++			return 0;
++		}
++	}
+ 	/*
+ 	 * A direct swap does not wait for its D590: it joins the swaps in flight
+ 	 * and is tracked there (r->swap may begin the next one) until its D590,
+@@ -3131,15 +3619,18 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
+ 	/* No direct swap going out. */
+ 	r->ext_swap_win = -1;
+ 	INIT_DELAYED_WORK(&r->ext_async_work, dcp_m4_ext_async_work);
++	INIT_DELAYED_WORK(&r->int_fl_work, dcp_m4_int_fl_work);
+ 	init_completion(&r->received);
+ 	INIT_WORK(&r->idle, dcp_m4_runtime_idle);
+ 	/*
+ 	 * An external DCP's callbacks (D572, D201, D451 among them) are
+ 	 * not handled across system sleep: its queue is frozen with the tasks,
+-	 * before the DARTs suspend and until after they resume.
++	 * before the DARTs suspend and until after they resume. On the internal
++	 * panel, run D590 completions at high priority.
+ 	 */
+ 	r->wq = alloc_ordered_workqueue("iomfb-v26-6",
+-					WQ_MEM_RECLAIM | (dcp->external ? WQ_FREEZABLE : 0));
++					WQ_MEM_RECLAIM |
++					(dcp->external ? WQ_FREEZABLE : WQ_HIGHPRI));
+ 	if (!r->wq) {
+ 		ret = -ENOMEM;
+ 		goto failed;
+@@ -3501,6 +3992,8 @@ int iomfb_m4_init(struct apple_dcp *owner)
+ 	for (i = 0; i < ARRAY_SIZE(dcp->adapt); i++)
+ 		dcp->adapt[i] = (i % 4 == 0) ? (1LL << 32) : 0;
+ 	spin_lock_init(&dcp->ext_put_lock);
++	spin_lock_init(&dcp->retire_lock);
++	INIT_WORK(&dcp->retire_work, iomfb_m4_retire_work);
+ 	INIT_LIST_HEAD(&dcp->ext_puts);
+ 	INIT_LIST_HEAD(&dcp->ext_peer_node);
+ 	INIT_WORK(&dcp->peer_stop_work, dcp_m4_peer_stop_work);
+@@ -4535,8 +5028,16 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
+ 
+ 	mutex_lock(&dcp->lock);
+ 	/* An RPC failure has already failed the session. */
+-	if (!READ_ONCE(dcp->owner->quiescing) && dcp->runtime && READ_ONCE(idle_cache_ms))
+-		dcp_m4_idle_cache_enter(dcp);
++	if (!READ_ONCE(dcp->owner->quiescing) && dcp->runtime && READ_ONCE(idle_cache_ms)) {
++		if (dcp->runtime->int_fl.open) {
++			if (!dcp->powered_off && !dcp->display_off && !dcp->gated &&
++			    !READ_ONCE(dcp->error))
++				mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache,
++						 msecs_to_jiffies(20));
++		} else {
++			dcp_m4_idle_cache_enter(dcp);
++		}
++	}
+ 	mutex_unlock(&dcp->lock);
+ }
+ 
+@@ -5319,8 +5820,9 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 			dma_addr_t dva, size_t mapped, u32 dst_y, ktime_t *presented)
+ {
+ 	struct iomfb_m4 *dcp = owner->v26_6;
+-	struct drm_framebuffer *retire = NULL, *retire_lost = NULL;
++	struct drm_framebuffer *retire = NULL, *retire_lost = NULL, *retire_extra = NULL;
+ 	enum dcp_m4_frame_format format;
++	struct dcp_m4_runtime *r;
+ 	struct dcp_m4_frame frame;
+ 	int ret;
+ 
+@@ -5369,7 +5871,20 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		goto out;
+ 	/* Keep the source before the first work descriptor can become visible. */
+ 	drm_framebuffer_get(fb);
++	r = dcp->runtime;
++	r->int_async_req = READ_ONCE(int_async_flip) && READ_ONCE(owner->crtc);
++	r->int_async_fb = fb;
++	r->int_async_frame = frame;
++	r->int_async_used = false;
+ 	ret = iomfb_m4_swap(dcp, &frame);
++	r->int_async_req = false;
++	r->int_async_fb = NULL;
++	if (r->int_async_used) {
++		if (!ret)
++			iomfb_m4_idle_cache_kick(dcp);
++		mutex_unlock(&dcp->lock);
++		return ret ?: 1;
++	}
+ 	if (ret) {
+ 		if (dcp->runtime->int_given_up == DCP_M4_XDR_KEEP_REFUSED) {
+ 			retire = fb;
+@@ -5387,7 +5902,10 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
+ 	retire = dcp->active_fb;
+ 	retire_lost = dcp->lost_fb;
++	retire_extra = dcp->extra_fb;
+ 	dcp->lost_fb = NULL;
++	dcp->extra_fb = NULL;
++	dcp->active_unshown = false;
+ 	dcp->active_fb = fb;
+ 	dcp->active_frame = frame;
+ 	dcp->flips++;
+@@ -5398,6 +5916,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 		drm_framebuffer_put(retire);
+ 	if (retire_lost)
+ 		drm_framebuffer_put(retire_lost);
++	if (retire_extra)
++		drm_framebuffer_put(retire_extra);
+ 	return ret;
+ }
+ 
+@@ -5410,7 +5930,7 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ int iomfb_m4_blank(struct apple_dcp *owner)
+ {
+ 	struct iomfb_m4 *dcp = owner->v26_6;
+-	struct drm_framebuffer *retire = NULL;
++	struct drm_framebuffer *retire = NULL, *retire_extra = NULL;
+ 	int ret;
+ 
+ 	if (!dcp || !dcp->runtime)
+@@ -5418,7 +5938,8 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 	mutex_lock(&dcp->lock);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	/* Already blanked and powered down: nothing to swap or power down */
+-	if (!ret && dcp->display_off && !dcp->active_frame.dva) {
++	if (!ret && dcp->display_off && !dcp->active_frame.dva &&
++	    !dcp->runtime->int_fl.open) {
+ 		mutex_unlock(&dcp->lock);
+ 		return 0;
+ 	}
+@@ -5428,7 +5949,10 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 		dcp_m4_failed(dcp, ret);
+ 	} else {
+ 		retire = dcp->active_fb;
++		retire_extra = dcp->extra_fb;
+ 		dcp->active_fb = NULL;
++		dcp->extra_fb = NULL;
++		dcp->active_unshown = false;
+ 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+ 		cancel_delayed_work(&dcp->backlight_work);
+ 		dcp->blanks++;
+@@ -5456,6 +5980,8 @@ int iomfb_m4_blank(struct apple_dcp *owner)
+ 	mutex_unlock(&dcp->lock);
+ 	if (retire)
+ 		drm_framebuffer_put(retire);
++	if (retire_extra)
++		drm_framebuffer_put(retire_extra);
+ 	return ret;
+ }
+ 
+@@ -8377,7 +8903,7 @@ bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
+ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ {
+ 	struct iomfb_m4 *dcp = owner->v26_6;
+-	struct drm_framebuffer *retire = NULL;
++	struct drm_framebuffer *retire = NULL, *retire_extra = NULL;
+ 	unsigned long end = jiffies + msecs_to_jiffies(DCP_M4_SHUTDOWN_MS);
+ 	ktime_t start = ktime_get();
+ 	const char *step = "lock";
+@@ -8401,7 +8927,7 @@ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ 	ret = dcp_m4_runtime_live(r);
+ 	/* Powered down already, or blanked and off: nothing to do. */
+ 	if (!ret && (dcp->gated || dcp->powered_off ||
+-		     (dcp->display_off && !dcp->active_frame.dva)))
++		     (dcp->display_off && !dcp->active_frame.dva && !r->int_fl.open)))
+ 		goto unlock;
+ 	/* A call of our own still open: a new one would nest in it. */
+ 	if (!ret && r->deadline)
+@@ -8412,7 +8938,10 @@ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ 	}
+ 	if (!ret) {
+ 		retire = dcp->active_fb;
++		retire_extra = dcp->extra_fb;
+ 		dcp->active_fb = NULL;
++		dcp->extra_fb = NULL;
++		dcp->active_unshown = false;
+ 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+ 	}
+ 	if (!ret && !dcp->display_off) {
+@@ -8428,6 +8957,8 @@ int iomfb_m4_shutdown_off(struct apple_dcp *owner)
+ 	mutex_unlock(&dcp->lock);
+ 	if (retire)
+ 		drm_framebuffer_put(retire);
++	if (retire_extra)
++		drm_framebuffer_put(retire_extra);
+ out:
+ 	if (ret)
+ 		dev_warn(dcp->dev, "shutdown display off: %s failed (%d) after %lld us; going on\n",
+@@ -8516,7 +9047,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
+ 	cancel_delayed_work_sync(&dcp->gate_work);
+ 	mutex_lock(&dcp->lock);
+ 	/* Also the startup surface, shown before the first frame */
+-	if (dcp->active_fb || dcp->active_frame.dva) {
++	if (dcp->active_fb || dcp->active_frame.dva || dcp->runtime->int_fl.open) {
+ 		dev_warn(dcp->dev, "panel still scanning out: refusing system sleep\n");
+ 		ret = -EBUSY;
+ 	} else if (dcp->display_off) {
+@@ -8703,8 +9234,14 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
+ 	disable_delayed_work_sync(&dcp->backlight_work);
+ 	cancel_delayed_work_sync(&dcp->xdr_wind_work);
+ 	cancel_work_sync(&dcp->adapt_work);
+-	if (dcp->runtime)
++	if (dcp->runtime) {
++		mutex_lock(&dcp->lock);
++		dcp_m4_int_flight_lost(dcp->runtime, -ENODEV);
++		mutex_unlock(&dcp->lock);
++		cancel_delayed_work_sync(&dcp->runtime->int_fl_work);
+ 		flush_workqueue(dcp->runtime->wq);
++	}
++	cancel_work_sync(&dcp->retire_work);
+ 	/* After the flush, as drained callbacks can queue it. */
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
+ 	cancel_delayed_work_sync(&dcp->blm_work);
+-- 
+2.55.0
+

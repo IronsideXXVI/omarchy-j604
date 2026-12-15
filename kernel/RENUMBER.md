@@ -1449,3 +1449,7 @@ The base remains da8e1acf3656. Published 0001–1006 are unchanged. 1007 makes t
 # Kernel patch numbers: 1.1653 to 1.1661
 
 The base remains da8e1acf3656. Published 0001–1008 are unchanged. 1009 lets the PMP thermal driver hold a cool die reading through a long dark spell, scaled by the rise to the passive trip at 8 C/s and never over 10 s, and past 2 s only while the GPU rail reads idle (under 50 mW); the module parameter dark_hold_scaled (default on) turns it off, and dark_held_count and dark_gated_count count the held and the gated samples. The kernel config is unchanged. Versions 1.1654 to 1.1660 were not released or published.
+
+# Kernel patch numbers: 1.1717 to 1.1735 (aurora11 rebase)
+
+Kernel `7.3.0.aurora11-1.1735` (`ac5350fa0a86`, tree `d5881981b5ff`) rebases the J604 series from `aurora-silicon/linux` `da8e1acf3656` (`7.3.0.aurora1`, 1,158 patches) onto `aurora-silicon/linux` `main` `c81f3f227cbe` (`Merge pull request #5613 from sithglan/feat/t8142-j813-hwmon-rails`), using the `omacom/omarchy-pkgs` `1c1143f503d0` (`7.3.0.aurora11`) recipe. After 40+ J604 PRs merged upstream into `aurora-silicon/linux`, the carried series drops from 1,158 patches to 81 linear patches (`0001`–`0081`), listed in `series`. `recipe/config` is synced to the resolved `7.3.0-11-1.1735-ARCH` kernel config (matching live `/proc/config.gz`), and every required config, DTB, and module-parameter carry is tracked in `../CARRIES.toml` and verified by `../tools/check-carries.py`. See `../STATUS.md` for the `1.1732`–`1.1735` release notes.

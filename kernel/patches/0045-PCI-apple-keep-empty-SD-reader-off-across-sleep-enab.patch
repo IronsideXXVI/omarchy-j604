@@ -1,0 +1,376 @@
+From fdbd6c4b0df02b3c3bca09277c8e364a8923aa3d Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 04:28:27 -0600
+Subject: [PATCH] PCI: apple: keep empty SD reader off across sleep, enable
+ J604 radio L1SS, and accept unsteered MSI affinity
+
+Restore three J604 PCIe carries adapted cleanly to T8132 multi-port S2R:
+- Keep an already-empty SD card reader powered down across system suspend (saving port/root-port/DART state before power-down and restoring clocks/routes/DART/config on subsequent card insertion if APCIe lost power during sleep).
+- Enable L1.1/L1.2 substates on the J604 radio link while running (pcie_apple.radio_l1ss=Y), disabling them across system sleep via PM notifier.
+- Accept MSI affinity requests with IRQ_SET_MASK_OK_DONE when the parent AIC has no irq_set_affinity callback.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pci/controller/pcie-apple.c | 221 ++++++++++++++++++++++++----
+ 1 file changed, 194 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 6a2fd2ff2da8..4219047a81c6 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -80,6 +80,11 @@ static bool s2idle_keep_link = true;
+ module_param(s2idle_keep_link, bool, 0644);
+ MODULE_PARM_DESC(s2idle_keep_link, "Keep tunneled links up through suspend-to-idle");
+ 
++static bool radio_l1ss = true;
++module_param(radio_l1ss, bool, 0444);
++MODULE_PARM_DESC(radio_l1ss,
++		 "J604: allow the L1.1 and L1.2 substates on the radio's link while the system runs, as the ADT has macOS run them (default on)");
++
+ /* The card reader ports whose slot can power them down (apple_pcie_sd_init()). */
+ static LIST_HEAD(apple_pcie_sd_ports);
+ static DEFINE_MUTEX(apple_pcie_sd_lock);
+@@ -864,10 +869,17 @@ struct apple_pcie_port {
+ 	struct delayed_work	sd_work;
+ 	struct list_head	sd_entry;
+ 	bool			sd_off;		/* powered down for an empty slot */
++	bool			sd_lost_power;	/* APCIe lost power while sd_off */
+ 	struct pci_dev		*sd_rp_held;	/* its root port, kept active while it is down */
++	struct pci_saved_state	*sd_rp_state;	/* root port config saved before sd_off */
+ 	struct device		*sd_dart;	/* its DART, kept active while it is down */
+ };
+ 
++static void apple_pcie_t8132_save_port(struct apple_pcie_port *port);
++static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port);
++static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port);
++static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port);
++
+ static bool apple_radio_writer_closed(struct apple_pcie *pcie);
+ static bool apple_radio_config_allowed(struct apple_pcie *pcie);
+ static void __noreturn apple_radio_terminal(void);
+@@ -1014,12 +1026,27 @@ static int apple_msi_set_wake(struct irq_data *data, unsigned int on)
+ 	return irq_chip_set_wake_parent(data, on);
+ }
+ 
++/*
++ * An AIC that can't be steered (AICv2 without SIQ routing) has no affinity callback: each MSI
++ * goes to whichever CPU takes interrupts. Say so instead of -ENOSYS, which the CPU offlining
++ * of every system sleep printed once per MSI. Nothing is written, the message stays as it is.
++ */
++static int apple_msi_set_affinity(struct irq_data *d, const struct cpumask *mask, bool force)
++{
++	struct irq_data *parent = d->parent_data;
++
++	if (parent && parent->chip->irq_set_affinity)
++		return parent->chip->irq_set_affinity(parent, mask, force);
++	irq_data_update_effective_affinity(d, cpu_possible_mask);
++	return IRQ_SET_MASK_OK_DONE;
++}
++
+ static struct irq_chip apple_msi_bottom_chip = {
+ 	.name			= "MSI",
+ 	.irq_mask		= irq_chip_mask_parent,
+ 	.irq_unmask		= irq_chip_unmask_parent,
+ 	.irq_eoi		= irq_chip_eoi_parent,
+-	.irq_set_affinity	= irq_chip_set_affinity_parent,
++	.irq_set_affinity	= apple_msi_set_affinity,
+ 	.irq_set_type		= irq_chip_set_type_parent,
+ 	.irq_set_wake		= apple_msi_set_wake,
+ 	.irq_compose_msi_msg	= apple_msi_compose_msg,
+@@ -3657,7 +3684,7 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
+ 		}
+ 		port->sd_rp_held = pci_dev_get(rp);
+ 	}
+-	/* The port's reset takes the root port's config too: kept for the power-up. */
++	/* The port's reset takes the root port's config too: kept across sleeps for power-up. */
+ 	ret = pci_save_state(port->sd_rp_held);
+ 	if (ret) {
+ 		apple_pcie_sd_release_rp(port);
+@@ -3668,6 +3695,8 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
+ 			 port->np, ret);
+ 		return;
+ 	}
++	kfree(port->sd_rp_state);
++	port->sd_rp_state = pci_store_saved_state(port->sd_rp_held);
+ 	ret = apple_pcie_sd_hold_dart(pcie, port, rp);
+ 	if (ret) {
+ 		/* No power-down without the DART held: the next card event tries again. */
+@@ -3681,9 +3710,20 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
+ 	if (rp->subordinate)
+ 		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
+ 			pci_stop_and_remove_bus_device(dev);
++	/*
++	 * Save and gate the port's DART while PERST is still deasserted so neither
++	 * runtime PM nor system suspend reads its registers while the port is down.
++	 */
++	if (port->sd_dart) {
++		apple_dart_state_save(port->sd_dart);
++		apple_dart_quiesce_commands(port->sd_dart);
++	}
+ 
+ 	mutex_lock(&pcie->lock);
++	if (pcie->t8132_sleep)
++		apple_pcie_t8132_save_port(port);
+ 	apple_pcie_sd_port_off(pcie, port);
++	port->sd_lost_power = false;
+ 	mutex_unlock(&pcie->lock);
+ 
+ 	pci_dev_put(rp);
+@@ -3697,6 +3737,8 @@ static void apple_pcie_sd_release_rp(struct apple_pcie_port *port)
+ 	struct pci_dev *rp = port->sd_rp_held;
+ 	struct device *dart = port->sd_dart;
+ 
++	kfree(port->sd_rp_state);
++	port->sd_rp_state = NULL;
+ 	/* After the rescan: the reader's own streams hold the DART again. */
+ 	port->sd_dart = NULL;
+ 	if (dart) {
+@@ -3719,6 +3761,13 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 	u32 stat;
+ 
+ 	mutex_lock(&pcie->lock);
++	if (port->sd_lost_power && pcie->t8132_sleep) {
++		ret = apple_pcie_t8132_port_clock(port);
++		if (ret)
++			goto off;
++		apple_pcie_t8132_port_limits(port);
++		apple_pcie_t8132_port_routes(port);
++	}
+ 	if (port->pwren_gpio) {
+ 		ret = gpiod_set_value_cansleep(port->pwren_gpio, 1);
+ 		if (ret)
+@@ -3743,6 +3792,10 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+ 	WRITE_ONCE(port->link_failed, false);
+ 	port->sd_off = false;
++	port->sd_lost_power = false;
++	apple_pcie_port_enable_irq(port);
++	if (pcie->t8132_sleep)
++		apple_sleep_apcie_port_up(port->idx);
+ 	rp = bridge->bus ? pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0)) : NULL;
+ 	if (rp)
+ 		pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &lnksta);
+@@ -3762,6 +3815,15 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 		return ret;
+ 	}
+ 
++	if (port->sd_dart) {
++		int dart_err = apple_dart_host_resume(port->sd_dart);
++
++		if (dart_err == -EINVAL) {
++			apple_dart_resume_commands(port->sd_dart);
++			apple_dart_state_restore(port->sd_dart);
++		}
++	}
++
+ 	pci_lock_rescan_remove();
+ 	/*
+ 	 * The root port comes back at its reset values: bus numbers 0, no window, memory
+@@ -3769,8 +3831,11 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 	 * has enabled, so every read of the reader's BAR came back all ones. As the radio's
+ 	 * Neo path does before its link, the state saved at the power-down goes back first.
+ 	 */
+-	if (port->sd_rp_held)
++	if (port->sd_rp_held) {
++		if (port->sd_rp_state)
++			pci_load_and_free_saved_state(port->sd_rp_held, &port->sd_rp_state);
+ 		pci_restore_state(port->sd_rp_held);
++	}
+ 	if (bridge->bus)
+ 		pci_rescan_bus(bridge->bus);
+ 	pci_unlock_rescan_remove();
+@@ -3833,7 +3898,7 @@ static int apple_pcie_sd_pm_notify(struct notifier_block *nb, unsigned long acti
+ 				port->sd_asleep = true;
+ 			}
+ 			cancel_delayed_work_sync(&port->sd_work);
+-			if (port->sd_off) {
++			if (action == PM_HIBERNATION_PREPARE && port->sd_off) {
+ 				ret = apple_pcie_sd_power_up(port->pcie, port);
+ 				if (ret)
+ 					break;
+@@ -6684,36 +6749,42 @@ static void __iomem *apple_pcie_t8132_dbi(struct apple_pcie_port *port)
+ 	return port->pcie->cfg->win + PCIE_ECAM_OFFSET(0, PCI_DEVFN(port->idx, 0), 0);
+ }
+ 
++static void apple_pcie_t8132_save_port(struct apple_pcie_port *port)
++{
++	struct apple_pcie *pcie = port->pcie;
++	void __iomem *dbi = apple_pcie_t8132_dbi(port);
++	int i;
++
++	apple_pcie_port_disable_irq(port);
++	port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
++	port->saved_appclk = apple_pcie_port_readl(port, PORT_APPCLK);
++	port->saved_msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
++	port->saved_msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
++	port->saved_msiaddr = apple_pcie_port_readl(port, pcie->hw->port_msiaddr);
++	port->saved_msiaddr_hi = apple_pcie_port_readl(port, pcie->hw->port_msiaddr_hi);
++	for (i = 0; i < port->sid_map_sz; i++)
++		port->saved_rid2sid[i] =
++			apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
++	for (i = 0; i < pcie->nvecs; i++)
++		port->saved_msimap[i] =
++			apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
++	/* The loader's limits for the link */
++	port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
++					  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
++	port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
++					   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
++	port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
++}
++
+ static int apple_pcie_t8132_suspend_noirq(struct apple_pcie *pcie)
+ {
+ 	struct apple_pcie_port *port;
+-	int i;
+ 
+ 	list_for_each_entry(port, &pcie->ports, entry) {
+-		void __iomem *dbi = apple_pcie_t8132_dbi(port);
+-
+-		/* Lost in an earlier sleep, its registers with it: what was saved then stays. */
++		/* Lost in an earlier sleep, or powered down for an empty SD slot: kept as saved. */
+ 		if (READ_ONCE(port->link_failed))
+ 			continue;
+-		apple_pcie_port_disable_irq(port);
+-		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+-		port->saved_appclk = apple_pcie_port_readl(port, PORT_APPCLK);
+-		port->saved_msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
+-		port->saved_msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
+-		port->saved_msiaddr = apple_pcie_port_readl(port, pcie->hw->port_msiaddr);
+-		port->saved_msiaddr_hi = apple_pcie_port_readl(port, pcie->hw->port_msiaddr_hi);
+-		for (i = 0; i < port->sid_map_sz; i++)
+-			port->saved_rid2sid[i] =
+-				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
+-		for (i = 0; i < pcie->nvecs; i++)
+-			port->saved_msimap[i] =
+-				apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
+-		/* The loader's limits for the link */
+-		port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
+-						  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
+-		port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
+-						   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
+-		port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
++		apple_pcie_t8132_save_port(port);
+ 	}
+ 
+ 	pcie->t8132_sleep_down = true;
+@@ -6904,6 +6975,11 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
+ 	}
+ 
+ 	list_for_each_entry(port, &pcie->ports, entry) {
++		if (port->sd_off) {
++			if (pm_resume_via_firmware() || s2idle_lowered)
++				port->sd_lost_power = true;
++			continue;
++		}
+ 		if (READ_ONCE(port->link_failed))
+ 			continue;
+ 		/* A refused sleep (or s2idle that kept APCIe up) took nothing. */
+@@ -7805,6 +7881,95 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
+ 	return ret;
+ }
+ 
++/*
++ * The J604 ADT's /arm-io/apcie/pci-bridge0 has pci-l1pm-control 0x4055190f: as an
++ * L1 PM Substates Control 1 word, all four enables (ASPM and PCI-PM L1.1 and L1.2),
++ * so macOS runs the radio's link (root port 0) with them. Both ends advertise them,
++ * CLKREQ# is muxed and LTR is on, but the ASPM core leaves L1 substates out of a
++ * devicetree platform's default. Allow them on that one link while the system runs;
++ * take them off before any device suspends and restore them after resume so system
++ * sleep sees the same link state as without L1SS.
++ */
++#define APPLE_PCIE_RADIO_ASPM_RUN	PCIE_LINK_STATE_ASPM_ALL
++#define APPLE_PCIE_RADIO_ASPM_SLEEP	(PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1)
++
++static struct pci_host_bridge *apple_pcie_radio_bridge;
++
++static struct pci_dev *apple_pcie_radio_get(void)
++{
++	struct pci_host_bridge *bridge = READ_ONCE(apple_pcie_radio_bridge);
++	struct pci_dev *root, *ep = NULL;
++
++	if (!bridge)
++		return NULL;
++	root = pci_get_slot(bridge->bus, PCI_DEVFN(0, 0));
++	if (root && root->subordinate)
++		ep = pci_get_slot(root->subordinate, PCI_DEVFN(0, 0));
++	pci_dev_put(root);
++	return ep;
++}
++
++static void apple_pcie_radio_l1ss_set(bool run)
++{
++	struct pci_dev *ep = apple_pcie_radio_get();
++	int ret;
++
++	if (!ep)
++		return;
++	/* A radio that did not come back from a sleep keeps the sleep setting. */
++	if (!run || (ep->current_state == PCI_D0 && !pci_dev_is_disconnected(ep))) {
++		ret = pci_enable_link_state(ep, run ? APPLE_PCIE_RADIO_ASPM_RUN :
++						      APPLE_PCIE_RADIO_ASPM_SLEEP);
++		pci_dbg(ep, "radio link: L1 substates %s: %d\n", run ? "allowed" : "off for the sleep",
++			ret);
++	}
++	pci_dev_put(ep);
++}
++
++static int apple_pcie_radio_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		apple_pcie_radio_l1ss_set(false);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		apple_pcie_radio_l1ss_set(true);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block apple_pcie_radio_pm_nb = {
++	.notifier_call = apple_pcie_radio_pm_notify,
++};
++
++static void apple_pcie_radio_l1ss(struct pci_host_bridge *bridge)
++{
++	struct pci_dev *ep;
++
++	/* One radio link per Mac: the built-in host's port 0. */
++	if (cmpxchg(&apple_pcie_radio_bridge, NULL, bridge))
++		return;
++	ep = apple_pcie_radio_get();
++	if (!ep) {
++		WRITE_ONCE(apple_pcie_radio_bridge, NULL);
++		return;
++	}
++	if (register_pm_notifier(&apple_pcie_radio_pm_nb)) {
++		pci_warn(ep, "radio link: no sleep notifier, L1 substates left off\n");
++		WRITE_ONCE(apple_pcie_radio_bridge, NULL);
++		pci_dev_put(ep);
++		return;
++	}
++	pci_info(ep, "radio link: L1 substates allowed while running, as the ADT has them: %d\n",
++		 pci_enable_link_state(ep, APPLE_PCIE_RADIO_ASPM_RUN));
++	pci_dev_put(ep);
++}
++
+ static int apple_pcie_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -8066,6 +8231,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
+ 
+ 	if (pcie->hw->tunneled)
+ 		pci_walk_bus(bridge->bus, apple_pcie_tunnel_keep_d0, NULL);
++	else if (READ_ONCE(radio_l1ss) && of_machine_is_compatible("apple,j604"))
++		apple_pcie_radio_l1ss(bridge);
+ 	if (pcie->hw->adopt_link)
+ 		apple_pcie_t6050_sleep_probe(pdev, pcie);
+ 	apple_pcie_t8132_sleep_probe(pdev, pcie);
+-- 
+2.55.0
+

@@ -1,0 +1,408 @@
+From 34fa676cd9c9f96dfa604d9923b3feb6a2d614f4 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 10:43:25 -0600
+Subject: [PATCH] drm/asahi: g16: drain GPU and publish S1 idle floor at s2idle
+ (g16_s2idle)
+
+Add suspend-to-idle GPU drain and idle-floor parking controlled by the
+runtime 0644 module parameter g16_s2idle (default 1).
+
+When !pm_suspend_via_firmware() and g16_s2idle is enabled:
+- .prepare waits up to 500 ms for published work to retire (never refusing
+  suspend), pauses/drains the CPU feed floor, cancels pending resnap/poll
+  timers, flushes the RT poller, releases the CLPC/PMP memory floor, and
+  publishes the S1 idle performance floor (the lowest valid firmware
+  selector, bounded by cooling and user ceilings) while keeping it pinned
+  against stray idle polls until resume;
+- .complete clears s2idle_active, resumes the CPU feed detector, and queues
+  a poll so normal utilization governance resumes with the first work;
+- aurora-g16/stats exposes an s2idle: telemetry line.
+
+Deep sleep (pm_suspend_via_firmware() == true) and sleep_suspend_noirq's
+genpd hold are unchanged.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/asahi/g16/glue.c              |  10 ++
+ drivers/gpu/drm/asahi/g16/glue.h              |   1 +
+ drivers/gpu/drm/asahi/g16/mod.rs              |   3 +
+ drivers/gpu/drm/asahi/g16/params.rs           |   9 ++
+ drivers/gpu/drm/asahi/g16/poll.rs             |   9 ++
+ drivers/gpu/drm/asahi/g16/power.rs            |  33 ++++-
+ drivers/gpu/drm/asahi/g16/sleep.rs            | 126 ++++++++++++++++--
+ .../gpu/asahi-m4/test-thermal-policy.py       |   4 +-
+ 8 files changed, 183 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g16/glue.c b/drivers/gpu/drm/asahi/g16/glue.c
+index a54bbcd99164..8fce7f377144 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.c
++++ b/drivers/gpu/drm/asahi/g16/glue.c
+@@ -887,6 +887,16 @@ bool asahi_g16_rt_poll_enabled(void)
+ 	return READ_ONCE(g16_rt_poll) != 0;
+ }
+ 
++static unsigned int g16_s2idle = 1;
++module_param(g16_s2idle, uint, 0644);
++MODULE_PARM_DESC(g16_s2idle,
++		 "G16: at suspend-to-idle, drain the GPU (never refusing sleep), drop CLPC/feed floors and publish the S1 idle floor; poll at resume (default 1; 0: off; runtime 0644)");
++
++bool asahi_g16_s2idle_enabled(void)
++{
++	return READ_ONCE(g16_s2idle) != 0;
++}
++
+ /*
+  * Dedicated SCHED_FIFO (low) completion/event poller affined to the P-cluster
+  * CPUs. Woken directly from the RTKit mailbox interrupt, resnap hrtimer, or
+diff --git a/drivers/gpu/drm/asahi/g16/glue.h b/drivers/gpu/drm/asahi/g16/glue.h
+index 75a7989c90be..ebf026d17661 100644
+--- a/drivers/gpu/drm/asahi/g16/glue.h
++++ b/drivers/gpu/drm/asahi/g16/glue.h
+@@ -9,6 +9,7 @@ struct device;
+ u32 asahi_g16_timebase_hz(void);
+ u32 asahi_g16_submit_boost(void);
+ bool asahi_g16_rt_poll_enabled(void);
++bool asahi_g16_s2idle_enabled(void);
+ struct asahi_g16_rt *asahi_g16_rt_start(void (*fn)(void *cookie), void *cookie);
+ bool asahi_g16_rt_kick(struct asahi_g16_rt *rt);
+ void asahi_g16_rt_flush(struct asahi_g16_rt *rt);
+diff --git a/drivers/gpu/drm/asahi/g16/mod.rs b/drivers/gpu/drm/asahi/g16/mod.rs
+index 5ca6c88f322f..a767949a5669 100644
+--- a/drivers/gpu/drm/asahi/g16/mod.rs
++++ b/drivers/gpu/drm/asahi/g16/mod.rs
+@@ -303,6 +303,8 @@ pub(crate) struct Shared {
+     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
+     /// registers and nothing is published.
+     pub(crate) sleeping: AtomicBool,
++    /// From a suspend-to-idle `.prepare` until its `.complete`.
++    pub(crate) s2idle_active: AtomicBool,
+     /// Kept stopped after a real dark wake while the system suspends again.
+     sleep_dark_held: AtomicBool,
+     /// Firmware recovery is active under `Shared::state` (may sleep up to 1000 ms).
+@@ -839,6 +841,7 @@ pub(crate) fn new(
+                 rtkit_buffer: AtomicU64::new(0),
+                 orphaned: AtomicBool::new(false),
+                 sleeping: AtomicBool::new(false),
++                s2idle_active: AtomicBool::new(false),
+                 sleep_dark_held: AtomicBool::new(false),
+                 recovering: AtomicBool::new(false),
+                 base_compute_quarantined: AtomicBool::new(false),
+diff --git a/drivers/gpu/drm/asahi/g16/params.rs b/drivers/gpu/drm/asahi/g16/params.rs
+index 3bea5767d303..b23508216e47 100644
+--- a/drivers/gpu/drm/asahi/g16/params.rs
++++ b/drivers/gpu/drm/asahi/g16/params.rs
+@@ -86,6 +86,7 @@ pub(crate) fn recovery() -> bool {
+ extern "C" {
+     fn asahi_g16_submit_boost() -> u32;
+     fn asahi_g16_rt_poll_enabled() -> bool;
++    fn asahi_g16_s2idle_enabled() -> bool;
+ }
+ 
+ /// Runtime `g16_submit_boost` (0644, default 3): bit 0 enables the high-priority
+@@ -102,6 +103,14 @@ pub(crate) fn rt_poll() -> bool {
+     unsafe { asahi_g16_rt_poll_enabled() }
+ }
+ 
++/// Runtime `g16_s2idle` (0644, default 1): drain the GPU, release CLPC/feed floors, and
++/// publish the S1 idle performance floor at suspend-to-idle `.prepare` (and poll at
++/// `.complete`).
++pub(crate) fn s2idle() -> bool {
++    // SAFETY: Atomic read of the module parameter defined in g16/glue.c.
++    unsafe { asahi_g16_s2idle_enabled() }
++}
++
+ /// Fills the generation part of GET_PARAMS group 0.
+ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
+     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
+diff --git a/drivers/gpu/drm/asahi/g16/poll.rs b/drivers/gpu/drm/asahi/g16/poll.rs
+index cb4e0e40ffeb..4b4e0fcd07fe 100644
+--- a/drivers/gpu/drm/asahi/g16/poll.rs
++++ b/drivers/gpu/drm/asahi/g16/poll.rs
+@@ -2636,6 +2636,15 @@ fn write(&self, vms: &super::vm::Registry, f: &mut fmt::Formatter<'_>) -> fmt::R
+             self.stats_seen_tags,
+             self.stats_util_delta_ticks.unwrap_or(0)
+         )?;
++        writeln!(
++            f,
++            "s2idle: enabled {} entries {} busy {} last_drain_us {} floor S{}",
++            u8::from(params::s2idle()),
++            super::sleep::S2IDLE_STATS[0].load(Ordering::Relaxed),
++            super::sleep::S2IDLE_STATS[1].load(Ordering::Relaxed),
++            super::sleep::S2IDLE_STATS[2].load(Ordering::Relaxed),
++            super::sleep::S2IDLE_STATS[3].load(Ordering::Relaxed)
++        )?;
+         let p = &self.prof;
+         writeln!(
+             f,
+diff --git a/drivers/gpu/drm/asahi/g16/power.rs b/drivers/gpu/drm/asahi/g16/power.rs
+index 71a37cfad25c..7edcd21de771 100644
+--- a/drivers/gpu/drm/asahi/g16/power.rs
++++ b/drivers/gpu/drm/asahi/g16/power.rs
+@@ -18,7 +18,7 @@
+ 
+ pub(crate) mod policy;
+ 
+-use core::{ffi::c_void, ptr::NonNull};
++use core::{ffi::c_void, ptr::NonNull, sync::atomic::Ordering};
+ use kernel::{device, prelude::*, sync::aref::ARef};
+ 
+ use super::fw::initdata;
+@@ -537,10 +537,15 @@ pub(crate) fn service_power(&mut self) -> Result {
+             self.power.apply_clpc_busy(action);
+         }
+         let (limit, decision) = self.power.ceiling(now, idle);
+-        let target = self
++        let governed = self
+             .power
+             .utilization
+             .govern(now, limit, !self.engine.flights.is_empty());
++        let target = if idle && self.session.shared.s2idle_active.load(Ordering::Acquire) {
++            1u32.min(limit).max(1)
++        } else {
++            governed
++        };
+         let load_pct = self.power.utilization.current_load_pct(now, !idle);
+         if decision {
+             // Each decision goes to the debug log: under sustained heat the governor, budget and
+@@ -600,4 +605,28 @@ pub(crate) fn service_power(&mut self) -> Result {
+             .update_load(self.power.effective, load_pct, !idle);
+         Ok(())
+     }
++
++    /// For a suspend-to-idle: drops the CLPC/PMP memory floor and publishes the S1 idle
++    /// performance floor (lowest valid firmware selector, bounded by cooling and user
++    /// ceilings) now, since the governor's windows do not run while the tick is frozen and
++    /// the firmware runs at the published state, busy or not. Returns `(before, published)`.
++    pub(crate) fn publish_idle_floor(&mut self) -> Result<(u32, u32)> {
++        if let Some(error) = self.recovery.failed() {
++            return Err(error);
++        }
++        self.power.release_clpc_now();
++        let (limit, _) = self.power.ceiling(now_ns(), true);
++        let target = 1u32.min(limit).max(1);
++        let before = self.power.effective;
++        if target != before {
++            let globals = self.init.globals.as_ref().ok_or(ENODEV)?;
++            for offset in self.init.layout.pstate_selectors {
++                globals.w32(offset, target * 100)?;
++            }
++            wmb();
++            self.power.effective = target;
++            self.power.updates += 1;
++        }
++        Ok((before, target))
++    }
+ }
+diff --git a/drivers/gpu/drm/asahi/g16/sleep.rs b/drivers/gpu/drm/asahi/g16/sleep.rs
+index d4f43bee6bc1..b2474ad2f449 100644
+--- a/drivers/gpu/drm/asahi/g16/sleep.rs
++++ b/drivers/gpu/drm/asahi/g16/sleep.rs
+@@ -19,7 +19,7 @@
+ //! acknowledge. The quiet commit idles firmware. A canceled registration discards the snapshot
+ //! and reasserts the running request. A real wake restores SRAM before RUN.
+ 
+-use core::sync::atomic::Ordering;
++use core::sync::atomic::{AtomicU64, Ordering};
+ 
+ use kernel::{
+     bindings,
+@@ -30,6 +30,7 @@
+ };
+ 
+ use super::hw::{SleepSram, SleepStop};
++use super::params;
+ use super::recovery::now_ns;
+ use super::regs::{self, ASC_RUN};
+ use super::{Firmware, Gpu, Shared};
+@@ -37,8 +38,19 @@
+ 
+ /// Time work in flight gets to finish before the sleep is refused.
+ const DRAIN_NS: u64 = 3_000_000_000;
++/// Time work in flight gets to retire at a suspend-to-idle; the sleep goes on either way.
++const S2IDLE_DRAIN_NS: u64 = 500_000_000;
+ const DRAIN_TICK_MS: i64 = 2;
+ 
++/// Suspend-to-idle counters for `aurora-g16/stats` (`s2idle:`): entries, entries that found
++/// work still in flight after [`S2IDLE_DRAIN_NS`], last drain in us, last floor published.
++pub(crate) static S2IDLE_STATS: [AtomicU64; 4] = [
++    AtomicU64::new(0),
++    AtomicU64::new(0),
++    AtomicU64::new(0),
++    AtomicU64::new(0),
++];
++
+ extern "C" {
+     fn asahi_g16_tvm_enable(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+     fn asahi_g16_commit_prepare_ex(
+@@ -183,12 +195,10 @@ fn raise_domain(&self) -> Result {
+         })
+     }
+ 
+-    /// With the sleeping flag set, joins whatever may be reading the firmware's registers.
+-    fn join_workers(self: &Arc<Self>) {
+-        // Dropping the handle cancels an expiry that's still pending.
+-        self.cancel_resnap();
++    /// Cancels any pending backup delayed poll work and reclaims its owned `Arc` reference.
++    fn cancel_poll_work(self: &Arc<Self>) {
+         // SAFETY: An initialized, pinned delayed work of this Shared. A pending callback owned
+-        // one Arc that it can no longer reclaim. Later enqueues run into the sleeping check.
++        // one Arc that it can no longer reclaim.
+         let cancelled = unsafe {
+             let work = Work::raw_get(DelayedWork::raw_as_work(&self.poll));
+             let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+@@ -198,6 +208,20 @@ fn join_workers(self: &Arc<Self>) {
+             // SAFETY: See above.
+             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+         }
++    }
++
++    /// Pauses the CPU feed-boost detector, drains its worker, and drops any active cpufreq floor.
++    fn pause_feed(&self) {
++        self.feed.pause();
++        self.feed_wq.drain();
++        self.feed.release_floor();
++    }
++
++    /// With the sleeping flag set, joins whatever may be reading the firmware's registers.
++    fn join_workers(self: &Arc<Self>) {
++        // Dropping the handle cancels an expiry that's still pending.
++        self.cancel_resnap();
++        self.cancel_poll_work();
+         // SAFETY: Same contract for the idle UMA shrink delayed work of this Shared.
+         let shrink_cancelled = unsafe {
+             let work = Work::raw_get(DelayedWork::raw_as_work(&self.uma_shrink));
+@@ -223,9 +247,7 @@ fn join_workers(self: &Arc<Self>) {
+         }
+         self.scrub_wq.drain();
+         self.grow_wq.drain();
+-        self.feed.pause();
+-        self.feed_wq.drain();
+-        self.feed.release_floor();
++        self.pause_feed();
+     }
+ 
+     /// Waits for what's been published to retire. The poll work keeps running meanwhile.
+@@ -460,8 +482,87 @@ fn sleep_prepare(&self) -> Result {
+         result
+     }
+ 
++    /// Suspend-to-idle: the firmware keeps running (a stop needs a real wake's restart), so
++    /// the GPU drains in-flight work (bounded, never refusing the sleep), drops CPU feed and
++    /// CLPC/PMP memory floors, and publishes the S1 idle performance floor which the governor
++    /// cannot reach once the tick freezes. The domain stays under `sleep_suspend_noirq`'s hold.
++    fn s2idle_prepare(&self) {
++        if self.shared.sleeping.load(Ordering::Acquire)
++            || self.shared.crashed.load(Ordering::Acquire)
++        {
++            return;
++        }
++        let started = now_ns();
++        let drained = self
++            .shared
++            .wait_quiet(started.saturating_add(S2IDLE_DRAIN_NS))
++            .is_ok();
++        let us = now_ns().saturating_sub(started) / 1000;
++        self.shared.pause_feed();
++        self.shared.s2idle_active.store(true, Ordering::Release);
++        let mut quiet = drained;
++        let published = if drained {
++            self.shared.cancel_resnap();
++            self.shared.cancel_poll_work();
++            self.shared.rt_poller.flush();
++            let res = {
++                let mut state = self.shared.state.lock();
++                match state.as_deref_mut() {
++                    Some(firmware) => match firmware.sleep_quiet() {
++                        Ok(true) => Some(firmware.publish_idle_floor()),
++                        Ok(false) => {
++                            quiet = false;
++                            None
++                        }
++                        Err(error) => Some(Err(error)),
++                    },
++                    None => Some(Err(ENODEV)),
++                }
++            };
++            // Clear any idle power poll or short resnap timer re-armed by a racing pass.
++            self.shared.cancel_resnap();
++            self.shared.cancel_poll_work();
++            res
++        } else {
++            None
++        };
++        S2IDLE_STATS[0].fetch_add(1, Ordering::Relaxed);
++        if !quiet {
++            S2IDLE_STATS[1].fetch_add(1, Ordering::Relaxed);
++        }
++        S2IDLE_STATS[2].store(us, Ordering::Relaxed);
++        match published {
++            Some(Ok((before, floor))) => {
++                S2IDLE_STATS[3].store(u64::from(floor), Ordering::Relaxed);
++                dev_info!(
++                    self.shared.dev.as_ref(),
++                    "s2idle: GPU quiet in {} us, published S{} (was S{})\n",
++                    us,
++                    floor,
++                    before
++                );
++            }
++            Some(Err(error)) => dev_info!(
++                self.shared.dev.as_ref(),
++                "s2idle: GPU quiet in {} us, floor not published: {:?}\n",
++                us,
++                error
++            ),
++            None => dev_info!(
++                self.shared.dev.as_ref(),
++                "s2idle: GPU work still in flight after {} us: left running\n",
++                us
++            ),
++        }
++    }
++
+     /// Called after every device resumed, whether or not the sleep reached the hardware.
+     fn sleep_complete(&self) {
++        if self.shared.s2idle_active.swap(false, Ordering::AcqRel) {
++            self.shared.feed.resume();
++            // The governor raises the state again with the first work.
++            self.shared.poll_now();
++        }
+         if !self.shared.sleeping.load(Ordering::Acquire) {
+             return;
+         }
+@@ -543,6 +644,13 @@ unsafe fn sleep_gpu<'a>(dev: *mut bindings::device) -> Option<&'a Arc<Gpu>> {
+ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
+     // SAFETY: Reads a global flag word.
+     if !unsafe { bindings::pm_suspend_via_firmware() } {
++        // Suspend-to-idle: drain and publish the S1 idle floor, never refuse.
++        if params::s2idle() {
++            // SAFETY: Called by the PM core.
++            if let Some(gpu) = unsafe { sleep_gpu(dev) } {
++                gpu.s2idle_prepare();
++            }
++        }
+         return 0;
+     }
+     // SAFETY: Called by the PM core.
+diff --git a/tools/testing/selftests/drivers/gpu/asahi-m4/test-thermal-policy.py b/tools/testing/selftests/drivers/gpu/asahi-m4/test-thermal-policy.py
+index 8ef5e989b5ee..5f1418e2658c 100644
+--- a/tools/testing/selftests/drivers/gpu/asahi-m4/test-thermal-policy.py
++++ b/tools/testing/selftests/drivers/gpu/asahi-m4/test-thermal-policy.py
+@@ -213,11 +213,13 @@ for path, call in [
+         ('sleep.rs', 'self.feed.pause();'),
+         ('sleep.rs', 'self.feed_wq.drain();'),
+         ('sleep.rs', 'self.feed.release_floor();'),
++        ('sleep.rs', 'gpu.s2idle_prepare();'),
++        ('power.rs', 'pub(crate) fn publish_idle_floor(&mut self) -> Result<(u32, u32)>'),
+ ]:
+     assert (G16/path).read_text().count(call) == 1, (path, call)
+ assert (G16/'poll.rs').read_text().count('self.arm_idle_power_poll(firmware);') == 3
+ assert (G16/'poll.rs').read_text().count('self.queue_feed();') == 3
+-assert (G16/'sleep.rs').read_text().count('feed.resume();') == 3
++assert (G16/'sleep.rs').read_text().count('feed.resume();') == 4
+ print('Governor and CPU feed actuator connected at publication, drain, power service, sleep and idle re-arm')
+ print(json.dumps(report,indent=2))
+ 
+-- 
+2.55.0
+

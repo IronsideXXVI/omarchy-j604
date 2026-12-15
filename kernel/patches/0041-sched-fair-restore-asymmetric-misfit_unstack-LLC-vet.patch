@@ -1,0 +1,429 @@
+From 61632f19bfa3c0d61dcdc6118c1d7eed41d5f33f Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 04:20:27 -0600
+Subject: [PATCH] sched/fair: restore asymmetric misfit_unstack, LLC veto
+ bypass, residency/convoy guard, and 1 ms misfit_new_ns
+
+Restore the asymmetric CPU capacity load-balancing and rotation fixes on
+top of k1725's MISFIT_ROTATE implementation:
+- misfit_unstack (default 1) + misfit_pull_idle (default 1): classify
+  stacked rotated big-CPU groups as group_overloaded, unstack onto idle
+  smaller CPUs via misfit_can_unstack() past group_fully_busy and
+  !is_rd_overutilized(), prefer idle lower-capacity groups at fork/wakeup
+  over stacking onto busy big CPUs, and bypass CONFIG_SCHED_CACHE
+  task_misfits_asym_cpu() / migrate_degrades_llc() / llc_balance()
+  vetoes for idle pulls from stacked sources.
+- misfit_rotate_mult (default 48, clamped 1..1024) + big-CPU residency
+  guard (3/8 interval) and lockstep convoy half-period stagger rewind.
+- misfit_new_ns (default 1 ms): promote CPU-bound freshly forked tasks
+  to an idle big CPU at its spare capacity after 1 ms.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ include/linux/sched.h |   2 +
+ kernel/sched/core.c   |   1 +
+ kernel/sched/debug.c  |   5 ++
+ kernel/sched/fair.c   | 189 +++++++++++++++++++++++++++++++++++++++---
+ kernel/sched/sched.h  |   4 +
+ 5 files changed, 190 insertions(+), 11 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index ec611d4b4577..ba230c32a2d1 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -951,6 +951,8 @@ struct task_struct {
+ 	u64				misfit_runtime;
+ 	/* Runtime at the last wakeup or migration, for MISFIT_RUNTIME. */
+ 	u64				burst_runtime;
++	/* Has not slept since it was forked (misfit_new_ns). */
++	bool				misfit_fresh;
+ 	int				nr_cpus_allowed;
+ 	const cpumask_t			*cpus_ptr;
+ 	cpumask_t			*user_cpus_ptr;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 3d926b3779a7..6047165251bd 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4734,6 +4734,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.sum_exec_runtime		= 0;
+ 	p->misfit_runtime		= 0;
+ 	p->burst_runtime		= 0;
++	p->misfit_fresh			= false;
+ 	p->se.prev_sum_exec_runtime	= 0;
+ 	p->se.prev_sleep_sum_runtime	= 0;
+ 	p->se.burst_avg			= 0;
+diff --git a/kernel/sched/debug.c b/kernel/sched/debug.c
+index 72236db67983..106702adf2d1 100644
+--- a/kernel/sched/debug.c
++++ b/kernel/sched/debug.c
+@@ -722,6 +722,11 @@ static __init int sched_init_debug(void)
+ #endif
+ 
+ 	debugfs_create_u32("base_slice_ns", 0644, debugfs_sched, &sysctl_sched_base_slice);
++	debugfs_create_u32("misfit_new_ns", 0644, debugfs_sched, &sysctl_sched_misfit_new);
++	debugfs_create_u32("misfit_pull_idle", 0644, debugfs_sched, &sysctl_sched_misfit_pull_idle);
++	debugfs_create_u32("misfit_unstack", 0644, debugfs_sched, &sysctl_sched_misfit_unstack);
++	debugfs_create_u32("misfit_rotate_mult", 0644, debugfs_sched,
++			   &sysctl_sched_misfit_rotate_mult);
+ 
+ 	debugfs_create_u32("latency_warn_ms", 0644, debugfs_sched, &sysctl_resched_latency_warn_ms);
+ 	debugfs_create_u32("latency_warn_once", 0644, debugfs_sched, &sysctl_resched_latency_warn_once);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b574dd4f384a..c5c5cc815881 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -87,6 +87,32 @@ static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
+ 
+ __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
+ 
++/*
++ * misfit_new_ns: runtime before a newly forked task that has not slept counts
++ * as misfit on a smaller CPU and gets promoted to an idle big CPU at its spare
++ * capacity (default: 1 ms; 0 = off).
++ */
++__read_mostly unsigned int sysctl_sched_misfit_new	= 1000000UL;
++
++/*
++ * misfit_pull_idle: while MISFIT_ROTATE is on, only an idle CPU pulls a misfit
++ * task; busy big CPUs share via rotation swaps instead of active-balance pulls.
++ */
++__read_mostly unsigned int sysctl_sched_misfit_pull_idle = 1;
++
++/*
++ * misfit_unstack: while MISFIT_ROTATE is on, unstack overloaded asymmetric big
++ * CPU groups onto idle smaller CPUs past group_fully_busy and LLC vetoes.
++ */
++__read_mostly unsigned int sysctl_sched_misfit_unstack	= 1;
++
++/*
++ * misfit_rotate_mult: multiple of sysctl_sched_base_slice a misfit task must
++ * run on a smaller CPU before MISFIT_ROTATE swaps it onto a bigger CPU
++ * (default: 48; clamped to 1..1024).
++ */
++__read_mostly unsigned int sysctl_sched_misfit_rotate_mult = 48;
++
+ static int __init setup_sched_thermal_decay_shift(char *str)
+ {
+ 	pr_warn("Ignoring the deprecated sched_thermal_decay_shift= option\n");
+@@ -6352,7 +6378,8 @@ static inline u64 misfit_slices_ns(void)
+ 
+ static inline u64 misfit_rotate_slices_ns(void)
+ {
+-	return MISFIT_ROTATE_SLICES * (u64)sysctl_sched_base_slice;
++	return (u64)clamp(READ_ONCE(sysctl_sched_misfit_rotate_mult),
++			  1U, 1024U) * sysctl_sched_base_slice;
+ }
+ 
+ /*
+@@ -6373,11 +6400,17 @@ static inline bool task_misfit_runtime(struct task_struct *p, int cpu)
+ {
+ 	unsigned long cap = arch_scale_cpu_capacity(cpu);
+ 
++	u64 thresh = misfit_slices_ns();
++	unsigned int new_ns = READ_ONCE(sysctl_sched_misfit_new);
++
+ 	if (cap >= p->max_allowed_capacity || (p->flags & PF_KTHREAD) ||
+ 	    task_has_idle_policy(p) || uclamp_eff_value(p, UCLAMP_MAX) <= cap)
+ 		return false;
+ 
+-	return p->se.sum_exec_runtime - p->burst_runtime >= misfit_slices_ns();
++	if (p->misfit_fresh && new_ns)
++		thresh = min_t(u64, new_ns, thresh);
++
++	return p->se.sum_exec_runtime - p->burst_runtime >= thresh;
+ }
+ 
+ static inline bool task_is_misfit(struct task_struct *p, int cpu)
+@@ -8272,6 +8305,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	if (flags & ENQUEUE_WAKEUP) {
+ 		p->misfit_runtime = se->sum_exec_runtime;
+ 		p->burst_runtime = se->sum_exec_runtime;
++		p->misfit_fresh = false;
+ 	}
+ 
+ 	if (task_is_throttled(p) && enqueue_throttled_task(p))
+@@ -10192,6 +10226,17 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
+ 	p->misfit_runtime = se->sum_exec_runtime;
+ 	p->burst_runtime = se->sum_exec_runtime;
+ 
++	if (p->misfit_fresh && READ_ONCE(sysctl_sched_misfit_new) &&
++	    task_on_rq_migrating(p) && sched_asym_cpucap_active() &&
++	    arch_scale_cpu_capacity(new_cpu) == p->max_allowed_capacity) {
++		unsigned long cap = arch_scale_cpu_capacity(new_cpu);
++		unsigned long used = min(cpu_util_cfs(new_cpu), cap);
++
++		se->avg.util_avg = max(se->avg.util_avg, cap - used);
++		se->avg.runnable_avg = max(se->avg.runnable_avg, se->avg.util_avg);
++		p->misfit_fresh = false;
++	}
++
+ 	if (!task_on_rq_migrating(p)) {
+ 		remove_entity_load_avg(se);
+ 
+@@ -11120,6 +11165,21 @@ static enum llc_mig can_migrate_llc(int src_cpu, int dst_cpu,
+ 
+ static inline bool task_misfits_asym_cpu(struct lb_env *env, struct task_struct *p)
+ {
++	if (!sched_asym_cpucap_active())
++		return false;
++
++	/*
++	 * Never let this veto stop an idle CPU from pulling a waiting
++	 * task off a stacked higher-capacity CPU (nr_running > 1):
++	 * leaving the smaller CPU idle costs more than running a misfit
++	 * task on it, and returning true sets LBF_LLC_PINNED which
++	 * suppresses nr_balance_failed and deadlocks unstacking.
++	 */
++	if (READ_ONCE(sysctl_sched_misfit_unstack) &&
++	    env->idle != __CPU_NOT_IDLE &&
++	    READ_ONCE(env->src_rq->nr_running) > 1)
++		return false;
++
+ 	/*
+ 	 * On asymmetric CPU capacity domains, do not let cache-aware
+ 	 * balancing pull the task onto a destination CPU that cannot
+@@ -11258,6 +11318,17 @@ static bool migrate_degrades_llc(struct task_struct *p, struct lb_env *env)
+ 
+ 	if (task_has_sched_core(p))
+ 		return false;
++
++	/*
++	 * On asymmetric CPU capacity domains with misfit unstacking enabled,
++	 * never let LLC affinity stop an idle CPU from pulling a waiting task
++	 * off a stacked source runqueue (nr_running > 1).
++	 */
++	if (sched_asym_cpucap_active() &&
++	    READ_ONCE(sysctl_sched_misfit_unstack) &&
++	    env->idle != __CPU_NOT_IDLE &&
++	    READ_ONCE(env->src_rq->nr_running) > 1)
++		return false;
+ 	/*
+ 	 * Skip over tasks that would degrade LLC locality;
+ 	 * only when nr_balanced_failed is sufficiently high do we
+@@ -12356,6 +12427,18 @@ static inline bool llc_balance(struct lb_env *env, struct sg_lb_stats *sgs,
+ 	    sgs->group_misfit_task_load)
+ 		return false;
+ 
++	/*
++	 * Do not let LLC aggregation mask a stacked asymmetric group
++	 * (sum_h_nr_running > group_weight) that misfit unstacking
++	 * promotes to group_overloaded for an idle CPU.
++	 */
++	if (READ_ONCE(sysctl_sched_misfit_unstack) &&
++	    sched_feat(MISFIT_ROTATE) &&
++	    (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
++	    env->idle != __CPU_NOT_IDLE &&
++	    sgs->sum_h_nr_running > sgs->group_weight)
++		return false;
++
+ 	/*
+ 	 * Skip cache aware tagging if nr_balanced_failed is sufficiently high.
+ 	 * Threshold of cache_nice_tries is set to 1 higher than nr_balance_failed
+@@ -12523,6 +12606,13 @@ static inline void update_sg_lb_stats(struct lb_env *env,
+ 
+ 	sgs->group_type = group_classify(env->sd->imbalance_pct, group, sgs);
+ 
++	if (READ_ONCE(sysctl_sched_misfit_unstack) && sched_feat(MISFIT_ROTATE) &&
++	    (sd_flags & SD_ASYM_CPUCAPACITY) &&
++	    sgs->sum_h_nr_running > sgs->group_weight &&
++	    (sgs->group_type == group_has_spare ||
++	     sgs->group_type == group_fully_busy))
++		sgs->group_type = group_overloaded;
++
+ 	record_sg_llc_stats(env, sgs, group);
+ 	/* Computing avg_load makes sense only when group is overloaded */
+ 	if (sgs->group_type == group_overloaded)
+@@ -12569,7 +12659,9 @@ static bool update_sd_pick_busiest(struct lb_env *env,
+ 	    (sgs->group_type == group_misfit_task) &&
+ 	    (!env->dst_core_idle ||
+ 	     !capacity_greater(capacity_of(env->dst_cpu), sg->sgc->max_capacity) ||
+-	     sds->local_stat.group_type != group_has_spare))
++	     sds->local_stat.group_type != group_has_spare ||
++	     (READ_ONCE(sysctl_sched_misfit_pull_idle) &&
++	      sched_feat(MISFIT_ROTATE) && env->idle == __CPU_NOT_IDLE)))
+ 		return false;
+ 
+ 	/*
+@@ -12941,6 +13033,23 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
+ 	if (!local)
+ 		return idlest;
+ 
++	/*
++	 * With MISFIT_ROTATE and misfit_unstack, prefer a lower-capacity group
++	 * that still has idle CPUs over stacking onto a group with no idle
++	 * CPUs; MISFIT_ROTATE will share the higher-capacity CPUs once all
++	 * CPUs are busy.
++	 */
++	if (READ_ONCE(sysctl_sched_misfit_unstack) &&
++	    sched_feat(MISFIT_ROTATE) &&
++	    (sd->flags & SD_ASYM_CPUCAPACITY)) {
++		if (local_sgs.group_type == group_misfit_task &&
++		    local_sgs.idle_cpus && !idlest_sgs.idle_cpus)
++			return NULL;
++		if (idlest_sgs.group_type == group_misfit_task &&
++		    idlest_sgs.idle_cpus && !local_sgs.idle_cpus)
++			return idlest;
++	}
++
+ 	/*
+ 	 * If the local group is idler than the selected idlest group
+ 	 * don't try and push the task.
+@@ -13202,6 +13311,24 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
+  * @env: load balance environment
+  * @sds: statistics of the sched_domain whose imbalance is to be calculated.
+  */
++static inline bool
++misfit_can_unstack(struct lb_env *env, struct sd_lb_stats *sds)
++{
++	struct sg_lb_stats *local = &sds->local_stat;
++	struct sg_lb_stats *busiest = &sds->busiest_stat;
++
++	return env->idle &&
++	       READ_ONCE(sysctl_sched_misfit_unstack) &&
++	       sched_feat(MISFIT_ROTATE) &&
++	       (env->sd->flags & SD_ASYM_CPUCAPACITY) &&
++	       local->idle_cpus > 0 &&
++	       busiest->group_type == group_overloaded &&
++	       busiest->sum_nr_running > busiest->group_weight &&
++	       busiest->sum_h_nr_running > 0 &&
++	       capacity_greater(sds->busiest->sgc->max_capacity,
++				capacity_of(env->dst_cpu));
++}
++
+ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *sds)
+ {
+ 	struct sg_lb_stats *local, *busiest;
+@@ -13209,6 +13336,12 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
+ 	local = &sds->local_stat;
+ 	busiest = &sds->busiest_stat;
+ 
++	if (misfit_can_unstack(env, sds)) {
++		env->migration_type = migrate_task;
++		env->imbalance = 1;
++		return;
++	}
++
+ 	if (busiest->group_type == group_misfit_task) {
+ 		if (env->sd->flags & SD_ASYM_CPUCAPACITY) {
+ 			/* Set imbalance to allow misfit tasks to be balanced. */
+@@ -13436,6 +13569,9 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
+ 	if (busiest->group_type == group_misfit_task)
+ 		goto force_balance;
+ 
++	if (misfit_can_unstack(env, &sds))
++		goto force_balance;
++
+ 	if (!is_rd_overutilized(env->dst_rq->rd) &&
+ 	    rcu_dereference_all(env->dst_rq->rd->pd))
+ 		goto out_balanced;
+@@ -15420,6 +15556,8 @@ static void misfit_rotate_work(struct work_struct *work)
+ 	struct rq *src_rq = container_of(work, struct rq, misfit_rotate_work);
+ 	int src_cpu = cpu_of(src_rq), dst_cpu = -1, cpu, start;
+ 	unsigned long src_cap = arch_scale_cpu_capacity(src_cpu);
++	u64 rotate_ns = misfit_rotate_slices_ns();
++	u64 min_big_ns = (rotate_ns * 3) >> 3;
+ 	struct task_struct *p, *t = NULL;
+ 	bool idle = false, dwell;
+ 	int ret = -EINVAL;
+@@ -15440,6 +15578,7 @@ static void misfit_rotate_work(struct work_struct *work)
+ 	for_each_cpu_wrap(cpu, p->cpus_ptr, start + 1) {
+ 		struct rq *rq = cpu_rq(cpu);
+ 		struct task_struct *c;
++		u64 exec_rt, burst_rt;
+ 
+ 		if (arch_scale_cpu_capacity(cpu) <= src_cap || !cpu_active(cpu))
+ 			continue;
+@@ -15466,6 +15605,15 @@ static void misfit_rotate_work(struct work_struct *work)
+ 		    uclamp_eff_value(c, UCLAMP_MIN) > uclamp_eff_value(p, UCLAMP_MIN))
+ 			continue;
+ 
++		/*
++		 * Do not evict a task that only just rotated onto this bigger
++		 * CPU when more small CPUs than big CPUs trigger on one tick.
++		 */
++		exec_rt = READ_ONCE(c->se.sum_exec_runtime);
++		burst_rt = READ_ONCE(c->burst_runtime);
++		if (exec_rt < burst_rt || exec_rt - burst_rt < min_big_ns)
++			continue;
++
+ 		t = c;
+ 		dst_cpu = cpu;
+ 	}
+@@ -15476,18 +15624,35 @@ static void misfit_rotate_work(struct work_struct *work)
+ 		get_task_struct(t);
+ 	rcu_read_unlock();
+ 
+-	/* A swap takes one turn per MISFIT_ROTATE_SLICES of misfit execution. */
+-	dwell = p->se.sum_exec_runtime - p->misfit_runtime >= misfit_rotate_slices_ns();
+-	if (idle)
++	/* A swap takes one turn per misfit_rotate_slices_ns() of misfit execution. */
++	dwell = p->se.sum_exec_runtime >= p->misfit_runtime &&
++		p->se.sum_exec_runtime - p->misfit_runtime >= rotate_ns;
++	if (idle) {
+ 		ret = misfit_move_idle(src_rq, p, dst_cpu);
+-	else if (!sched_feat(MISFIT_ROTATE))
++		if (dwell)
++			p->misfit_runtime = p->se.sum_exec_runtime;
++	} else if (!sched_feat(MISFIT_ROTATE)) {
+ 		ret = -ECANCELED;
+-	else if (t && dwell)
++	} else if (t && dwell) {
+ 		ret = migrate_swap(p, t, dst_cpu, src_cpu);
+-	else
+-		ret = t ? -EAGAIN : -EBUSY;
+-	if (dwell)
+ 		p->misfit_runtime = p->se.sum_exec_runtime;
++	} else if (!t && dwell) {
++		/*
++		 * Every bigger CPU is still inside its minimum residency window;
++		 * retry after half a rotation interval to break lockstep convoys.
++		 */
++		struct rq_flags rf;
++		u64 half = rotate_ns >> 1;
++
++		rq_lock_irq(src_rq, &rf);
++		if (task_cpu(p) == src_cpu && task_on_rq_queued(p))
++			p->misfit_runtime = p->se.sum_exec_runtime > half ?
++					    p->se.sum_exec_runtime - half : 0;
++		rq_unlock_irq(src_rq, &rf);
++		ret = -EBUSY;
++	} else {
++		ret = t ? -EAGAIN : -EBUSY;
++	}
+ 	if (!ret)
+ 		misfit_rotate_last_cpu = dst_cpu;
+ out:
+@@ -15519,6 +15684,7 @@ static void misfit_rotate_trigger(struct rq *rq)
+ 	 * MISFIT_ROTATE_SLICES base slices; preemption must not restart that interval.
+ 	 */
+ 	if ((!sched_feat(MISFIT_ROTATE) ||
++	     p->se.sum_exec_runtime < p->misfit_runtime ||
+ 	     p->se.sum_exec_runtime - p->misfit_runtime < misfit_rotate_slices_ns()) &&
+ 	    !misfit_idle_bigger(cpu_of(rq), p))
+ 		return;
+@@ -15886,6 +16052,7 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
+  */
+ static void task_fork_fair(struct task_struct *p)
+ {
++	p->misfit_fresh = !(p->flags & PF_KTHREAD);
+ 	set_task_max_allowed_capacity(p);
+ }
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 78640a29b0fb..00e047a68710 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3158,6 +3158,10 @@ static inline void attach_one_task(struct rq *rq, struct task_struct *p)
+ 
+ extern __read_mostly unsigned int sysctl_sched_nr_migrate;
+ extern __read_mostly unsigned int sysctl_sched_migration_cost;
++extern __read_mostly unsigned int sysctl_sched_misfit_new;
++extern __read_mostly unsigned int sysctl_sched_misfit_pull_idle;
++extern __read_mostly unsigned int sysctl_sched_misfit_unstack;
++extern __read_mostly unsigned int sysctl_sched_misfit_rotate_mult;
+ 
+ extern unsigned int sysctl_sched_base_slice;
+ 
+-- 
+2.55.0
+

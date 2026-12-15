@@ -1,0 +1,401 @@
+From 05d25f0ec752d6aaafd9beff74e386995548e2e1 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 14 Dec 2026 17:56:08 -0600
+Subject: [PATCH] media: apple: isp: enable macOS face/body AE setup on T8132
+
+macOS configures face-detection AE scene metering (0x820e), body detection
+control (0x5006), AE body detection control (0x0249), face detection
+configuration (0x0d03 with {0xa, 0, 1}), and face detection enable (0x0d05
+with arg 1) on T8132 sessions.
+
+Enable these commands by default on hw->macos_session_settings hosts via
+the 0644 module parameter macos_fd_ae (default: on), keeping non-fatal
+warn-once handling on firmware refusal and legacy behaviour when disabled
+or on hosts without macos_session_settings.  Cover default-on wire
+payloads, refusal paths, host gating, and explicit-off fallback in KUnit.
+
+Verified on M4 MacBook Pro 14 (J604, T8132): 0 firmware refusals, 60/60
+1080p frames with AE gain dropping from 920 to 851, and 60/60 1080p plus
+30/30 full 3040x2880 frames in 1313 ms combined with semantic AWB and
+highlight recovery.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ .../media/platform/apple/isp/isp-cam-test.c   | 160 +++++++++++++++++-
+ drivers/media/platform/apple/isp/isp-cam.c    |  49 +++++-
+ drivers/media/platform/apple/isp/isp-cmd.c    |  16 +-
+ drivers/media/platform/apple/isp/isp-cmd.h    |  15 +-
+ 4 files changed, 229 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/media/platform/apple/isp/isp-cam-test.c b/drivers/media/platform/apple/isp/isp-cam-test.c
+index 732ebd5fc860..03ccb9f00730 100644
+--- a/drivers/media/platform/apple/isp/isp-cam-test.c
++++ b/drivers/media/platform/apple/isp/isp-cam-test.c
+@@ -228,9 +228,10 @@ static void isp_test_optional_setfile_continues_setup(struct kunit *test)
+ 
+ struct isp_test_nv12_trace {
+ 	unsigned int count;
+-	u32 opcode[64];
+-	u32 size[64];
+-	u32 word[64][3];
++	u32 fail_opcode;
++	u32 opcode[96];
++	u32 size[96];
++	u32 word[96][6];
+ };
+ 
+ /* Accept every NV12 setup command and record its opcode and first fields. */
+@@ -248,20 +249,29 @@ static int isp_test_record(struct apple_isp *isp, void *args, u32 insize,
+ 	}
+ 	trace->opcode[i] = words[1];
+ 	trace->size[i] = insize;
+-	for (unsigned int j = 0; j < 3 && 12 + 4 * j < insize; j++)
++	for (unsigned int j = 0;
++	     j < ARRAY_SIZE(trace->word[0]) && 12 + 4 * j < insize; j++)
+ 		trace->word[i][j] = words[3 + j];
+ 	trace->count++;
++	if (trace->fail_opcode && words[1] == trace->fail_opcode)
++		return -EIO;
+ 	return 0;
+ }
+ 
+-static int isp_test_find(const struct isp_test_nv12_trace *trace, u32 opcode)
++static int isp_test_find_from(const struct isp_test_nv12_trace *trace,
++			      u32 opcode, unsigned int start)
+ {
+-	for (unsigned int i = 0; i < trace->count; i++)
++	for (unsigned int i = start; i < trace->count; i++)
+ 		if (trace->opcode[i] == opcode)
+ 			return i;
+ 	return -1;
+ }
+ 
++static int isp_test_find(const struct isp_test_nv12_trace *trace, u32 opcode)
++{
++	return isp_test_find_from(trace, opcode, 0);
++}
++
+ static int isp_test_no_setfile(struct apple_isp *isp, u32 ch)
+ {
+ 	return 0;
+@@ -1978,6 +1988,143 @@ static void isp_test_t8132_macos_pipeline(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, trace->word[0][0], 0x54U);
+ }
+ 
++static void isp_test_reset_bool_true(void *ptr)
++{
++	WRITE_ONCE(*(bool *)ptr, true);
++}
++
++static void isp_test_t8132_macos_fd_ae(struct kunit *test)
++{
++	static const struct apple_isp_hw hw_t8132 = {
++		.gen = ISP_GEN_T6040,
++		.fw_abi = ISP_FW_ABI_H17,
++		.scl1 = true,
++		.meta_size = ISP_META_SIZE_T8140,
++		.ae_stability = 16,
++		.ae_stability_to_stable = 8,
++		.lsc_ideal_percent = 84,
++		.macos_session_settings = true,
++	};
++	static const struct apple_isp_hw hw_h17_no_macos = {
++		.gen = ISP_GEN_T6040,
++		.fw_abi = ISP_FW_ABI_H17,
++		.scl1 = true,
++		.meta_size = ISP_META_SIZE_T8140,
++	};
++	static const struct v4l2_ctrl_config cfg = {
++		.id = V4L2_CID_APPLE_ISP_FACE_DETECTION,
++		.name = "Face Detection",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.max = 1,
++		.step = 1,
++		.def = 1,
++	};
++	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
++	struct isp_test_nv12_trace *trace;
++	int i;
++
++	isp->hw = &hw_t8132;
++	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
++	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, trace);
++	test->priv = trace;
++
++	v4l2_ctrl_handler_init(&isp->ctrl_handler, 1);
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_free_ctrl_handler,
++							&isp->ctrl_handler), 0);
++	isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler, &cfg, NULL);
++	KUNIT_ASSERT_NOT_NULL(test, isp->face_detect);
++	isp->ane_set = true;
++
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(macos_fd_ae));
++	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_reset_bool_true,
++							&macos_fd_ae), 0);
++
++	/* Default ON on T8132: sends macOS FD metering, body/FD config, and FD enable arg 1. */
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_TRUE(test, isp->face_detection);
++
++	i = isp_test_find(trace, CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x24U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0xb8U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0x2000200U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][2], 0x280800U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][3], 0xe10028U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][4], 0xa0399U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][5], 0x3cc02ccU);
++
++	i = isp_test_find(trace, CISP_CMD_CH_BODY_DETECTION_CONTROL);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
++
++	i = isp_test_find(trace, CISP_CMD_CH_AE_CONTROL_BODY_DETECTION);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
++
++	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_CONFIG_SET);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x18U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0xaU);
++	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][2], 1U);
++
++	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_ENABLE);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
++
++	/* Firmware refusal of macOS FD/AE commands is non-fatal. */
++	memset(trace, 0, sizeof(*trace));
++	trace->fail_opcode = CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_TRUE(test, isp->face_detection);
++
++	memset(trace, 0, sizeof(*trace));
++	trace->fail_opcode = CISP_CMD_CH_BODY_DETECTION_CONTROL;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_TRUE(test, isp->face_detection);
++
++	memset(trace, 0, sizeof(*trace));
++	trace->fail_opcode = CISP_CMD_CH_FACE_DETECTION_ENABLE;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_FALSE(test, isp->face_detection);
++
++	/* Gated off on H17 hosts without macos_session_settings. */
++	memset(trace, 0, sizeof(*trace));
++	isp->hw = &hw_h17_no_macos;
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_LT(test,
++			isp_test_find(trace,
++				      CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET),
++			0);
++	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_BODY_DETECTION_CONTROL), 0);
++	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_ENABLE);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
++
++	/* Explicit OFF on T8132: legacy fallback (no 0x820e, no body/FD config, arg 0). */
++	memset(trace, 0, sizeof(*trace));
++	isp->hw = &hw_t8132;
++	WRITE_ONCE(macos_fd_ae, false);
++	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
++	KUNIT_EXPECT_TRUE(test, isp->face_detection);
++	KUNIT_EXPECT_LT(test,
++			isp_test_find(trace,
++				      CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET),
++			0);
++	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_BODY_DETECTION_CONTROL), 0);
++	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_AE_CONTROL_BODY_DETECTION), 0);
++	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_CONFIG_SET), 0);
++	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_ENABLE);
++	KUNIT_ASSERT_GE(test, i, 0);
++	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10U);
++	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
++}
++
+ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_call_crop),
+ 	KUNIT_CASE(isp_test_call_crop_bounds),
+@@ -2018,6 +2165,7 @@ static struct kunit_case isp_cam_test_cases[] = {
+ 	KUNIT_CASE(isp_test_desk_view_commands),
+ 	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
+ 	KUNIT_CASE(isp_test_t8132_macos_pipeline),
++	KUNIT_CASE(isp_test_t8132_macos_fd_ae),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-cam.c b/drivers/media/platform/apple/isp/isp-cam.c
+index 4ca4bde76b45..a0fa837b41ae 100644
+--- a/drivers/media/platform/apple/isp/isp-cam.c
++++ b/drivers/media/platform/apple/isp/isp-cam.c
+@@ -1607,6 +1607,17 @@ module_param(mlvnr_always, bool, 0644);
+ MODULE_PARM_DESC(mlvnr_always,
+ 		 "Force ANE MLVNR from gain 0 instead of macOS thresholds (default: off)");
+ 
++/*
++ * macOS configures face-detection AE scene metering (0x820e), body detection
++ * control (0x5006), AE body detection control (0x0249), face detection config
++ * (0x0d03, max 10 faces), and face detection enable with arg 1 on T8132.
++ * Enabled by default on supported hosts; macos_fd_ae=N restores legacy setup.
++ */
++static bool macos_fd_ae = true;
++module_param(macos_fd_ae, bool, 0644);
++MODULE_PARM_DESC(macos_fd_ae,
++		 "Send macOS face/body detection and FD AE metering settings where supported (default: on)");
++
+ /*
+  * The H17 firmware finds faces with networks it runs on the ANE, from the
+  * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
+@@ -1615,6 +1626,7 @@ MODULE_PARM_DESC(mlvnr_always,
+  */
+ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+ {
++	bool macos = READ_ONCE(macos_fd_ae) && isp->hw->macos_session_settings;
+ 	int err;
+ 
+ 	isp->face_detection = false;
+@@ -1623,9 +1635,32 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+ 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
+ 		return 0;
+ 
+-	err = isp_cmd_ch_face_detection_enable(isp, ch);
+-	if (err)
++	if (macos) {
++		err = isp_cmd_ch_u32_set(isp, CISP_CMD_CH_BODY_DETECTION_CONTROL,
++					 ch, 1);
++		if (!err)
++			err = isp_cmd_ch_u32_set(isp,
++						 CISP_CMD_CH_AE_CONTROL_BODY_DETECTION,
++						 ch, 1);
++		if (!err)
++			err = isp_cmd_ch_face_detection_config_set(isp, ch,
++								   0xa, 0, 1);
++		if (err)
++			dev_warn_once(isp->dev,
++				      "face/body detection config refused: %d\n",
++				      err);
++	}
++
++	err = isp_cmd_ch_face_detection_enable(isp, ch, macos ? 1 : 0);
++	if (err) {
++		if (macos) {
++			dev_warn_once(isp->dev,
++				      "face detection enable refused: %d\n",
++				      err);
++			return 0;
++		}
+ 		return err;
++	}
+ 	isp->face_detection = true;
+ 	return 0;
+ }
+@@ -1865,13 +1900,21 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ 
+ 	/*
+ 	 * These face metering values come from older firmware. The H17
+-	 * firmware starts with its own, which its face-aware AE uses.
++	 * firmware starts with its own, which its face-aware AE uses; macos_fd_ae
++	 * sends macOS's explicit configuration on supported H17 hosts.
+ 	 */
+ 	if (!h17) {
+ 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
+ 								       ch);
+ 		if (err)
+ 			return err;
++	} else if (READ_ONCE(macos_fd_ae) && isp->hw->macos_session_settings) {
++		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
++								       ch);
++		if (err)
++			dev_warn_once(isp->dev,
++				      "AE face scene metering config refused: %d\n",
++				      err);
+ 	}
+ 
+ 	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.c b/drivers/media/platform/apple/isp/isp-cmd.c
+index a27bd2223b94..07f951187c64 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.c
++++ b/drivers/media/platform/apple/isp/isp-cmd.c
+@@ -554,11 +554,25 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
+-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
++int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
++					 u32 max_faces, u32 unk_10, u32 unk_14)
++{
++	struct cmd_ch_face_detection_config_set args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_CONFIG_SET),
++		.chan = chan,
++		.max_faces = max_faces,
++		.unk_10 = unk_10,
++		.unk_14 = unk_14,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg)
+ {
+ 	struct cmd_ch_face_detection args = {
+ 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+ 		.chan = chan,
++		.arg = arg,
+ 	};
+ 	return CISP_SEND_IN(isp, args);
+ }
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.h b/drivers/media/platform/apple/isp/isp-cmd.h
+index be1a463e23ba..31e606c2a791 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.h
++++ b/drivers/media/platform/apple/isp/isp-cmd.h
+@@ -60,6 +60,7 @@
+ #define CISP_CMD_CH_AE_STABILITY_SET			     0x021a
+ #define CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET		     0x0229
+ #define CISP_CMD_CH_AE_2WAYSPEED_SET			     0x0243
++#define CISP_CMD_CH_AE_CONTROL_BODY_DETECTION		     0x0249
+ #define CISP_CMD_CH_SENSOR_NVM_GET			     0x0501
+ #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_INFO_GET	     0x0507
+ #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_GRID_GET	     0x0511
+@@ -104,6 +105,7 @@
+ #define CISP_CMD_SET_DSID_CLR_REG_BASE2			     0x3204
+ #define CISP_CMD_SET_DSID_CLR_REG_BASE			     0x3205
+ #define CISP_CMD_SET_DSID_CLR_MULTI_BC_REG_BASE		     0x3206
++#define CISP_CMD_CH_BODY_DETECTION_CONTROL		     0x5006
+ #define CISP_CMD_APPLE_CH_AE_METERING_MODE_SET		     0x8206
+ #define CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET    0x820e
+ #define CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET 0x8212
+@@ -549,6 +551,15 @@ struct cmd_ch_face_detection {
+ } __packed;
+ static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+ 
++struct cmd_ch_face_detection_config_set {
++	u64 opcode;
++	u32 chan;
++	u32 max_faces;
++	u32 unk_10;
++	u32 unk_14;
++} __packed;
++static_assert(sizeof(struct cmd_ch_face_detection_config_set) == 0x18);
++
+ struct cmd_ch_mbnr_enable {
+ 	u64 opcode;
+ 	u32 chan;
+@@ -611,7 +622,9 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
+ int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
+ int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
++int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
++					 u32 max_faces, u32 unk_10, u32 unk_14);
++int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg);
+ int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+ 			   u32 mode, u32 enable_chroma);
+-- 
+2.55.0
+

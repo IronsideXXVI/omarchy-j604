@@ -1,0 +1,218 @@
+From 06539952fb432ee533e5e22590c352391b2c3094 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 14 Dec 2026 04:14:41 -0600
+Subject: [PATCH] PCI: apple: guard SD wake work when link_failed has no held
+ root port
+
+Harden the SD card reader power-down/power-up path on T8132 hosts:
+
+- In apple_pcie_sd_work(), never call apple_pcie_sd_power_up() when
+  !port->sd_off && port->link_failed without a held root port
+  (port->sd_rp_held), avoiding root-port reset without saved config,
+  skipped DART resume, or sibling bus rescanning.
+- In apple_pcie_sd_power_down(), preserve saved port registers and DART
+  state and keep sd_lost_power set when link_failed is already true.
+- In apple_pcie_sd_power_up(), apply apple_pcie_t8132_port_limits()
+  after apple_pcie_port_reset_endpoint() deasserts PORT_PERST_OFF (and
+  on every reset retry) so root-port DBI tunables are not wiped before
+  link training, restore PORT_INTMSK from port->saved_intmask before
+  enabling the port IRQ, and scope any fallback bus rescan to the SD
+  root port's subordinate bus rather than bridge->bus.
+- Use gpiod_direction_output(port->perst, 1) in apple_pcie_sd_port_off()
+  to match apple_pcie_port_reset_endpoint().
+- Add coverage in tools/asahi/pcie-sd-off-tests.py and add the missing
+  apple_pcie_sd_stop() stub in
+  tools/asahi/cio-pcie-tunnel-lock-order-tests.py.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pci/controller/pcie-apple.c           | 52 ++++++++++++++-----
+ .../asahi/cio-pcie-tunnel-lock-order-tests.py |  1 +
+ tools/asahi/pcie-sd-off-tests.py              | 21 ++++----
+ 3 files changed, 51 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index ae8f7bc57480..0558ba4707bc 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -3650,7 +3650,7 @@ static void apple_pcie_sd_port_off(struct apple_pcie *pcie, struct apple_pcie_po
+ 	WRITE_ONCE(port->link_failed, true);
+ 	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+ 	rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
+-	gpiod_set_value_cansleep(port->perst, 1);
++	gpiod_direction_output(port->perst, 1);
+ 	if (port->pwren_gpio)
+ 		gpiod_set_value_cansleep(port->pwren_gpio, 0);
+ 	port->sd_off = true;
+@@ -3678,6 +3678,7 @@ static void apple_pcie_sd_release_rp(struct apple_pcie_port *port);
+ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_port *port)
+ {
+ 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	bool link_failed = READ_ONCE(port->link_failed);
+ 	struct pci_dev *rp, *dev, *tmp;
+ 	int ret;
+ 
+@@ -3753,15 +3754,19 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
+ 	 * runtime PM nor system suspend reads its registers while the port is down.
+ 	 */
+ 	if (port->sd_dart) {
+-		apple_dart_state_save(port->sd_dart);
++		if (!link_failed)
++			apple_dart_state_save(port->sd_dart);
+ 		apple_dart_quiesce_commands(port->sd_dart);
+ 	}
+ 
+ 	mutex_lock(&pcie->lock);
+-	if (apple_pcie_sd_uses_t8132_restore(pcie, port))
++	if (!link_failed && apple_pcie_sd_uses_t8132_restore(pcie, port))
+ 		apple_pcie_t8132_save_port(port);
+ 	apple_pcie_sd_port_off(pcie, port);
+-	port->sd_lost_power = false;
++	if (link_failed)
++		port->sd_lost_power = true;
++	else
++		port->sd_lost_power = false;
+ 	mutex_unlock(&pcie->lock);
+ 
+ 	pci_dev_put(rp);
+@@ -3794,17 +3799,18 @@ static void apple_pcie_sd_release_rp(struct apple_pcie_port *port)
+ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
+ {
+ 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	bool t8132_restore;
+ 	struct pci_dev *rp;
+ 	u16 lnksta = 0;
+ 	int attempt, ret;
+ 	u32 stat;
+ 
+ 	mutex_lock(&pcie->lock);
+-	if (port->sd_lost_power && apple_pcie_sd_uses_t8132_restore(pcie, port)) {
++	t8132_restore = port->sd_lost_power && apple_pcie_sd_uses_t8132_restore(pcie, port);
++	if (t8132_restore) {
+ 		ret = apple_pcie_t8132_port_clock(port);
+ 		if (ret)
+ 			goto off;
+-		apple_pcie_t8132_port_limits(port);
+ 		apple_pcie_t8132_port_routes(port);
+ 	}
+ 	if (port->pwren_gpio) {
+@@ -3816,6 +3822,8 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 	/* As probe does: the endpoint reset, then training with its endpoint-reset retries. */
+ 	ret = apple_pcie_port_reset_endpoint(pcie, port);
+ 	for (attempt = 0; !ret; attempt++) {
++		if (t8132_restore)
++			apple_pcie_t8132_port_limits(port);
+ 		apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+ 		ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
+ 						 stat & PORT_LINKSTS_UP, 1000,
+@@ -3829,6 +3837,8 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 
+ 	/* The link-up event of the training is not one to report. */
+ 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
++	if (t8132_restore)
++		apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
+ 	WRITE_ONCE(port->link_failed, false);
+ 	port->sd_off = false;
+ 	port->sd_lost_power = false;
+@@ -3879,10 +3889,14 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
+ 		if (port->sd_rp_held->current_state != PCI_D0)
+ 			pci_set_power_state(port->sd_rp_held, PCI_D0);
+ 	}
+-	if (port->sd_rp_held && port->sd_rp_held->subordinate)
++	if (port->sd_rp_held && port->sd_rp_held->subordinate) {
+ 		pci_rescan_bus(port->sd_rp_held->subordinate);
+-	else if (bridge->bus)
+-		pci_rescan_bus(bridge->bus);
++	} else if (bridge->bus) {
++		rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
++		if (rp && rp->subordinate)
++			pci_rescan_bus(rp->subordinate);
++		pci_dev_put(rp);
++	}
+ 	pci_unlock_rescan_remove();
+ 	if (port->sd_dart)
+ 		apple_dart_release_reset_hold(port->sd_dart);
+@@ -3900,12 +3914,22 @@ static void apple_pcie_sd_work(struct work_struct *work)
+ 	if (present < 0)
+ 		return;
+ 	off = !present;
+-	if (off == port->sd_off)
++	if (off) {
++		if (!port->sd_off)
++			apple_pcie_sd_power_down(port->pcie, port);
+ 		return;
+-	if (off)
+-		apple_pcie_sd_power_down(port->pcie, port);
+-	else
+-		apple_pcie_sd_power_up(port->pcie, port);
++	}
++	if (!port->sd_off) {
++		if (!READ_ONCE(port->link_failed))
++			return;
++		if (!port->sd_rp_held) {
++			dev_warn(port->pcie->dev,
++				 "port %pOF: skipping SD wake power-up without held root port\n",
++				 port->np);
++			return;
++		}
++	}
++	apple_pcie_sd_power_up(port->pcie, port);
+ }
+ 
+ static irqreturn_t apple_pcie_sd_cd_irq(int irq, void *data)
+diff --git a/tools/asahi/cio-pcie-tunnel-lock-order-tests.py b/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
+index 575e38c0c453..43935438a740 100755
+--- a/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
++++ b/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
+@@ -626,6 +626,7 @@ static int apple_pcie_tunnel_check_removable(struct device *dev, struct pci_host
+ /* apple_pcie_remove() */
+ static struct pci_host_bridge *platform_get_drvdata(struct platform_device *pdev) { return drvdata; }
+ static void cancel_work_sync(int *work) { }
++static void apple_pcie_sd_stop(struct apple_pcie *pcie) { CHECK(!rescan_lock.m.held); }
+ static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
+ 
+ static void stop_subtree(struct pci_dev *pdev)
+diff --git a/tools/asahi/pcie-sd-off-tests.py b/tools/asahi/pcie-sd-off-tests.py
+index 8205f1fff52d..2a5e8559eaea 100644
+--- a/tools/asahi/pcie-sd-off-tests.py
++++ b/tools/asahi/pcie-sd-off-tests.py
+@@ -647,13 +647,14 @@ static void test_work_decisions(void)
+ 	static struct gpio_desc cd;
+ 	static struct apple_pcie_port port;
+ 	/* level: 1 card, 0 empty, -5 read error; state -> expected downs, ups */
+-	const struct { int level; bool off; int down, up; } c[] = {
+-		{ 0, false, 1, 0 },	/* empty, up -> down */
+-		{ 0, true, 0, 0 },	/* already down */
+-		{ 1, true, 0, 1 },	/* card in while down -> up */
+-		{ 1, false, 0, 0 },	/* card, up: nothing */
+-		{ -5, false, 0, 0 },	/* unreadable line: leave it */
+-		{ -5, true, 0, 0 },
++	const struct { int level; bool off, link_failed; int down, up; } c[] = {
++		{ 0, false, false, 1, 0 },	/* empty, up -> down */
++		{ 0, true, false, 0, 0 },	/* already down */
++		{ 1, true, false, 0, 1 },	/* card in while down -> up */
++		{ 1, false, false, 0, 0 },	/* card, up: nothing */
++		{ 1, false, true, 0, 0 },	/* card, link_failed, no held rp: skip power_up */
++		{ -5, false, false, 0, 0 },	/* unreadable line: leave it */
++		{ -5, true, false, 0, 0 },
+ 	};
+ 
+ 	reset_globals();
+@@ -663,10 +664,12 @@ static void test_work_decisions(void)
+ 		downs = ups = 0;
+ 		cd.level = c[i].level;
+ 		port.sd_off = c[i].off;
++		port.link_failed = c[i].link_failed;
++		port.sd_rp_held = NULL;
+ 		apple_pcie_sd_work(&port.sd_work.work);
+ 		if (downs != c[i].down || ups != c[i].up) {
+-			printf("work case %u: level %d off %d -> down %d up %d\n",
+-			       i, c[i].level, c[i].off, downs, ups);
++			printf("work case %u: level %d off %d link_failed %d -> down %d up %d\n",
++			       i, c[i].level, c[i].off, c[i].link_failed, downs, ups);
+ 			assert(0);
+ 		}
+ 	}
+-- 
+2.55.0
+

@@ -1,0 +1,1636 @@
+From 96ccd93987f4cc277f95ec09867c9f24494fb4eb Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Tue, 8 Dec 2026 18:57:11 -0600
+Subject: [PATCH] drm/apple: m4, iommu/dart, pmdomain: apple: pmp-report, soc:
+ apple: mcc: restore J604 Hardware Replay idle display power
+
+Restore the proven J604 Hardware Replay idle display power path atop
+main's disp0 BWR, DVMR, TVM, and DCS_CTL power-gating baseline:
+
+- Share D411 mapDeviceMemoryWithIndex across internal DCP and parse DT
+  apple,bw-scratch for internal DCP so D003 rt_bandwidth_setup_ap grants
+  the scratch mailbox (int_rt_bw=Y).
+- Send macOS J604 blm_props, blm_ah_mode=2, and dcal_props (with PCC
+  145=1, 147=1, 150=0, 103=0, 28/29/35/42=0, 166=1) pre-power
+  (dcal_pre_power=Y) and trigger APT M3 PRC reload (idle_prc_reload=1).
+- Allocate the idle-cache backing with 30.28 MB Interchange headroom
+  (idle_macos_wire_mask=1) and map it cacheable on disp0_dart SID0
+  (idle_frame_cacheable=Y) for SLC hits.
+- Drive PMP Grp5 MCC way-quota 0x15b on D117 idle_state 4 and clear on
+  exit (idle_replay_mcc_quota=Y), and replay T8132 AMCC entry words at
+  probe and deep-sleep resume (t8132_entry_replay=Y).
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/gpu/drm/apple/dcp-m4-callback.h |  77 ++-
+ drivers/gpu/drm/apple/dcp-m4-frame.h    |  86 ++++
+ drivers/gpu/drm/apple/iomfb_m4.c        | 607 +++++++++++++++++++++---
+ drivers/iommu/apple-dart-dcp-format.h   |   7 +
+ drivers/iommu/apple-dart-dcp-scanout.h  |  35 +-
+ drivers/iommu/apple-dart-dcp.h          |   4 +-
+ drivers/pmdomain/apple/pmp-report.c     | 119 +++++
+ drivers/soc/apple/mcc-t8132-entry.h     | 142 ++++++
+ drivers/soc/apple/mcc.c                 |  49 ++
+ include/linux/soc/apple/dart.h          |   8 +
+ include/linux/soc/apple/pmp-report.h    |  11 +
+ 11 files changed, 1058 insertions(+), 87 deletions(-)
+ create mode 100644 drivers/soc/apple/mcc-t8132-entry.h
+
+diff --git a/drivers/gpu/drm/apple/dcp-m4-callback.h b/drivers/gpu/drm/apple/dcp-m4-callback.h
+index 4b515e054ce5..9d4d6fcea650 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-callback.h
++++ b/drivers/gpu/drm/apple/dcp-m4-callback.h
+@@ -26,6 +26,12 @@ struct dcp_m4_callback_ops {
+ 	 * Absent: the optional service is declined (status 1).
+ 	 */
+ 	int (*bandwidth)(void *cookie, void *output);
++	/*
++	 * D411 mapDeviceMemoryWithIndex: resolve DT display register window
++	 * @index (disp-N) to its physical @addr and @size. Return 0 if mapped
++	 * or -ENOENT if the window is not described (answered with status 1).
++	 */
++	int (*map_reg)(void *cookie, u32 index, u32 flags, u64 *addr, u64 *size);
+ };
+ 
+ struct dcp_m4_callback_shape {
+@@ -47,7 +53,7 @@ static const struct dcp_m4_callback_shape dcp_m4_callbacks[] = {
+ 	{114, 4164, 4100}, {117, 12, 0}, {121, 0, 4}, {122, 0, 4}, {123, 0, 4},
+ 	{125, 100, 36}, {127, 4, 4}, {128, 4104, 4}, {129, 64, 4},
+ 	{201, 12, 16}, {203, 0, 4}, {206, 0, 4}, {207, 0, 4}, {209, 0, 8}, {300, 16, 0},
+-	{400, 76, 3076}, {401, 80, 12}, {406, 72, 0}, {408, 8, 8},
++	{400, 76, 3076}, {401, 80, 12}, {406, 72, 0}, {408, 8, 8}, {411, 16, 28},
+ 	{413, 4168, 4}, {414, 80, 4}, {415, 76, 4}, {451, 20, 28}, {454, 4, 4},
+ 	{552, 4164, 4}, {561, 4164, 4}, {563, 76, 4}, {565, 72, 4}, {567, 128, 4},
+ 	{572, 4, 4}, {575, 88, 76}, {576, 4, 0}, {578, 4, 4}, {579, 0, 0}, {580, 0, 0},
+@@ -190,6 +196,28 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 			return -EINVAL;
+ 		put_unaligned_le64(value ? 24000000 : 48000000, out);
+ 		return 0;
++	case 411: {
++		u64 addr = 0, size = 0;
++
++		if (!ops->map_reg)
++			return -EOPNOTSUPP;
++		value = get_unaligned_le32(in + 4);
++		if (memcmp(in, "VORP", 4)) {
++			put_unaligned_le32(1, out + 24);
++			return 0;
++		}
++		ret = ops->map_reg(cookie, value, get_unaligned_le32(in + 8), &addr, &size);
++		if (ret == -ENOENT) {
++			put_unaligned_le32(1, out + 24);
++			return 0;
++		}
++		if (ret)
++			return dcp_m4_callback_result(ret);
++		put_unaligned_le64(addr, out);
++		put_unaligned_le64(addr, out + 8);
++		put_unaligned_le64(size, out + 16);
++		return 0;
++	}
+ 	case 590:
+ 		value = get_unaligned_le32(in);
+ 		if (!value)
+@@ -243,4 +271,51 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
+ 	}
+ }
+ 
++struct dcp_m4_rt_bw_stats {
++	u32 calls;
++	u32 granted;
++	u32 declined;
++};
++
++static inline int dcp_m4_rt_bw_reply(u64 mailbox, u32 mailbox_size,
++				     bool external, bool int_enabled,
++				     struct dcp_m4_rt_bw_stats *stats,
++				     void *output)
++{
++	u8 *out = output;
++
++	if (stats)
++		WRITE_ONCE(stats->calls, stats->calls + 1);
++	if (!mailbox || (!external && !int_enabled)) {
++		if (stats)
++			WRITE_ONCE(stats->declined, stats->declined + 1);
++		put_unaligned_le32(1, out + 0x38); /* status: declined */
++		return 0;
++	}
++	if (stats)
++		WRITE_ONCE(stats->granted, stats->granted + 1);
++	put_unaligned_le64(mailbox, out + 0x08);
++	put_unaligned_le32(mailbox_size, out + 0x2c);
++	return 0;
++}
++
++#define DCP_M4_PROP_APT_ENABLE_PRC	103
++#define DCP_M4_PROP_NORMAL_MODE_ENABLE	112
++#define DCP_M4_PRC_RELOAD_DELAY_MS	20
++
++static inline bool dcp_m4_prc_reload_should_run(u32 param, u32 seen,
++						bool display_off,
++						u32 *next_seen)
++{
++	*next_seen = seen;
++	if (!param) {
++		*next_seen = 0;
++		return false;
++	}
++	if (param == seen || display_off)
++		return false;
++	*next_seen = param;
++	return true;
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/apple/dcp-m4-frame.h b/drivers/gpu/drm/apple/dcp-m4-frame.h
+index e86cf44df85d..5754b1e75f40 100644
+--- a/drivers/gpu/drm/apple/dcp-m4-frame.h
++++ b/drivers/gpu/drm/apple/dcp-m4-frame.h
+@@ -8,6 +8,7 @@
+ #include <linux/limits.h>
+ #include <linux/log2.h>
+ #include <linux/math.h>
++#include <linux/math64.h>
+ #include <linux/overflow.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+@@ -160,6 +161,28 @@ static inline int dcp_m4_interchange_layout(u32 width, u32 height,
+ 	return 0;
+ }
+ 
++/*
++ * Idle-cache backing size with 1 Bpp Interchange headroom (matches macOS
++ * 30,280,448 B on 3024x1964 so pdc_idle_cache programs WB compressor limit
++ * 29,144,192 B > 1.22x raw and D117 size 90,840,960).
++ */
++static inline int dcp_m4_idle_cache_backing_size(u32 width, u32 height,
++						 u64 *size_out)
++{
++	struct dcp_m4_ix_layout ix;
++	u64 headroom, total;
++
++	if (dcp_m4_interchange_layout(width, height, &ix))
++		return -EINVAL;
++	headroom = (u64)ix.tiles_w * ix.tiles_h * (DCP_M4_IX_TILE_BYTES / 4U) +
++		   ix.meta_size;
++	if (check_add_overflow((u64)ix.size, headroom, &total) ||
++	    total > U32_MAX)
++		return -EINVAL;
++	*size_out = total;
++	return 0;
++}
++
+ static inline bool dcp_m4_modifier_valid(u64 modifier, bool interchange_enabled)
+ {
+ 	switch (modifier) {
+@@ -632,6 +655,69 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
+  * Give the surfaces of an encoded swap (surface 0 if it presents @primary, and
+  * @upper's) other primaries than the panel's.
+  */
++static inline void dcp_m4_swap_set_idle_size(void *output, u32 buf_size)
++{
++	u8 *surface = (u8 *)output + dcp_m4_abi->swap_surface;
++
++	put_unaligned_le32(buf_size, surface + 0x29);
++	put_unaligned_le32(buf_size, surface + 0x6d);
++}
++
++static inline void dcp_m4_swap_set_macos_flags(void *output)
++{
++	u8 *data = output;
++
++	put_unaligned_le32(1, data + 0xec);
++	put_unaligned_le32(1, data + 0x14c);
++	put_unaligned_le32(1, data + 0x150);
++	put_unaligned_le32(0, data + 0x154);
++}
++
++static inline void dcp_m4_swap_set_surface_id(void *output, u32 surface_id)
++{
++	u8 *data = output;
++
++	put_unaligned_le32(surface_id, data + dcp_m4_abi->swap_surface + 0x35);
++}
++
++#define DCP_M4_DCP_TIMEBASE_HZ	24000000U
++
++static inline u64 dcp_m4_cntpct_to_24mhz(u64 cntpct, u32 cntfrq)
++{
++	if (!cntfrq)
++		return 0;
++	if (cntfrq == DCP_M4_DCP_TIMEBASE_HZ)
++		return cntpct;
++	return mul_u64_u32_div(cntpct, DCP_M4_DCP_TIMEBASE_HZ, cntfrq);
++}
++
++static inline void dcp_m4_swap_set_macos_timing(void *output, u32 intent, u64 now)
++{
++	u8 *data = output;
++
++	if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE) {
++		put_unaligned_le64(0, data + 0x00);
++		put_unaligned_le64(0, data + 0x08);
++		put_unaligned_le64(0, data + 0x20);
++		put_unaligned_le64(now, data + 0x30);
++	} else {
++		put_unaligned_le64(now, data + 0x00);
++		put_unaligned_le64(now, data + 0x08);
++		put_unaligned_le64(now, data + 0x30);
++	}
++}
++
++static inline void dcp_m4_swap_set_macos_present(void *output, u32 intent)
++{
++	u8 *data = output;
++	u8 val = intent ? 0 : 1;
++
++	if (dcp_m4_abi->swap_surface <= 0x570)
++		return;
++	data[0x51e] = val;
++	data[0x570] = val;
++}
++
+ static inline void dcp_m4_swap_set_colorspace(void *output, bool primary,
+ 					      const struct dcp_m4_upper *upper, u8 colorspace)
+ {
+diff --git a/drivers/gpu/drm/apple/iomfb_m4.c b/drivers/gpu/drm/apple/iomfb_m4.c
+index 9846bb8f3dcf..877397cbc6d5 100644
+--- a/drivers/gpu/drm/apple/iomfb_m4.c
++++ b/drivers/gpu/drm/apple/iomfb_m4.c
+@@ -52,9 +52,11 @@
+ #include <linux/soc/apple/dart-cio.h>
+ #include <linux/soc/apple/rtkit.h>
+ #include <linux/soc/apple/pmp-display.h>
++#include <linux/soc/apple/pmp-report.h>
+ #include <linux/soc/apple/pmc.h>
+ #include <linux/soc/apple/pmgr-pwrstate.h>
+ #include <linux/soc/apple/t8132.h>
++#include <asm/arch_timer.h>
+ 
+ #include "afk.h"
+ #include "dcp.h"
+@@ -133,6 +135,183 @@ module_param_cb(idle_cache_ms, &idle_cache_ms_ops, &idle_cache_ms, 0644);
+ MODULE_PARM_DESC(idle_cache_ms,
+ 		 "J713: cache a static frame after this many ms without a flip (0: never, at most 60000; applies from the next swap)");
+ 
++#define DCP_M4_IDLE_SURFACE_ID		2
++#define DCP_M4_IDLE_WIRE_INTERCHANGE	BIT(0)
++#define DCP_M4_IDLE_WIRE_FLAGS		BIT(1)
++#define DCP_M4_IDLE_WIRE_SURFACE_ID	BIT(2)
++#define DCP_M4_IDLE_WIRE_TIMESTAMPS	BIT(3)
++#define DCP_M4_IDLE_WIRE_PRESENT	BIT(4)
++
++static unsigned int idle_macos_wire_mask = DCP_M4_IDLE_WIRE_INTERCHANGE;
++module_param(idle_macos_wire_mask, uint, 0644);
++MODULE_PARM_DESC(idle_macos_wire_mask,
++		 "Internal panel: macOS idle-cache wire parity mask (default: 1 = 30.28MB Interchange idle_frame)");
++
++static bool idle_frame_cacheable = true;
++module_param(idle_frame_cacheable, bool, 0444);
++MODULE_PARM_DESC(idle_frame_cacheable,
++		 "Internal panel: map idle_frame cacheable on disp0_dart SID0 for SLC Hardware Replay hits (default: Y)");
++
++#define DCP_M4_IDLE_MCC_QUOTA		0x15bU
++
++static bool idle_replay_mcc_quota = true;
++module_param(idle_replay_mcc_quota, bool, 0644);
++MODULE_PARM_DESC(idle_replay_mcc_quota,
++		 "Internal panel: request PMP Grp5 MCC quota 0x15b while parked in Hardware Replay idle_state 4 (default: Y)");
++
++static unsigned int idle_prc_reload = 1;
++module_param(idle_prc_reload, uint, 0644);
++MODULE_PARM_DESC(idle_prc_reload,
++		 "Internal panel: trigger APT M3 PRC reload (rp103=0, rp112=0, +20ms rp112=1) after initial BLM/dcal (default: 1)");
++
++#define DCP_M4_PROP_BLM_AH_MODE		171
++static int blm_ah_mode = 2;
++static atomic_t blm_ah_gen = ATOMIC_INIT(1);
++
++static int blm_ah_mode_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_int(val, kp);
++
++	if (!ret)
++		atomic_inc(&blm_ah_gen);
++	return ret;
++}
++
++static const struct kernel_param_ops blm_ah_mode_ops = {
++	.set = blm_ah_mode_set,
++	.get = param_get_int,
++};
++module_param_cb(blm_ah_mode, &blm_ah_mode_ops, &blm_ah_mode, 0644);
++MODULE_PARM_DESC(blm_ah_mode,
++		 "Internal panel: BLM ambient/HDR mode runtime property 171 (default: 2)");
++
++static void iomfb_m4_blm_work(struct work_struct *work);
++
++#define DCP_M4_BLM_PROPS_MAX	8
++#define DCP_M4_PROPS_MAX	32
++#define DCP_M4_IDLE_PROPS_MAX	24
++
++struct dcp_m4_blm_prop {
++	u32 id;
++	u32 value;
++};
++
++struct dcp_m4_prop_set {
++	struct dcp_m4_blm_prop *props;
++	unsigned int *count;
++	unsigned int max;
++	const u16 *ids;
++	unsigned int nids;
++};
++
++static const u16 dcp_m4_blm_prop_ids[] = { 167, 169, 171, 172, 173, 174, 178, 215 };
++static struct dcp_m4_blm_prop blm_props[DCP_M4_BLM_PROPS_MAX] = {
++	{ 167, 0 }, { 169, 220 }, { 172, 1 }, { 173, 1 }, { 174, 1 }, { 178, 1 }, { 215, 0 },
++};
++static unsigned int blm_props_count = 7;
++
++static const u16 dcp_m4_dcal_prop_ids[] = {
++	28, 29, 30, 31, 35, 36, 42, 47, 50, 67, 72, 73, 103, 127, 128, 129,
++	145, 147, 150, 153, 159, 160, 161, 166, 180, 181, 182, 216, 253, 254,
++};
++static struct dcp_m4_blm_prop dcal_props[DCP_M4_PROPS_MAX] = {
++	{ 28, 0 }, { 29, 0 }, { 30, 1 }, { 31, 1 }, { 35, 0 }, { 36, 0 }, { 42, 0 },
++	{ 47, 1 }, { 50, 1 }, { 67, 1 }, { 72, 1 }, { 73, 1 }, { 103, 0 },
++	{ 127, 1 }, { 128, 9 }, { 129, 50000 }, { 145, 1 }, { 147, 1 }, { 150, 0 },
++	{ 153, 0 }, { 159, 1 }, { 160, 1 }, { 161, 0 }, { 166, 1 }, { 180, 1 },
++	{ 181, 1 }, { 182, 1 }, { 216, 1 }, { 253, 0 }, { 254, 1 },
++};
++static unsigned int dcal_props_count = 30;
++static DEFINE_MUTEX(blm_props_lock);
++
++static bool dcal_pre_power = true;
++module_param(dcal_pre_power, bool, 0644);
++MODULE_PARM_DESC(dcal_pre_power,
++		 "Internal panel: send blm_props and dcal_props before display power-on (A473(1)) while display_on=0 (default: Y)");
++
++static bool int_rt_bw = true;
++module_param(int_rt_bw, bool, 0644);
++MODULE_PARM_DESC(int_rt_bw,
++		 "Internal panel: answer D003 rt_bandwidth_setup_ap with DT apple,bw-scratch mailbox (default: Y)");
++
++static bool dcp_m4_prop_ok(const struct dcp_m4_prop_set *set, u32 id)
++{
++	unsigned int i;
++
++	for (i = 0; i < set->nids; i++)
++		if (set->ids[i] == id)
++			return true;
++	return false;
++}
++
++static int dcp_m4_props_set(const char *val, const struct kernel_param *kp)
++{
++	const struct dcp_m4_prop_set *set = kp->arg;
++	struct dcp_m4_blm_prop p[DCP_M4_PROPS_MAX];
++	char buf[512], *s, *tok, *eq;
++	unsigned int n = 0;
++
++	if (strscpy(buf, val, sizeof(buf)) < 0)
++		return -EINVAL;
++	s = strim(buf);
++	while (*s) {
++		tok = strsep(&s, ",");
++		if (!*tok)
++			continue;
++		if (n >= set->max)
++			return -EINVAL;
++		eq = strchr(tok, '=');
++		if (!eq)
++			return -EINVAL;
++		*eq++ = '\0';
++		if (kstrtou32(strim(tok), 0, &p[n].id) ||
++		    kstrtou32(strim(eq), 0, &p[n].value) ||
++		    !dcp_m4_prop_ok(set, p[n].id))
++			return -EINVAL;
++		n++;
++	}
++	mutex_lock(&blm_props_lock);
++	memcpy(set->props, p, n * sizeof(p[0]));
++	*set->count = n;
++	mutex_unlock(&blm_props_lock);
++	atomic_inc(&blm_ah_gen);
++	return 0;
++}
++
++static int dcp_m4_props_get(char *buf, const struct kernel_param *kp)
++{
++	const struct dcp_m4_prop_set *set = kp->arg;
++	unsigned int i;
++	int len = 0;
++
++	mutex_lock(&blm_props_lock);
++	for (i = 0; i < *set->count; i++)
++		len += sysfs_emit_at(buf, len, "%s%u=%u", i ? "," : "",
++				     set->props[i].id, set->props[i].value);
++	mutex_unlock(&blm_props_lock);
++	len += sysfs_emit_at(buf, len, "\n");
++	return len;
++}
++
++static const struct kernel_param_ops dcp_m4_props_ops = {
++	.set = dcp_m4_props_set,
++	.get = dcp_m4_props_get,
++};
++
++static struct dcp_m4_prop_set blm_prop_set = {
++	blm_props, &blm_props_count, DCP_M4_BLM_PROPS_MAX,
++	dcp_m4_blm_prop_ids, ARRAY_SIZE(dcp_m4_blm_prop_ids),
++};
++static struct dcp_m4_prop_set dcal_prop_set = {
++	dcal_props, &dcal_props_count, DCP_M4_PROPS_MAX,
++	dcp_m4_dcal_prop_ids, ARRAY_SIZE(dcp_m4_dcal_prop_ids),
++};
++
++module_param_cb(blm_props, &dcp_m4_props_ops, &blm_prop_set, 0644);
++MODULE_PARM_DESC(blm_props, "Internal panel: BLM runtime properties sent to DCP (default: macOS J604 set)");
++module_param_cb(dcal_props, &dcp_m4_props_ops, &dcal_prop_set, 0644);
++MODULE_PARM_DESC(dcal_props, "Internal panel: image-processing runtime properties sent to DCP (default: macOS J604 set)");
++
+ static unsigned int power_gate_ms;
+ static bool power_gate_ms_given;
+ 
+@@ -354,11 +533,18 @@ struct iomfb_m4 {
+ 	size_t coproc_size;
+ 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
+ 	u64 bw_mailbox;
++	struct dcp_m4_rt_bw_stats rt_bw_stats;
+ 	struct delayed_work backlight_work;
+ 	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
+ 	ktime_t last_flip;
+ 	/* panel_xdr_always: re-presents the standing frame for the HDR-stop hold/ramp */
+ 	struct delayed_work xdr_wind_work;
++	struct delayed_work blm_work;
++	struct work_struct idle_mcc_clear_work;
++	int blm_gen, dcal_pre_gen;
++	u32 idle_prc_reload_seen;
++	u64 prc_reload_runs;
++	bool idle_mcc_active;
+ 	void __iomem *coproc;
+ 	struct apple_rtkit *rtkit;
+ 	struct mutex lock;
+@@ -636,6 +822,47 @@ static bool dcp_m4_reserved(struct iomfb_m4 *dcp, u64 pa, size_t size, bool oslo
+ 
+ static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count);
+ 
++static void iomfb_m4_idle_mcc_clear(struct iomfb_m4 *dcp)
++{
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(dcp->idle_mcc_active))
++		return;
++	ret = apple_pmp_report_set_disp_mcc_quota(0);
++	if (!ret || ret == -ENODEV || ret == -EOPNOTSUPP || ret == -ETIMEDOUT)
++		WRITE_ONCE(dcp->idle_mcc_active, false);
++}
++
++static void iomfb_m4_idle_mcc_set(struct iomfb_m4 *dcp)
++{
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(idle_replay_mcc_quota) ||
++	    dcp->display_off || dcp->gated || dcp->powered_off ||
++	    READ_ONCE(dcp->error) || READ_ONCE(dcp->idle_mcc_active))
++		return;
++	ret = apple_pmp_report_set_disp_mcc_quota(DCP_M4_IDLE_MCC_QUOTA);
++	if (!ret || ret == -ETIMEDOUT) {
++		WRITE_ONCE(dcp->idle_mcc_active, true);
++		smp_mb();
++		if (READ_ONCE(dcp->error))
++			iomfb_m4_idle_mcc_clear(dcp);
++	}
++}
++
++static void iomfb_m4_idle_mcc_clear_work(struct work_struct *work)
++{
++	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4,
++					    idle_mcc_clear_work);
++
++	mutex_lock(&dcp->lock);
++	if (READ_ONCE(dcp->error))
++		iomfb_m4_idle_mcc_clear(dcp);
++	mutex_unlock(&dcp->lock);
++}
++
+ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ {
+ 	unsigned long flags;
+@@ -651,6 +878,8 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
+ 	dcp->owner->afk_tx_closed = true;
+ 	spin_unlock(&dcp->owner->afk_tx_lock);
+ 	spin_unlock_irqrestore(&dcp->state_lock, flags);
++	if (!dcp->external && READ_ONCE(dcp->idle_mcc_active))
++		schedule_work(&dcp->idle_mcc_clear_work);
+ 	if (dcp->external)
+ 		iomfb_m4_ext_afk_block_tx(dcp,
+ 					  ARRAY_SIZE(dcp->probe_ep) + 1);
+@@ -1256,7 +1485,12 @@ struct dcp_m4_runtime {
+ 	 */
+ 	void *idle_cpu;
+ 	struct dcp_m4_frame idle_frame;
+-	u32 idle_state, idle_fences;
++	u64 idle_backing_size;
++	u32 idle_surface_id;
++	bool idle_surface_ix;
++	bool idle_cacheable;
++	u32 idle_state, idle_fences, idle_size;
++	u8 idle_flag;
+ 	bool idle_registered;	/* from its first intent swap until D580 */
+ 	bool idle_unavailable;
+ 	u64 idle_entries;
+@@ -1777,6 +2011,12 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 	switch (method) {
+ 	case 117: /* set_idle_caching_state_ap(state, size, flag) */
+ 		r->idle_state = get_unaligned_le32(input);
++		r->idle_size = get_unaligned_le32((const u8 *)input + 4);
++		r->idle_flag = *((const u8 *)input + 8);
++		if (r->idle_state == 4)
++			iomfb_m4_idle_mcc_set(dcp);
++		else
++			iomfb_m4_idle_mcc_clear(dcp);
+ 		if (r->idle_state)
+ 			return 0;
+ 		/* Leaving the cache completes every fence first. */
+@@ -1792,6 +2032,7 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ 		 * refresh (state 6) ask for one; grant them only for the surface
+ 		 * this host registered.
+ 		 */
++		iomfb_m4_idle_mcc_clear(dcp);
+ 		grant = r->idle_registered && !dcp->display_off && !dcp->powered_off;
+ 		r->idle_fences += grant;
+ 		put_unaligned_le32(grant, output);
+@@ -1817,14 +2058,33 @@ static int dcp_m4_runtime_idle_cache(void *cookie, unsigned int method,
+ static int dcp_m4_runtime_bandwidth(void *cookie, void *output)
+ {
+ 	struct dcp_m4_runtime *r = cookie;
+-	u8 *out = output;
+ 
+-	if (!r->dcp->bw_mailbox) {
+-		put_unaligned_le32(1, out + 0x38);	/* status: declined */
+-		return 0;
++	return dcp_m4_rt_bw_reply(r->dcp->bw_mailbox, DCP_M4_BW_MAILBOX_SIZE,
++				  r->dcp->external, READ_ONCE(int_rt_bw),
++				  &r->dcp->rt_bw_stats, output);
++}
++
++static int dcp_m4_runtime_map_reg(void *cookie, u32 index, u32 flags,
++				  u64 *addr, u64 *size)
++{
++	struct dcp_m4_runtime *r = cookie;
++	struct resource *res = NULL;
++	char name[16];
++
++	if (index < MAX_DISP_REGISTERS) {
++		snprintf(name, sizeof(name), "disp-%u", index);
++		res = platform_get_resource_byname(to_platform_device(r->dcp->dev),
++						   IORESOURCE_MEM, name);
+ 	}
+-	put_unaligned_le64(r->dcp->bw_mailbox, out + 0x08);
+-	put_unaligned_le32(DCP_M4_BW_MAILBOX_SIZE, out + 0x2c);
++	if (!res) {
++		dev_warn(r->dcp->dev, "D411: register index %u is not described: refused\n",
++			 index);
++		return -ENOENT;
++	}
++	*addr = res->start;
++	*size = resource_size(res);
++	dev_dbg(r->dcp->dev, "D411: register index %u (flags %#x) mapped: %pR\n",
++		index, flags, res);
+ 	return 0;
+ }
+ 
+@@ -1836,6 +2096,7 @@ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
+ 	.swap_done = dcp_m4_runtime_swap_done,
+ 	.idle = dcp_m4_runtime_idle_cache,
+ 	.bandwidth = dcp_m4_runtime_bandwidth,
++	.map_reg = dcp_m4_runtime_map_reg,
+ };
+ 
+ static void dcp_m4_runtime_bad_word(struct dcp_m4_runtime *r, u64 word, int error)
+@@ -1991,9 +2252,6 @@ static int dcp_m4_external_shape(u32 tag, u32 input, u32 output)
+ 
+ 	if (method == 134)
+ 		return !input && output == 4 ? method : -EMSGSIZE;
+-	/* D411 mapDeviceMemoryWithIndex, see dcp_m4_external_callback(). */
+-	if (method == 411)
+-		return input == 0x10 && output == 0x1c ? method : -EMSGSIZE;
+ 	cb = method < 0 ? NULL : dcp_m4_ext_cb(method);
+ 	if (!cb)
+ 		return -EOPNOTSUPP;
+@@ -2176,43 +2434,6 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
+ 		put_unaligned_le32(0, output);
+ 		return 0;
+ 	}
+-	/*
+-	 * D411 mapDeviceMemoryWithIndex, which the firmware asks for its register
+-	 * windows (the one holding the bandwidth mailbox among them): "VORP", the
+-	 * display register index and flags in; the window's DVA, address and
+-	 * length, then a u32 status out. Only a disp-N window the DT describes is
+-	 * given. As on the desktop 26.x firmware, the DVA is the physical address:
+-	 * the firmware reaches its register windows on its DART-bypass stream.
+-	 * Any other index gets status 1.
+-	 */
+-	if (method == 411) {
+-		struct resource *res = NULL;
+-		u8 *o = output;
+-		char name[16];
+-		u32 index;
+-
+-		if (input_size != 0x10 || output_size != 0x1c)
+-			return -EMSGSIZE;
+-		index = get_unaligned_le32(input + 4);
+-		if (!memcmp(input, "VORP", 4) && index < MAX_DISP_REGISTERS) {
+-			snprintf(name, sizeof(name), "disp-%u", index);
+-			res = platform_get_resource_byname(to_platform_device(r->dcp->dev),
+-							   IORESOURCE_MEM, name);
+-		}
+-		memset(o, 0, 0x1c);
+-		if (!res) {
+-			put_unaligned_le32(1, o + 24);
+-			dev_warn(r->dcp->dev, "D411: register index %u is not described: refused\n",
+-				 index);
+-			return 0;
+-		}
+-		put_unaligned_le64(res->start, o);
+-		put_unaligned_le64(res->start, o + 8);
+-		put_unaligned_le64(resource_size(res), o + 16);
+-		dev_dbg(r->dcp->dev, "D411: register index %u (flags %#x) mapped: %pR\n", index,
+-			get_unaligned_le32(input + 8), res);
+-		return 0;
+-	}
+ 	/*
+ 	 * D575, the hotplug report: the connection state and a 76-byte
+ 	 * tiled-display record (its null flag at 84) in, a 76-byte record out.
+@@ -2686,8 +2907,28 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+ 	if (!ret && ext)
+ 		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
+ 					   READ_ONCE(dcp->ext_colorspace));
+-	if (!ret && intent)
++	if (!ret && !ext && primary && frame) {
++		unsigned int wire_mask = READ_ONCE(idle_macos_wire_mask);
++
++		if (intent == DCP_M4_SWAP_INTENT_IDLE_CACHE &&
++		    (wire_mask & DCP_M4_IDLE_WIRE_INTERCHANGE) && frame->interchange &&
++		    frame->backing_size <= U32_MAX)
++			dcp_m4_swap_set_idle_size(input, (u32)frame->backing_size);
++		if (!upper && !keep && (wire_mask & DCP_M4_IDLE_WIRE_FLAGS))
++			dcp_m4_swap_set_macos_flags(input);
++		if (wire_mask & DCP_M4_IDLE_WIRE_PRESENT)
++			dcp_m4_swap_set_macos_present(input, intent);
++		if (wire_mask & DCP_M4_IDLE_WIRE_TIMESTAMPS) {
++			u64 now24 = dcp_m4_cntpct_to_24mhz(__arch_counter_get_cntpct(),
++							   arch_timer_get_cntfrq());
++			dcp_m4_swap_set_macos_timing(input, intent, now24);
++		}
++	}
++	if (!ret && intent) {
+ 		dcp_m4_swap_set_intent(input, intent, surface_id);
++		if (!ext && (READ_ONCE(idle_macos_wire_mask) & DCP_M4_IDLE_WIRE_SURFACE_ID))
++			dcp_m4_swap_set_surface_id(input, surface_id);
++	}
+ 	/*
+ 	 * A present on a 120 Hz panel carries the deadline, or the DCP completes
+ 	 * it only at the second vblank. Not on a retargeted (registering) swap.
+@@ -2978,15 +3219,33 @@ static int dcp_m4_prepare_scanout(struct iomfb_m4 *dcp)
+ 	memset(r->scanout_cpu, 0, r->scanout_frame.backing_size);
+ 	dma_wmb();
+ 	/* The idle cache is optional: without its (zeroed) surface it stays off. */
+-	r->idle_cpu = apple_dart_dcp_scanout_alloc(dcp->scanout, r->scanout_frame.backing_size,
+-						   &dva);
+-	if (IS_ERR(r->idle_cpu)) {
+-		dev_warn(dcp->dev, "no idle-cache surface: %ld\n", PTR_ERR(r->idle_cpu));
+-		r->idle_cpu = NULL;
+-		r->idle_unavailable = true;
+-	} else {
+-		r->idle_frame = r->scanout_frame;
+-		r->idle_frame.dva = dva;
++	{
++		u64 idle_alloc_size = r->scanout_frame.backing_size;
++		u64 idle_ix_size;
++
++		if (!dcp_m4_idle_cache_backing_size(DCP_M4_PANEL_WIDTH,
++						    DCP_M4_PANEL_HEIGHT,
++						    &idle_ix_size) &&
++		    idle_ix_size > idle_alloc_size && idle_ix_size <= SZ_32M)
++			idle_alloc_size = idle_ix_size;
++		r->idle_cpu = apple_dart_dcp_scanout_alloc_flags(dcp->scanout,
++								 idle_alloc_size,
++								 &dva,
++								 idle_frame_cacheable);
++		if (IS_ERR(r->idle_cpu)) {
++			dev_warn(dcp->dev, "no idle-cache surface: %ld\n",
++				 PTR_ERR(r->idle_cpu));
++			r->idle_cpu = NULL;
++			r->idle_unavailable = true;
++		} else {
++			r->idle_frame = r->scanout_frame;
++			r->idle_frame.dva = dva;
++			r->idle_frame.backing_size = idle_alloc_size;
++			r->idle_backing_size = idle_alloc_size;
++			r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++			r->idle_surface_ix = false;
++			r->idle_cacheable = idle_frame_cacheable;
++		}
+ 	}
+ 	return dcp_m4_runtime_health(r);
+ }
+@@ -3215,18 +3474,18 @@ int iomfb_m4_init(struct apple_dcp *owner)
+ 	kref_init(&dcp->refcount);
+ 	dcp->owner = owner;
+ 	dcp->dev = dev;
+-	/*
+-	 * The 26.6.2 panel path runs without the realtime bandwidth mailbox;
+-	 * the slot the DT gives the internal DCP is the firmware-27 backend's.
+-	 */
+-	if (external)
+-		dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
++	/* Parse DT apple,bw-scratch for both internal and external DCPs (D003). */
++	dcp->bw_mailbox = dcp_m4_bw_mailbox(dev);
++	dcp->blm_gen = -1;
++	dcp->dcal_pre_gen = -1;
+ 	mutex_init(&dcp->lock);
+ 	mutex_init(&dcp->ext_modes_lock);
+ 	spin_lock_init(&dcp->state_lock);
+ 	init_completion(&dcp->reply);
+ 	INIT_DELAYED_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
+ 	INIT_DELAYED_WORK(&dcp->xdr_wind_work, iomfb_m4_xdr_wind_work);
++	INIT_DELAYED_WORK(&dcp->blm_work, iomfb_m4_blm_work);
++	INIT_WORK(&dcp->idle_mcc_clear_work, iomfb_m4_idle_mcc_clear_work);
+ 	INIT_WORK(&dcp->adapt_work, iomfb_m4_adapt_work);
+ 	for (i = 0; i < ARRAY_SIZE(dcp->adapt); i++)
+ 		dcp->adapt[i] = (i % 4 == 0) ? (1LL << 32) : 0;
+@@ -4020,22 +4279,19 @@ int iomfb_m4_health(struct apple_dcp *owner)
+ 	return ret;
+ }
+ 
+-/* Any surface ID other than the primary's 1 names a distinct surface object. */
+-#define DCP_M4_IDLE_SURFACE_ID	2
+-
+ /*
+  * Register the idle cache behind the frame on screen: IdleCachingMethod 2,
+- * then a swap with intent 8 whose sole surface is the cache surface. The
+- * DCP keeps presenting the frame, steps through idle states 1, 2 and 4
+- * (D117), asking for a fence (D578) in state 1 and whenever it refreshes the
+- * cache (4, 6, 2, 4), and leaves the cache at the next swap.
+- * The surface stays registered across exits, so later entries resubmit it.
++ * then a swap with intent 8 whose sole surface is the cache surface.
+  */
+ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ {
+ 	struct dcp_m4_runtime *r = dcp->runtime;
+ 	struct { __le32 id, value; } method = { cpu_to_le32(126), cpu_to_le32(2) };
++	unsigned int wire_mask = READ_ONCE(idle_macos_wire_mask);
++	struct dcp_m4_ix_layout ix;
+ 	__le32 out = 0;
++	bool use_ix;
++	u32 sid;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dcp->lock);
+@@ -4051,6 +4307,21 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ 	 */
+ 	r->idle_frame.format = dcp_m4_format_opaque_of(dcp->active_frame.format);
+ 	r->idle_frame.bt2020 = dcp->active_frame.bt2020;
++	use_ix = (wire_mask & DCP_M4_IDLE_WIRE_INTERCHANGE) &&
++		 !dcp_m4_interchange_layout(r->idle_frame.width,
++					    r->idle_frame.height, &ix) &&
++		 r->idle_backing_size >= ix.size;
++	r->idle_frame.interchange = use_ix;
++	r->idle_frame.backing_size = r->idle_backing_size;
++	if (!r->idle_surface_id)
++		r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++	if (r->idle_entries && r->idle_surface_ix != use_ix) {
++		r->idle_surface_id++;
++		if (r->idle_surface_id < DCP_M4_IDLE_SURFACE_ID)
++			r->idle_surface_id = DCP_M4_IDLE_SURFACE_ID;
++	}
++	r->idle_surface_ix = use_ix;
++	sid = r->idle_surface_id;
+ 	ret = dcp_m4_runtime_live(r);
+ 	if (ret)
+ 		return ret;
+@@ -4068,7 +4339,7 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
+ 	r->idle_registered = true;
+ 	/* Like any primary present, this drops upper surfaces; none are in use yet. */
+ 	ret = dcp_m4_runtime_swap_full(r, true, &r->idle_frame, NULL, 0, false, 0,
+-				       DCP_M4_SWAP_INTENT_IDLE_CACHE, DCP_M4_IDLE_SURFACE_ID);
++				       DCP_M4_SWAP_INTENT_IDLE_CACHE, sid);
+ 	if (!ret)
+ 		r->idle_entries++;
+ 	return ret;
+@@ -4081,6 +4352,170 @@ static void iomfb_m4_idle_cache_kick(struct iomfb_m4 *dcp)
+ 
+ 	if (ms && !READ_ONCE(dcp->owner->quiescing))
+ 		mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache, msecs_to_jiffies(ms));
++	if (!dcp->external &&
++	    (atomic_read(&blm_ah_gen) != dcp->blm_gen ||
++	     READ_ONCE(idle_prc_reload) != dcp->idle_prc_reload_seen) &&
++	    !READ_ONCE(dcp->owner->quiescing))
++		mod_delayed_work(dcp->runtime->wq, &dcp->blm_work, 0);
++}
++
++static int iomfb_m4_blm_send(struct iomfb_m4 *dcp, u32 id, u32 value, u32 *status_out)
++{
++	struct { __le32 id, value; } prop = { cpu_to_le32(id), cpu_to_le32(value) };
++	__le32 status = 0;
++	int ret;
++
++	lockdep_assert_held(&dcp->lock);
++	ret = dcp_m4_runtime_live(dcp->runtime);
++	if (ret)
++		return ret;
++	ret = dcp_m4_runtime_call_stream(dcp->runtime, 467, 0, false, &prop, sizeof(prop),
++					 &status, sizeof(status));
++	if (status_out)
++		*status_out = le32_to_cpu(status);
++	return ret;
++}
++
++static int iomfb_m4_send_prop_array(struct iomfb_m4 *dcp,
++				    const struct dcp_m4_blm_prop *arr,
++				    unsigned int count, const char *tag)
++{
++	unsigned int i;
++	int ret = 0;
++
++	lockdep_assert_held(&dcp->lock);
++	for (i = 0; i < count; i++) {
++		u32 status = 0;
++
++		ret = iomfb_m4_blm_send(dcp, arr[i].id, arr[i].value, &status);
++		if (ret || status)
++			dev_warn_ratelimited(dcp->dev, "%s prop %u=%u: rpc %d status %#x\n",
++					     tag, arr[i].id, arr[i].value, ret, status);
++		if (ret)
++			break;
++	}
++	return ret;
++}
++
++static int iomfb_m4_send_dcal_pre_power(struct iomfb_m4 *dcp)
++{
++	struct dcp_m4_blm_prop props[DCP_M4_BLM_PROPS_MAX], cal[DCP_M4_PROPS_MAX];
++	unsigned int n, m;
++	int gen, mode, ret = 0;
++
++	lockdep_assert_held(&dcp->lock);
++	if (dcp->external || !READ_ONCE(dcal_pre_power))
++		return 0;
++	gen = atomic_read(&blm_ah_gen);
++	mode = READ_ONCE(blm_ah_mode);
++	mutex_lock(&blm_props_lock);
++	n = blm_props_count;
++	memcpy(props, blm_props, n * sizeof(props[0]));
++	m = dcal_props_count;
++	memcpy(cal, dcal_props, m * sizeof(cal[0]));
++	mutex_unlock(&blm_props_lock);
++	if (mode >= 0) {
++		u32 status = 0;
++
++		ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, &status);
++		if (ret || status)
++			dev_warn_ratelimited(dcp->dev, "blm_ah_mode=%d (pre-power): rpc %d status %#x\n",
++					     mode, ret, status);
++	}
++	if (!ret)
++		ret = iomfb_m4_send_prop_array(dcp, props, n, "blm pre-power");
++	if (!ret)
++		ret = iomfb_m4_send_prop_array(dcp, cal, m, "dcal pre-power");
++	if (!ret)
++		dcp->dcal_pre_gen = gen;
++	return ret;
++}
++
++static void iomfb_m4_prc_reload(struct iomfb_m4 *dcp)
++{
++	struct dcp_m4_runtime *r = dcp->runtime;
++	u32 st_103 = 0, st_off = 0, st_on = 0;
++	int rc_103, rc_off, rc_on;
++	unsigned int ms;
++
++	lockdep_assert_held(&dcp->lock);
++	if (!r || dcp->external || dcp->powered_off || dcp->display_off ||
++	    dcp->gated || READ_ONCE(dcp->owner->quiescing))
++		return;
++	iomfb_m4_idle_mcc_clear(dcp);
++
++	rc_103 = iomfb_m4_blm_send(dcp, DCP_M4_PROP_APT_ENABLE_PRC, 0, &st_103);
++	if (!rc_103) {
++		rc_off = iomfb_m4_blm_send(dcp, DCP_M4_PROP_NORMAL_MODE_ENABLE, 0, &st_off);
++		if (!rc_off) {
++			msleep(DCP_M4_PRC_RELOAD_DELAY_MS);
++			rc_on = iomfb_m4_blm_send(dcp, DCP_M4_PROP_NORMAL_MODE_ENABLE, 1, &st_on);
++		} else {
++			rc_on = rc_off;
++		}
++	} else {
++		rc_off = rc_103;
++		rc_on = rc_103;
++	}
++	dcp->prc_reload_runs++;
++	if (!rc_103 && !rc_off && !rc_on) {
++		r->idle_registered = false;
++		r->idle_state = 0;
++		r->idle_fences = 0;
++		ms = READ_ONCE(idle_cache_ms);
++		if (ms && !READ_ONCE(dcp->owner->quiescing))
++			mod_delayed_work(r->wq, &dcp->idle_cache, msecs_to_jiffies(ms));
++	}
++	dev_info(dcp->dev,
++		 "idle_prc_reload #%llu: rp103=0(rc=%d,st=%#x) rp112=0(rc=%d,st=%#x) +20ms rp112=1(rc=%d,st=%#x)\n",
++		 dcp->prc_reload_runs, rc_103, st_103, rc_off, st_off, rc_on, st_on);
++}
++
++static void iomfb_m4_blm_work(struct work_struct *work)
++{
++	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, blm_work);
++	struct dcp_m4_blm_prop props[DCP_M4_BLM_PROPS_MAX], cal[DCP_M4_PROPS_MAX];
++	unsigned int n, m;
++	bool do_prc;
++	u32 prc_val, next_prc;
++	int gen, mode;
++
++	mutex_lock(&dcp->lock);
++	gen = atomic_read(&blm_ah_gen);
++	mode = READ_ONCE(blm_ah_mode);
++	prc_val = READ_ONCE(idle_prc_reload);
++	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime || dcp->external ||
++	    dcp->powered_off || dcp->gated)
++		goto out;
++	if (gen != dcp->blm_gen) {
++		dcp->blm_gen = gen;
++		mutex_lock(&blm_props_lock);
++		n = blm_props_count;
++		memcpy(props, blm_props, n * sizeof(props[0]));
++		m = dcal_props_count;
++		memcpy(cal, dcal_props, m * sizeof(cal[0]));
++		mutex_unlock(&blm_props_lock);
++		if (dcp->dcal_pre_gen != gen) {
++			if (mode >= 0) {
++				u32 status = 0;
++				int ret;
++
++				ret = iomfb_m4_blm_send(dcp, DCP_M4_PROP_BLM_AH_MODE, mode, &status);
++				if (ret || status)
++					dev_warn_ratelimited(dcp->dev, "blm_ah_mode=%d: rpc %d status %#x\n",
++							     mode, ret, status);
++			}
++			iomfb_m4_send_prop_array(dcp, props, n, "blm");
++			iomfb_m4_send_prop_array(dcp, cal, m, "dcal");
++		}
++	}
++	do_prc = dcp_m4_prc_reload_should_run(prc_val, dcp->idle_prc_reload_seen,
++					      dcp->display_off, &next_prc);
++	dcp->idle_prc_reload_seen = next_prc;
++	if (do_prc)
++		iomfb_m4_prc_reload(dcp);
++out:
++	mutex_unlock(&dcp->lock);
+ }
+ 
+ static void iomfb_m4_idle_cache_work(struct work_struct *work)
+@@ -4874,9 +5309,13 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+ 	if (!ret && dcp->display_off) {
+ 		ktime_t start = ktime_get();
+ 
+-		ret = dcp_m4_set_power_state(dcp, true);
++		dcp->dcal_pre_gen = -1;
++		ret = iomfb_m4_send_dcal_pre_power(dcp);
++		if (!ret)
++			ret = dcp_m4_set_power_state(dcp, true);
+ 		if (!ret) {
+ 			dcp->display_off = false;
++			dcp->blm_gen = -1;
+ 			dcp->display_on_us = ktime_us_delta(ktime_get(), start);
+ 			dcp->display_on_us_max = max(dcp->display_on_us,
+ 						     dcp->display_on_us_max);
+@@ -5002,6 +5441,7 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&dcp->lock);
++	iomfb_m4_idle_mcc_clear(dcp);
+ 	ret = dcp_m4_runtime_live(dcp->runtime);
+ 	if (!ret)
+ 		ret = dcp_m4_runtime_call_stream(dcp->runtime, 473, 1, false, &req,
+@@ -8101,9 +8541,13 @@ int iomfb_m4_resume(struct apple_dcp *owner)
+ 		/* Stays down until the next frame. */
+ 		ret = 0;
+ 	} else if (dcp->powered_off) {
+-		ret = dcp_m4_set_power_state(dcp, true);
++		dcp->dcal_pre_gen = -1;
++		ret = iomfb_m4_send_dcal_pre_power(dcp);
++		if (!ret)
++			ret = dcp_m4_set_power_state(dcp, true);
+ 		if (!ret) {
+ 			dcp->powered_off = false;
++			dcp->blm_gen = -1;
+ 			dcp->vrr_min_sent = 0;
+ 			dcp->vrr_media_sent = 0;
+ 			iomfb_m4_matrix_lost(dcp);
+@@ -8223,6 +8667,11 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
+ 		flush_workqueue(dcp->runtime->wq);
+ 	/* After the flush, as drained callbacks can queue it. */
+ 	cancel_delayed_work_sync(&dcp->idle_cache);
++	cancel_delayed_work_sync(&dcp->blm_work);
++	cancel_work_sync(&dcp->idle_mcc_clear_work);
++	mutex_lock(&dcp->lock);
++	iomfb_m4_idle_mcc_clear(dcp);
++	mutex_unlock(&dcp->lock);
+ 	cancel_delayed_work_sync(&dcp->gate_work);
+ 	iomfb_m4_ext_idle_close(owner, false);
+ 	cancel_delayed_work_sync(&dcp->ext_edid_retry);
+@@ -8275,6 +8724,16 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
+ 			   dcp->vrr_min_sent >> 16,
+ 			   (u32)(((u64)(dcp->vrr_min_sent & 0xffff) * 1000) >> 16),
+ 			   dcp->vrr_media_sent >> 16, dcp->vrr_calls, dcp->vrr_status);
++		seq_printf(s, "rt_bw mailbox=%#llx int_en=%u calls=%u granted=%u declined=%u\n",
++			   dcp->bw_mailbox, READ_ONCE(int_rt_bw),
++			   READ_ONCE(dcp->rt_bw_stats.calls),
++			   READ_ONCE(dcp->rt_bw_stats.granted),
++			   READ_ONCE(dcp->rt_bw_stats.declined));
++		if (r)
++			seq_printf(s, "idle_wire mask=%u ix=%u cacheable=%u size=%u flag=%u mcc=%u prc_reloads=%llu\n",
++				   READ_ONCE(idle_macos_wire_mask), r->idle_surface_ix,
++				   r->idle_cacheable, r->idle_size, r->idle_flag,
++				   READ_ONCE(dcp->idle_mcc_active), dcp->prc_reload_runs);
+ 	}
+ 	mutex_unlock(&dcp->lock);
+ 	return 0;
+diff --git a/drivers/iommu/apple-dart-dcp-format.h b/drivers/iommu/apple-dart-dcp-format.h
+index 52b853b59d97..121de1b74e09 100644
+--- a/drivers/iommu/apple-dart-dcp-format.h
++++ b/drivers/iommu/apple-dart-dcp-format.h
+@@ -2,6 +2,7 @@
+ #ifndef APPLE_DART_DCP_FORMAT_H
+ #define APPLE_DART_DCP_FORMAT_H
+ 
++#include <linux/bits.h>
+ #include <linux/errno.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+@@ -126,6 +127,12 @@ static inline bool dcp_dart_pte_frontend(u64 pte)
+ 	return (pte & 2) && dcp_dart_pte_full_rw(pte, false);
+ }
+ 
++static inline bool dcp_dart_pte_frontend_cacheable(u64 pte)
++{
++	/* Device-only frontend surface (idle cache): NO_CACHE cleared for SLC hits. */
++	return dcp_dart_pte_full_rw(pte, true);
++}
++
+ static inline const struct dcp_adt_segment *
+ dcp_adt_segment_match(const struct dcp_adt_tables *tables, u64 phys, u64 iova, u64 size)
+ {
+diff --git a/drivers/iommu/apple-dart-dcp-scanout.h b/drivers/iommu/apple-dart-dcp-scanout.h
+index 770cbcf7518b..5ed730967311 100644
+--- a/drivers/iommu/apple-dart-dcp-scanout.h
++++ b/drivers/iommu/apple-dart-dcp-scanout.h
+@@ -1,12 +1,14 @@
+ /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+ /* Retained SID0 copy surfaces, confined to the arena fixed at admission. */
+-void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
++void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size,
++					 dma_addr_t *dva, bool cacheable)
+ {
+ 	struct apple_dart_dcp_allocation *allocation;
+ 	struct apple_dart_dcp *dcp;
+ 	struct device_node *node;
+ 	unsigned int root, count, allocated = 0;
+ 	unsigned long flags;
++	int prot = IOMMU_READ | IOMMU_WRITE | (cacheable ? IOMMU_CACHE : 0);
+ 	int ret;
+ 	void *result;
+ 	bool match;
+@@ -56,12 +58,14 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 			goto free_unpublished;
+ 		arch_dma_prep_coherent(allocation->pages[allocated], PAGE_SIZE);
+ 	}
+-	/* Only this Normal-NC mapping may access payload bytes after cache cleaning. */
+-	allocation->cpu = dma_common_pages_remap(allocation->pages, size,
+-						 dma_pgprot(dev, PAGE_KERNEL, 0),
+-						 __builtin_return_address(0));
+-	if (!allocation->cpu)
+-		goto free_unpublished;
++	if (!cacheable) {
++		/* Only this Normal-NC mapping may access payload bytes after cache cleaning. */
++		allocation->cpu = dma_common_pages_remap(allocation->pages, size,
++							 dma_pgprot(dev, PAGE_KERNEL, 0),
++							 __builtin_return_address(0));
++		if (!allocation->cpu)
++			goto free_unpublished;
++	}
+ 	list_add_tail(&allocation->link, &dcp->allocations);
+ 	dcp->allocated += size;
+ 	/* Every outcome after the first possible PTE retains all backing and claims. */
+@@ -70,7 +74,7 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 
+ 		ret = apple_dart_dcp_map_owned(dcp, allocation->dva + i * PAGE_SIZE,
+ 				page_to_phys(allocation->pages[i]), PAGE_SIZE, 1,
+-				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped, true);
++				prot, GFP_KERNEL, &mapped, true);
+ 		if (!ret && mapped != PAGE_SIZE)
+ 			ret = -EIO;
+ 		if (ret)
+@@ -82,15 +86,18 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 	if (ret)
+ 		goto pin_failure;
+ 	for (unsigned int i = 0; i < count; i++) {
++		u64 pte = READ_ONCE(dcp->table[root][i]);
++		bool pte_ok = cacheable ? dcp_dart_pte_frontend_cacheable(pte) :
++					  dcp_dart_pte_frontend(pte);
++
+ 		if (apple_dart_dcp_translate(dcp, allocation->dva + i * PAGE_SIZE) !=
+-		    page_to_phys(allocation->pages[i]) ||
+-		    !dcp_dart_pte_frontend(READ_ONCE(dcp->table[root][i]))) {
++		    page_to_phys(allocation->pages[i]) || !pte_ok) {
+ 			ret = -EIO;
+ 			goto pin_failure;
+ 		}
+ 	}
+ 	*dva = allocation->dva;
+-	result = allocation->cpu;
++	result = cacheable ? (void *)allocation : allocation->cpu;
+ 	goto unlock;
+ pin_failure:
+ 	apple_dart_dcp_fail(dcp, "scanout mapping failed: %d", ret);
+@@ -105,4 +112,10 @@ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *
+ 	mutex_unlock(&dcp->alloc_lock);
+ 	return result;
+ }
++EXPORT_SYMBOL_GPL(apple_dart_dcp_scanout_alloc_flags);
++
++void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
++{
++	return apple_dart_dcp_scanout_alloc_flags(dev, size, dva, false);
++}
+ EXPORT_SYMBOL_GPL(apple_dart_dcp_scanout_alloc);
+diff --git a/drivers/iommu/apple-dart-dcp.h b/drivers/iommu/apple-dart-dcp.h
+index 00daec36f39c..6d58a7be23f4 100644
+--- a/drivers/iommu/apple-dart-dcp.h
++++ b/drivers/iommu/apple-dart-dcp.h
+@@ -1287,7 +1287,9 @@ static int apple_dart_dcp_map_owned(struct apple_dart_dcp *dcp, u64 iova, phys_a
+ 
+ 	/* Generic SID0 DMA keeps the display's no-cache leaf policy. */
+ 	if ((dcp->sid != 23 && !generic && !(shared && (dcp->sid == 16 || dcp->sid == 0) &&
+-	     test_bit(root, dcp->claimed) && prot == (IOMMU_READ | IOMMU_WRITE))) ||
++	     test_bit(root, dcp->claimed) &&
++	     (prot == (IOMMU_READ | IOMMU_WRITE) ||
++	      (dcp->sid == 0 && prot == (IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE))))) ||
+ 	    (generic && (prot & ~(IOMMU_READ | IOMMU_WRITE | IOMMU_NOEXEC))) ||
+ 	    (shared && dcp->sid == 0 && !test_bit(root, dcp->arena)) ||
+ 	    !apple_dart_dcp_iova(iova) || size != DCP_DART_PAGE || !count ||
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index a4520cac2527..d8b89f1410cf 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -229,6 +229,7 @@ static const struct attribute_group apple_pmp_dram_group = {
+ 
+ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030;
+ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
++static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132;
+ 
+ /* T6001 AGX request (see the engine below set_state): AGX is soc-device record 9 on the T6001. */
+ #define APPLE_PMP_T6001_AGX_ID 9
+@@ -2851,10 +2852,15 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
+ 	return 0;
+ }
+ 
++static int apple_pmp_t8132_disp_mcc_apply_rep(struct apple_pmp_report *rep,
++					      u32 size, const char *why);
++
+ static void apple_pmp_report_shutdown(struct platform_device *pdev)
+ {
+ 	struct apple_pmp_report *rep = platform_get_drvdata(pdev);
+ 
++	if (rep && rep->offsets == &apple_pmp_offsets_t8132)
++		apple_pmp_t8132_disp_mcc_apply_rep(rep, 0, "shutdown");
+ 	if (rep && rep->floor)
+ 		pmp_floor_stop(rep->floor, "shutdown");
+ }
+@@ -2907,6 +2913,119 @@ static void apple_pmp_report_complete(struct device *dev)
+ 	mutex_unlock(&f->lock);
+ }
+ 
++/*
++ * T8132 display (disp0, Grp5 / DSID 0x21) system-cache (MCC) way-quota:
++ * MC-DRV-TO-CTRL entry 441 lane 1 = 0x15b on Hardware Replay entry, 0 on exit,
++ * followed by entry 449 = 0 and entry 448 = seq (seeded >= 2 from entry 464).
++ */
++#define PMP_T8132_MC_QUOTA_DISP_ENTRY	441
++#define PMP_T8132_MC_CMD_SEQ_ENTRY	448
++#define PMP_T8132_MC_CMD_ARG_ENTRY	449
++#define PMP_T8132_MC_GRANT_DISP_ENTRY	457
++#define PMP_T8132_MC_ACK_SEQ_ENTRY	464
++#define PMP_T8132_MC_QUOTA_SIZE_MASK	0xfffU
++#define PMP_T8132_MC_QUOTA_DISP_MASK	GENMASK_ULL(31, 16)
++#define PMP_T8132_MC_ACK_POLL_US	50
++#define PMP_T8132_MC_ACK_TIMEOUT_US	2000
++
++static u64 apple_pmp_t8132_mcc_seq;
++static u64 apple_pmp_t8132_disp_mcc_value;
++
++static u64 apple_pmp_t8132_mcc_next_seq_locked(struct apple_pmp_report *rep)
++{
++	u64 ack_seq = readq(rep->base + 16 * PMP_T8132_MC_ACK_SEQ_ENTRY);
++	u64 base = max_t(u64, ack_seq, 1ULL);
++
++	lockdep_assert_held(&rep->lock);
++	if (apple_pmp_t8132_mcc_seq < base)
++		apple_pmp_t8132_mcc_seq = base;
++	return ++apple_pmp_t8132_mcc_seq;
++}
++
++static bool apple_pmp_t8132_disp_mcc_write_locked(struct apple_pmp_report *rep,
++						  u64 quota, u64 *seq_out)
++{
++	void __iomem *upd = rep->base + rep->offsets->update;
++	u64 seq;
++
++	lockdep_assert_held(&rep->lock);
++	if (quota == apple_pmp_t8132_disp_mcc_value || rep->defer)
++		return false;
++	writeq(quota, upd + 8 * PMP_T8132_MC_QUOTA_DISP_ENTRY);
++	writeq(0, upd + 8 * PMP_T8132_MC_CMD_ARG_ENTRY);
++	seq = apple_pmp_t8132_mcc_next_seq_locked(rep);
++	writeq(seq, upd + 8 * PMP_T8132_MC_CMD_SEQ_ENTRY);
++	apple_pmp_t8132_disp_mcc_value = quota;
++	if (seq_out)
++		*seq_out = seq;
++	return true;
++}
++
++static int apple_pmp_t8132_disp_mcc_apply_rep(struct apple_pmp_report *rep,
++					      u32 size, const char *why)
++{
++	u64 quota, seq = 0, ack_seq = 0, granted = 0;
++	unsigned long flags;
++	bool running, wrote = false;
++	u32 grp5;
++	int ret = 0;
++
++	if (!rep || rep->offsets != &apple_pmp_offsets_t8132)
++		return -ENODEV;
++	if (size > PMP_T8132_MC_QUOTA_SIZE_MASK)
++		return -EINVAL;
++
++	quota = FIELD_PREP(PMP_T8132_MC_QUOTA_DISP_MASK, size);
++
++	spin_lock_irqsave(&rep->lock, flags);
++	running = apple_pmp_report_running(rep);
++	if (quota && !running)
++		ret = -EAGAIN;
++	else
++		wrote = apple_pmp_t8132_disp_mcc_write_locked(rep, quota, &seq);
++	spin_unlock_irqrestore(&rep->lock, flags);
++
++	if (!wrote)
++		return ret;
++
++	if (running) {
++		ret = readq_poll_timeout(rep->base + 16 * PMP_T8132_MC_ACK_SEQ_ENTRY,
++					 ack_seq, ack_seq >= seq,
++					 PMP_T8132_MC_ACK_POLL_US,
++					 PMP_T8132_MC_ACK_TIMEOUT_US);
++		granted = readq(rep->base + 16 * PMP_T8132_MC_GRANT_DISP_ENTRY);
++		grp5 = FIELD_GET(PMP_T8132_MC_QUOTA_DISP_MASK, granted);
++		if (ret)
++			dev_warn(rep->dev,
++				 "t8132: DISP MCC Grp5 quota (%s): entry %u=0x%08llx seq=%llu ack=%llu (timeout) grp5=0x%04x\n",
++				 why, PMP_T8132_MC_QUOTA_DISP_ENTRY, quota, seq, ack_seq, grp5);
++		else
++			dev_dbg(rep->dev,
++				"t8132: DISP MCC Grp5 quota (%s): entry %u=0x%08llx seq=%llu ack=%llu grp5=0x%04x\n",
++				why, PMP_T8132_MC_QUOTA_DISP_ENTRY, quota, seq, ack_seq, grp5);
++	}
++	return ret;
++}
++
++int apple_pmp_report_set_disp_mcc_quota(u32 size)
++{
++	struct apple_pmp_report *rep;
++	int ret = -ENODEV;
++
++	if (size > PMP_T8132_MC_QUOTA_SIZE_MASK)
++		return -EINVAL;
++
++	guard(mutex)(&apple_pmp_reports_lock);
++	list_for_each_entry(rep, &apple_pmp_reports, list) {
++		if (rep->offsets != &apple_pmp_offsets_t8132)
++			continue;
++		ret = apple_pmp_t8132_disp_mcc_apply_rep(rep, size,
++							 size ? "idle-replay" : "idle-exit");
++		break;
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(apple_pmp_report_set_disp_mcc_quota);
+ /* System sleep: publish level 0 first, and sample again after resume. */
+ static int apple_pmp_report_suspend(struct device *dev)
+ {
+diff --git a/drivers/soc/apple/mcc-t8132-entry.h b/drivers/soc/apple/mcc-t8132-entry.h
+new file mode 100644
+index 000000000000..3b5a2922d481
+--- /dev/null
++++ b/drivers/soc/apple/mcc-t8132-entry.h
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++/*
++ * T8132 (J604): the memory-controller words macOS 26B123's kernel writes in the first
++ * 0.53 s after it starts that lie inside the mcc register apertures, in its order,
++ * MEASURED under the hypervisor (recording from entry): both AMCCs' plane enables built
++ * bit by bit, each after a 0xff000000000 configuration word, and the stage words with
++ * their range words. iBoot leaves them at 0. Left out: the region-lock (ctrr) words
++ * (Linux arms no lock) and the lane tables of the DCS channel pages, which lie outside
++ * the apertures. 119 of macOS's 403 writes. Physical address, width in bytes, value.
++ */
++#ifndef __MCC_T8132_ENTRY_H__
++#define __MCC_T8132_ENTRY_H__
++
++struct mcc_t8132_entry_write {
++	u64 pa;
++	u8 width;
++	u64 value;
++};
++
++static const struct mcc_t8132_entry_write mcc_t8132_entry_seq[] = {
++	{ 0x220024098, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x100 },
++	{ 0x222024098, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x100 },
++	{ 0x220064098, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x100 },
++	{ 0x222064098, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x100 },
++	{ 0x220024018, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x101 },
++	{ 0x222024018, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x101 },
++	{ 0x222064018, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x101 },
++	{ 0x220064018, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x101 },
++	{ 0x222024028, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x103 },
++	{ 0x220024028, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x103 },
++	{ 0x222064028, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x103 },
++	{ 0x220064028, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x103 },
++	{ 0x222024038, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x107 },
++	{ 0x220024038, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x107 },
++	{ 0x222064038, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x107 },
++	{ 0x220064038, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x107 },
++	{ 0x222024048, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x10f },
++	{ 0x220024048, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x10f },
++	{ 0x222064048, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x10f },
++	{ 0x220064048, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x10f },
++	{ 0x222024058, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x11f },
++	{ 0x220024058, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x11f },
++	{ 0x2220240a8, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x31f },
++	{ 0x220064058, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x11f },
++	{ 0x222024068, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x33f },
++	{ 0x2200640a8, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x31f },
++	{ 0x2220640a8, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x30f },
++	{ 0x220024068, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x13f },
++	{ 0x222064068, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x32f },
++	{ 0x220064068, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x33f },
++	{ 0x222024078, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x37f },
++	{ 0x220024078, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x17f },
++	{ 0x222064078, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x36f },
++	{ 0x220064078, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x37f },
++	{ 0x222024088, 8, 0xff000000000 },
++	{ 0x222024000, 8, 0x3ff },
++	{ 0x220024088, 8, 0xff000000000 },
++	{ 0x220024000, 8, 0x1ff },
++	{ 0x222064088, 8, 0xff000000000 },
++	{ 0x222064000, 8, 0x3ef },
++	{ 0x220064088, 8, 0xff000000000 },
++	{ 0x220064000, 8, 0x3ff },
++	{ 0x220024858, 8, 0x100000100501000 },
++	{ 0x220024810, 8, 0x103fff00000000 },
++	{ 0x220024860, 8, 0xff000000000 },
++	{ 0x220024800, 8, 0x1 },
++	{ 0x220024868, 8, 0x200000100501000 },
++	{ 0x220024870, 8, 0xff000000000 },
++	{ 0x220024800, 8, 0x3 },
++	{ 0x220024878, 8, 0x100000000500000 },
++	{ 0x220024880, 8, 0xff000000000 },
++	{ 0x220024800, 8, 0x7 },
++	{ 0x220064858, 8, 0x200000000500000 },
++	{ 0x220064810, 8, 0x103fff00000000 },
++	{ 0x220064860, 8, 0xff000000000 },
++	{ 0x220064800, 8, 0x1 },
++	{ 0x220064868, 8, 0x100001714910100 },
++	{ 0x220064870, 8, 0xff000000000 },
++	{ 0x220064800, 8, 0x3 },
++	{ 0x220064878, 8, 0x200001714910100 },
++	{ 0x220064880, 8, 0xff000000000 },
++	{ 0x220064800, 8, 0x7 },
++	{ 0x222024858, 8, 0x100003ffff00000 },
++	{ 0x222024810, 8, 0x103fff00000000 },
++	{ 0x222024860, 8, 0xff000000000 },
++	{ 0x222024800, 8, 0x1 },
++	{ 0x222024868, 8, 0x200003ffff00000 },
++	{ 0x222024870, 8, 0xff000000000 },
++	{ 0x222024800, 8, 0x3 },
++	{ 0x222024878, 8, 0x100001d2ff1d2c0 },
++	{ 0x222024880, 8, 0xff000000000 },
++	{ 0x222024800, 8, 0x7 },
++	{ 0x222064858, 8, 0x200001d2ff1d2c0 },
++	{ 0x222064810, 8, 0x103fff00000000 },
++	{ 0x222064860, 8, 0xff000000000 },
++	{ 0x222064800, 8, 0x1 },
++	{ 0x220027018, 8, 0x10000000 },
++	{ 0x220027008, 8, 0x700 },
++	{ 0x220027000, 8, 0x11 },
++	{ 0x220067008, 8, 0x708 },
++	{ 0x220067000, 8, 0x1 },
++	{ 0x222027008, 8, 0x710 },
++	{ 0x222027000, 8, 0x1 },
++	{ 0x222067008, 8, 0x718 },
++	{ 0x222067000, 8, 0x1 },
++};
++
++#endif
+diff --git a/drivers/soc/apple/mcc.c b/drivers/soc/apple/mcc.c
+index 4ab3f0ba4b00..822c408c955f 100644
+--- a/drivers/soc/apple/mcc.c
++++ b/drivers/soc/apple/mcc.c
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -96,6 +97,8 @@ static const struct apple_mcc_hw apple_mcc_ways_off_hw = { .ways_off = true };
+ struct apple_mcc {
+ 	struct device *dev;
+ 	void __iomem *planes[MCC_MAX_PLANES];
++	phys_addr_t plane_pa[MCC_MAX_PLANES];
++	resource_size_t plane_size[MCC_MAX_PLANES];
+ 	unsigned int nr_planes;
+ 	void __iomem *bcast;
+ 	void __iomem *dcs;
+@@ -605,6 +608,46 @@ static int apple_mcc_map_dcs_ctl(struct device *dev,
+ 	return 0;
+ }
+ 
++#include "mcc-t8132-entry.h"
++
++static bool t8132_entry_replay = true;
++module_param(t8132_entry_replay, bool, 0444);
++MODULE_PARM_DESC(t8132_entry_replay,
++		 "T8132: replay macOS AMCC plane-enable and stage words at probe and deep-sleep resume (default: Y)");
++
++static void apple_mcc_replay_t8132(struct apple_mcc *mcc)
++{
++	unsigned int i, done = 0, skipped = 0;
++
++	if (mcc->nr_planes != 2 || !mcc->plane_size[0] || !mcc->plane_size[1])
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(mcc_t8132_entry_seq); i++) {
++		const struct mcc_t8132_entry_write *w = &mcc_t8132_entry_seq[i];
++		unsigned int p = w->pa >= mcc->plane_pa[1];
++		u64 off;
++
++		if (w->pa < mcc->plane_pa[p]) {
++			skipped++;
++			continue;
++		}
++		off = w->pa - mcc->plane_pa[p];
++		if (w->width > mcc->plane_size[p] ||
++		    off > mcc->plane_size[p] - w->width) {
++			skipped++;
++			continue;
++		}
++		if (w->width == 8)
++			writeq(w->value, mcc->planes[p] + off);
++		else
++			writel(w->value, mcc->planes[p] + off);
++		udelay(1);
++		done++;
++	}
++	dev_info(mcc->dev, "t8132: replayed %u AMCC entry words, %u skipped\n",
++		 done, skipped);
++}
++
+ static int apple_mcc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -641,6 +684,8 @@ static int apple_mcc_probe(struct platform_device *pdev)
+ 		mcc->planes[mcc->nr_planes] = devm_platform_ioremap_resource(pdev, mcc->nr_planes);
+ 		if (IS_ERR(mcc->planes[mcc->nr_planes]))
+ 			return PTR_ERR(mcc->planes[mcc->nr_planes]);
++		mcc->plane_pa[mcc->nr_planes] = res->start;
++		mcc->plane_size[mcc->nr_planes] = resource_size(res);
+ 		mcc->nr_planes++;
+ 	}
+ 	if (!mcc->nr_planes)
+@@ -669,6 +714,8 @@ static int apple_mcc_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	}
+ 	/* Allocation is only a performance setting: leave a cache that is not ready alone. */
++	if (mcc->retained && mcc->nr_planes == 2 && t8132_entry_replay)
++		apple_mcc_replay_t8132(mcc);
+ 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+ 	if (!ret) {
+ 		mcc->enabled = true;
+@@ -793,6 +840,8 @@ static int apple_mcc_resume_locked(struct device *dev)
+ 	    FIELD_GET(MCC_CACHE_WAYS_ENABLED, readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+ 		apple_mcc_set_ways(mcc, mcc->ways);
+ 	/* Only a performance setting: a cache not ready after the wake stays off. */
++	if (mcc->retained && !was_s2idle && mcc->nr_planes == 2 && t8132_entry_replay)
++		apple_mcc_replay_t8132(mcc);
+ 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+ 	mcc->enabled = !ret;
+ 	if (ret)
+diff --git a/include/linux/soc/apple/dart.h b/include/linux/soc/apple/dart.h
+index 696fc807e007..585a80e40516 100644
+--- a/include/linux/soc/apple/dart.h
++++ b/include/linux/soc/apple/dart.h
+@@ -82,6 +82,8 @@ int apple_dart_dcp_dispext_window_unmap(struct device *piodma, u64 dva);
+ int apple_dart_dcp_dispext_qualify(struct device *piodma);
+ 
+ /* Private retained SID0 scanout, not the firmware's capped D451 allocation class. */
++void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size,
++					 dma_addr_t *dva, bool cacheable);
+ void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva);
+ 
+ #else
+@@ -165,6 +167,12 @@ static inline int apple_dart_dcp_dispext_scanout_map_peer(struct device *src_pio
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline void *apple_dart_dcp_scanout_alloc_flags(struct device *dev, size_t size,
++						       dma_addr_t *dva, bool cacheable)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
+ static inline void *apple_dart_dcp_scanout_alloc(struct device *dev, size_t size, dma_addr_t *dva)
+ {
+ 	return ERR_PTR(-EOPNOTSUPP);
+diff --git a/include/linux/soc/apple/pmp-report.h b/include/linux/soc/apple/pmp-report.h
+index ccd2267f05f1..fb150bb95fda 100644
+--- a/include/linux/soc/apple/pmp-report.h
++++ b/include/linux/soc/apple/pmp-report.h
+@@ -53,6 +53,12 @@ void apple_pmp_agx_activity_begin(void);
+ void apple_pmp_agx_activity_end(void);
+ void apple_pmp_agx_activity_release(void);
+ void apple_pmp_agx_activity_resume(void);
++/*
++ * T8132: set the display (disp0, Grp5 / DSID 0x21) MCC system-cache way-quota
++ * (MC-DRV-TO-CTRL entry 441 lane 1; 0x15b on Hardware Replay entry, 0 on exit)
++ * and wait for PMP acknowledgment in MC-CTRL-TO-DRV entry 464. May sleep.
++ */
++int apple_pmp_report_set_disp_mcc_quota(u32 size);
+ #else
+ static inline int apple_pmp_report_entry_request(const struct device_node *entry,
+ 						 bool enable)
+@@ -120,6 +126,11 @@ static inline void apple_pmp_agx_activity_release(void)
+ {
+ }
+ 
++static inline int apple_pmp_report_set_disp_mcc_quota(u32 size)
++{
++	return -ENODEV;
++}
++
+ static inline int apple_pmp_report_wait_supplier_ready(struct device *supplier,
+ 						unsigned int timeout_ms)
+ {
+-- 
+2.55.0
+

@@ -1,0 +1,226 @@
+From 06cf7a1162d5dce4e9dfc48b34523a0a5b13134c Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Thu, 10 Dec 2026 04:18:23 -0600
+Subject: [PATCH] irqchip/apple-aic: deliver T8132 device IRQs to the E cluster
+ by default
+
+Add runtime-writable irq_apple_aic.t8132_irq_cluster (0644, default 0 =
+E cluster, -1 = boot CPU) so T8132 device interrupts are routed via
+SIQ_CFG to the E cluster once online instead of waking the P cluster on
+every interrupt, handing back to the boot CPUs if the last E core goes
+offline.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/irqchip/irq-apple-aic.c | 155 ++++++++++++++++++++++++++++++++
+ 1 file changed, 155 insertions(+)
+
+diff --git a/drivers/irqchip/irq-apple-aic.c b/drivers/irqchip/irq-apple-aic.c
+index 3a4f1fab4281..187b6a15c261 100644
+--- a/drivers/irqchip/irq-apple-aic.c
++++ b/drivers/irqchip/irq-apple-aic.c
+@@ -47,6 +47,7 @@
+ 
+ #include <linux/bits.h>
+ #include <linux/bitfield.h>
++#include <linux/cleanup.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -55,7 +56,10 @@
+ #include <linux/irqdomain.h>
+ #include <linux/jump_label.h>
+ #include <linux/limits.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
++#include <linux/smp.h>
+ #include <linux/soc/apple/sleep.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
+@@ -282,6 +286,8 @@ struct aic_info {
+ 	bool fw_suspend;
+ 	/* If set, fw_suspend holds only where this says the sleep is described */
+ 	bool (*fw_suspend_described)(void);
++	/* SIQ_CFG may move IRQ delivery to another cluster (t8132_irq_cluster). */
++	bool siq_cluster_route;
+ };
+ 
+ static const struct aic_info aic1_info __initconst = {
+@@ -407,6 +413,7 @@ static const struct aic_info aic3_t8132_info __initconst = {
+ 	.local_fast_ipi = true,
+ 	.vm_timer_fiq_readonly = true,
+ 	.fw_suspend = true,
++	.siq_cluster_route = true,
+ };
+ 
+ static const struct aic_info aic3_t8142_info __initconst = {
+@@ -516,6 +523,53 @@ static DEFINE_PER_CPU(u32, aic_cpu_hwid);
+ /* CPUs that accept hardware IRQs, read from SIQ_CFG on AICv2+ at EL2 */
+ static struct cpumask aic_irq_cpus;
+ 
++/*
++ * T8132: the boot chain leaves one CPU accepting AIC IRQs (CPU 0, a P core, on
++ * J604), so every device IRQ wakes the P cluster. Default t8132_irq_cluster=0
++ * (the E cluster, MPIDR Aff1=0) moves device IRQ delivery to E cores once one
++ * is online and hands it back to the boot CPUs before the last goes offline.
++ * -1 leaves IRQs on the boot CPUs.
++ */
++static int t8132_irq_cluster;
++
++static struct cpumask aic_route_boot_cpus;	/* CPUs that accepted IRQs as booted */
++static struct cpumask aic_route_cpus;		/* CPUs of the cluster now accepting */
++static DEFINE_MUTEX(aic_route_lock);
++static int aic_route_cluster = -1;
++static int aic_route_state = -1;
++static bool aic_route_ready;
++static DEFINE_MUTEX(aic_route_param_lock);
++static int aic_route_apply(int cluster);
++
++static int t8132_irq_cluster_set(const char *val, const struct kernel_param *kp)
++{
++	int cluster, ret;
++
++	ret = kstrtoint(val, 0, &cluster);
++	if (ret)
++		return ret;
++	if (cluster < -1 || cluster > 7)
++		return -EINVAL;
++	guard(mutex)(&aic_route_param_lock);
++	if (!aic_route_ready) {
++		t8132_irq_cluster = cluster;
++		return 0;
++	}
++	ret = aic_route_apply(cluster);
++	if (!ret)
++		t8132_irq_cluster = cluster;
++	return ret;
++}
++
++static const struct kernel_param_ops t8132_irq_cluster_ops = {
++	.set = t8132_irq_cluster_set,
++	.get = param_get_int,
++};
++
++module_param_cb(t8132_irq_cluster, &t8132_irq_cluster_ops, &t8132_irq_cluster, 0644);
++MODULE_PARM_DESC(t8132_irq_cluster,
++		 "T8132: CPU cluster (MPIDR Aff1) taking AIC IRQs (default 0, the E cluster; -1: the boot CPU)");
++
+ static void aic_handle_ipi(struct pt_regs *regs);
+ 
+ static u32 aic_ic_read(struct aic_irq_chip *ic, u32 reg)
+@@ -1217,6 +1271,12 @@ static int aic_init_cpu(unsigned int cpu)
+ 		}
+ 	}
+ 
++	/* Which CPUs the boot chain left accepting IRQs, for t8132_irq_cluster. */
++	if (aic_irqc->info.siq_cluster_route && is_kernel_in_hyp_mode() &&
++	    FIELD_GET(SIQ_CFG_ROUTE, read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1)) !=
++	    SIQ_CFG_ROUTE_NONE)
++		cpumask_set_cpu(cpu, &aic_route_boot_cpus);
++
+ 	/* Initialize the local mask state */
+ 	__this_cpu_write(aic_fiq_unmasked, 0);
+ 
+@@ -1669,3 +1729,98 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
+ IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
+ IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
+ IRQCHIP_DECLARE(apple_aic3, "apple,t8122-aic3", aic_of_ic_init);
++
++/* Runs on the CPU whose SIQ_CFG it sets: accept AIC IRQs (route 0) or none. */
++static void aic_siq_route(void *accept)
++{
++	sysreg_clear_set_s(SYS_IMP_APL_SIQ_CFG_EL1, SIQ_CFG_ROUTE,
++			   FIELD_PREP(SIQ_CFG_ROUTE, accept ? 0 : SIQ_CFG_ROUTE_NONE));
++	isb();
++}
++
++static bool aic_route_in_cluster(unsigned int cpu)
++{
++	return MPIDR_CLUSTER(cpu_logical_map(cpu)) == aic_route_cluster;
++}
++
++static int aic_route_online(unsigned int cpu)
++{
++	unsigned int b;
++
++	if (!aic_route_in_cluster(cpu))
++		return 0;
++	guard(mutex)(&aic_route_lock);
++	aic_siq_route((void *)1);
++	cpumask_set_cpu(cpu, &aic_route_cpus);
++	/* This CPU accepts IRQs now: release the boot CPUs outside the cluster. */
++	for_each_cpu(b, &aic_route_boot_cpus)
++		if (cpu_online(b) && !aic_route_in_cluster(b))
++			smp_call_function_single(b, aic_siq_route, NULL, 1);
++	return 0;
++}
++
++static int aic_route_offline(unsigned int cpu)
++{
++	unsigned int b;
++
++	if (!aic_route_in_cluster(cpu))
++		return 0;
++	guard(mutex)(&aic_route_lock);
++	cpumask_clear_cpu(cpu, &aic_route_cpus);
++	/* The last one: give IRQs back to the boot CPUs before this CPU stops. */
++	if (cpumask_empty(&aic_route_cpus))
++		for_each_cpu(b, &aic_route_boot_cpus)
++			if (cpu_online(b) && b != cpu)
++				smp_call_function_single(b, aic_siq_route, (void *)1, 1);
++	if (!cpumask_test_cpu(cpu, &aic_route_boot_cpus) || !cpumask_empty(&aic_route_cpus))
++		aic_siq_route(NULL);
++	return 0;
++}
++
++static int aic_route_apply(int cluster)
++{
++	int ret;
++
++	if (cluster == aic_route_cluster)
++		return 0;
++	if (aic_route_state >= 0) {
++		cpuhp_remove_state(aic_route_state);
++		aic_route_state = -1;
++	}
++	aic_route_cluster = cluster;
++	if (cluster < 0) {
++		pr_info("IRQs back to the boot CPUs %*pbl\n",
++			cpumask_pr_args(&aic_route_boot_cpus));
++		return 0;
++	}
++	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "irqchip/apple-aic/route:online",
++				aic_route_online, aic_route_offline);
++	if (ret < 0) {
++		pr_err("t8132_irq_cluster=%d: hotplug state failed (%d)\n", cluster, ret);
++		aic_route_cluster = -1;
++		return ret;
++	}
++	aic_route_state = ret;
++	pr_info("IRQs to cluster %d: CPUs %*pbl accept, boot CPUs were %*pbl\n",
++		cluster, cpumask_pr_args(&aic_route_cpus), cpumask_pr_args(&aic_route_boot_cpus));
++	return 0;
++}
++
++static int __init aic_route_init(void)
++{
++	if (!aic_irqc || !aic_irqc->info.siq_cluster_route)
++		return 0;
++	if (!is_kernel_in_hyp_mode() || cpumask_empty(&aic_route_boot_cpus)) {
++		if (t8132_irq_cluster >= 0)
++			pr_info("t8132_irq_cluster=%d not applied: not at EL2 or no boot IRQ CPU found\n",
++				t8132_irq_cluster);
++		t8132_irq_cluster = -1;
++		return 0;
++	}
++	guard(mutex)(&aic_route_param_lock);
++	aic_route_ready = true;
++	if (t8132_irq_cluster >= 0 && aic_route_apply(t8132_irq_cluster))
++		t8132_irq_cluster = -1;
++	return 0;
++}
++late_initcall(aic_route_init);
+-- 
+2.55.0
+
