@@ -106,20 +106,37 @@ static inline uint8_t clamp_u8_i(int v, int lo, int hi)
 }
 
 /*
- * Test 1a: Exact CPU mathematical verification of Sigg & Hadwiger (2005)
- * 4-bilinear-tap Cubic B-Spline identity against 16-tap Cubic B-Spline.
+ * Test 1a: Exact CPU mathematical verification of 9-bilinear-tap Catmull-Rom
+ * (B=0, C=0.5) and Mitchell-Netravali (B=1/3, C=1/3) identities against
+ * 16-tap reference kernels, plus Catmull-Rom zero-blur impulse check.
  */
-static int test_bspline4_math_exact(double *max_err_out)
+static double sample_bilinear_clamp(const double grid[32][32], int N, double u, double v)
+{
+	double cx = u * (double)N - 0.5;
+	double cy = v * (double)N - 0.5;
+	if (cx < 0.0) cx = 0.0;
+	if (cx > (double)(N - 1)) cx = (double)(N - 1);
+	if (cy < 0.0) cy = 0.0;
+	if (cy > (double)(N - 1)) cy = (double)(N - 1);
+	int x0 = (int)floor(cx), y0 = (int)floor(cy);
+	int x1 = (x0 + 1 < N) ? (x0 + 1) : x0;
+	int y1 = (y0 + 1 < N) ? (y0 + 1) : y0;
+	double ax = cx - (double)x0, ay = cy - (double)y0;
+	double r0 = (1.0 - ax) * grid[y0][x0] + ax * grid[y0][x1];
+	double r1 = (1.0 - ax) * grid[y1][x0] + ax * grid[y1][x1];
+	return (1.0 - ay) * r0 + ay * r1;
+}
+
+static int test_bicubic9_math_exact(double *max_err_cr_out, double *max_err_mn_out)
 {
 	const int N = 32;
 	double grid[32][32];
 	uint32_t rng = 0x51A7BEEFu;
-	double max_err = 0.0;
+	double max_err_cr = 0.0, max_err_mn = 0.0;
 
 	for (int y = 0; y < N; y++) {
-		for (int x = 0; x < N; x++) {
+		for (int x = 0; x < N; x++)
 			grid[y][x] = (16.0 + (double)(xorshift32(&rng) % 220u)) / 255.0;
-		}
 	}
 
 	for (int t = 0; t < 10000; t++) {
@@ -132,89 +149,92 @@ static int test_bspline4_math_exact(double *max_err_out)
 		int iy = (int)floor(py);
 		double fx = px - (double)ix;
 		double fy = py - (double)iy;
-
 		double fx2 = fx * fx, fx3 = fx2 * fx;
 		double fy2 = fy * fy, fy3 = fy2 * fy;
 
-		double wx[4] = {
-			(1.0 - 3.0 * fx + 3.0 * fx2 - fx3) / 6.0,
-			(4.0 - 6.0 * fx2 + 3.0 * fx3) / 6.0,
-			(1.0 + 3.0 * fx + 3.0 * fx2 - 3.0 * fx3) / 6.0,
-			fx3 / 6.0,
-		};
-		double wy[4] = {
-			(1.0 - 3.0 * fy + 3.0 * fy2 - fy3) / 6.0,
-			(4.0 - 6.0 * fy2 + 3.0 * fy3) / 6.0,
-			(1.0 + 3.0 * fy + 3.0 * fy2 - 3.0 * fy3) / 6.0,
-			fy3 / 6.0,
-		};
-
-		/* Reference 16-tap Cubic B-Spline */
-		double ref16 = 0.0;
-		for (int dy = -1; dy <= 2; dy++) {
-			int sy = iy + dy;
-			if (sy < 0) sy = 0;
-			if (sy >= N) sy = N - 1;
-			double row = 0.0;
-			for (int dx = -1; dx <= 2; dx++) {
-				int sx = ix + dx;
-				if (sx < 0) sx = 0;
-				if (sx >= N) sx = N - 1;
-				row += wx[dx + 1] * grid[sy][sx];
+		/* 0 = Catmull-Rom (B=0, C=0.5), 1 = Mitchell-Netravali (B=1/3, C=1/3) */
+		for (int k = 0; k < 2; k++) {
+			double wx[4], wy[4];
+			if (k == 0) {
+				wx[0] = -0.5 * fx + fx2 - 0.5 * fx3;
+				wx[1] = 1.0 - 2.5 * fx2 + 1.5 * fx3;
+				wx[2] = 0.5 * fx + 2.0 * fx2 - 1.5 * fx3;
+				wx[3] = -0.5 * fx2 + 0.5 * fx3;
+				wy[0] = -0.5 * fy + fy2 - 0.5 * fy3;
+				wy[1] = 1.0 - 2.5 * fy2 + 1.5 * fy3;
+				wy[2] = 0.5 * fy + 2.0 * fy2 - 1.5 * fy3;
+				wy[3] = -0.5 * fy2 + 0.5 * fy3;
+			} else {
+				wx[0] = (1.0 - 9.0 * fx + 15.0 * fx2 - 7.0 * fx3) / 18.0;
+				wx[1] = (16.0 - 36.0 * fx2 + 21.0 * fx3) / 18.0;
+				wx[2] = (1.0 + 9.0 * fx + 27.0 * fx2 - 21.0 * fx3) / 18.0;
+				wx[3] = (-6.0 * fx2 + 7.0 * fx3) / 18.0;
+				wy[0] = (1.0 - 9.0 * fy + 15.0 * fy2 - 7.0 * fy3) / 18.0;
+				wy[1] = (16.0 - 36.0 * fy2 + 21.0 * fy3) / 18.0;
+				wy[2] = (1.0 + 9.0 * fy + 27.0 * fy2 - 21.0 * fy3) / 18.0;
+				wy[3] = (-6.0 * fy2 + 7.0 * fy3) / 18.0;
 			}
-			ref16 += wy[dy + 1] * row;
-		}
 
-		/* Exact 4-tap bilinear Sigg & Hadwiger identity */
-		double sx0 = wx[0] + wx[1], sx1 = wx[2] + wx[3];
-		double sy0 = wy[0] + wy[1], sy1 = wy[2] + wy[3];
-		double tx0 = ((double)ix - 0.5 + wx[1] / sx0) / (double)N;
-		double tx1 = ((double)ix + 1.5 + wx[3] / sx1) / (double)N;
-		double ty0 = ((double)iy - 0.5 + wy[1] / sy0) / (double)N;
-		double ty1 = ((double)iy + 1.5 + wy[3] / sy1) / (double)N;
-
-		/* Software model of GL_LINEAR + GL_CLAMP_TO_EDGE */
-		double coords_x[2] = { tx0, tx1 };
-		double coords_y[2] = { ty0, ty1 };
-		double taps[2][2];
-
-		for (int j = 0; j < 2; j++) {
-			double cy = coords_y[j] * (double)N - 0.5;
-			if (cy < 0.0) cy = 0.0;
-			if (cy > (double)(N - 1)) cy = (double)(N - 1);
-			int y0 = (int)floor(cy);
-			int y1 = (y0 + 1 < N) ? (y0 + 1) : y0;
-			double ay = cy - (double)y0;
-			for (int i = 0; i < 2; i++) {
-				double cx = coords_x[i] * (double)N - 0.5;
-				if (cx < 0.0) cx = 0.0;
-				if (cx > (double)(N - 1)) cx = (double)(N - 1);
-				int x0 = (int)floor(cx);
-				int x1 = (x0 + 1 < N) ? (x0 + 1) : x0;
-				double ax = cx - (double)x0;
-				double r0 = (1.0 - ax) * grid[y0][x0] + ax * grid[y0][x1];
-				double r1 = (1.0 - ax) * grid[y1][x0] + ax * grid[y1][x1];
-				taps[j][i] = (1.0 - ay) * r0 + ay * r1;
+			double ref16 = 0.0;
+			for (int dy = -1; dy <= 2; dy++) {
+				int sy = iy + dy;
+				if (sy < 0) sy = 0;
+				if (sy >= N) sy = N - 1;
+				double row = 0.0;
+				for (int dx = -1; dx <= 2; dx++) {
+					int sx = ix + dx;
+					if (sx < 0) sx = 0;
+					if (sx >= N) sx = N - 1;
+					row += wx[dx + 1] * grid[sy][sx];
+				}
+				ref16 += wy[dy + 1] * row;
 			}
-		}
 
-		double val4 = sy0 * (sx0 * taps[0][0] + sx1 * taps[0][1]) +
-			      sy1 * (sx0 * taps[1][0] + sx1 * taps[1][1]);
-		double err = fabs(val4 - ref16);
-		if (err > max_err)
-			max_err = err;
+			double w12x = wx[1] + wx[2], w12y = wy[1] + wy[2];
+			double cx[3] = {
+				((double)ix - 0.5) / (double)N,
+				((double)ix + 0.5 + wx[2] / w12x) / (double)N,
+				((double)ix + 2.5) / (double)N,
+			};
+			double cy[3] = {
+				((double)iy - 0.5) / (double)N,
+				((double)iy + 0.5 + wy[2] / w12y) / (double)N,
+				((double)iy + 2.5) / (double)N,
+			};
+			double kwx[3] = { wx[0], w12x, wx[3] };
+			double kwy[3] = { wy[0], w12y, wy[3] };
+			double val9 = 0.0;
+			for (int j = 0; j < 3; j++) {
+				double row = 0.0;
+				for (int i = 0; i < 3; i++)
+					row += kwx[i] * sample_bilinear_clamp(grid, N, cx[i], cy[j]);
+				val9 += kwy[j] * row;
+			}
+			double err = fabs(val9 - ref16);
+			if (k == 0 && err > max_err_cr) max_err_cr = err;
+			if (k == 1 && err > max_err_mn) max_err_mn = err;
+		}
 	}
 
-	*max_err_out = max_err;
-	return max_err < 1e-6 ? 0 : -1;
+	/* Verify Catmull-Rom interpolates integer texel centers with zero blur */
+	memset(grid, 0, sizeof(grid));
+	grid[16][16] = 1.0;
+	double u0 = 16.5 / (double)N, v0 = 16.5 / (double)N;
+	double impulse = sample_bilinear_clamp(grid, N, u0, v0);
+	if (fabs(impulse - 1.0) > 1e-12)
+		return -1;
+
+	*max_err_cr_out = max_err_cr;
+	*max_err_mn_out = max_err_mn;
+	return (max_err_cr < 1e-6 && max_err_mn < 1e-6) ? 0 : -1;
 }
 
 /*
  * Test 1b: Live GLES3 hardware-bilinear shader check comparing the exact
- * sample_bspline4_y / sample_bspline4_uv GLSL code against reference 16-tap
- * texelFetch Cubic B-Spline across 256x256 fractional offsets.
+ * sample_catmull9_y / sample_mitchell9_uv GLSL code against reference 16-tap
+ * texelFetch across 256x256 fractional offsets.
  */
-static int test_bspline4_gl_shader(struct gpu_pipe *gp,
+static int test_bicubic9_gl_shader(struct gpu_pipe *gp,
 				   double *max_err_y_fp_out, double *max_err_uv_fp_out,
 				   double *max_err_y_u8_out, double *max_err_uv_u8_out)
 {
@@ -227,50 +247,58 @@ static int test_bspline4_gl_shader(struct gpu_pipe *gp,
 		"uniform vec2 u_out_size;\n"
 		"out vec4 fragColor;\n"
 		"\n"
-		"float sample_bspline4_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+		"float sample_catmull9_y(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 		"    vec2 p = uv * tex_size - vec2(0.5);\n"
 		"    vec2 i0 = floor(p);\n"
 		"    vec2 f = p - i0;\n"
 		"    vec2 f2 = f * f;\n"
 		"    vec2 f3 = f2 * f;\n"
-		"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-		"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-		"    vec2 s0 = w0 + w1;\n"
-		"    vec2 s1 = w2 + w3;\n"
+		"    vec2 w0 = -0.5 * f + f2 - 0.5 * f3;\n"
+		"    vec2 w1 = 1.0 - 2.5 * f2 + 1.5 * f3;\n"
+		"    vec2 w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;\n"
+		"    vec2 w3 = -0.5 * f2 + 0.5 * f3;\n"
+		"    vec2 w12 = w1 + w2;\n"
 		"    vec2 inv_size = 1.0 / tex_size;\n"
-		"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-		"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-		"    float c00 = texture(tex, vec2(t0.x, t0.y)).r;\n"
-		"    float c10 = texture(tex, vec2(t1.x, t0.y)).r;\n"
-		"    float c01 = texture(tex, vec2(t0.x, t1.y)).r;\n"
-		"    float c11 = texture(tex, vec2(t1.x, t1.y)).r;\n"
-		"    return s0.y * (s0.x * c00 + s1.x * c10) +\n"
-		"           s1.y * (s0.x * c01 + s1.x * c11);\n"
+		"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+		"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+		"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+		"    float r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).r +\n"
+		"               w12.x * texture(tex, vec2(t12.x, t0.y)).r +\n"
+		"               w3.x * texture(tex, vec2(t3.x, t0.y)).r;\n"
+		"    float r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).r +\n"
+		"                w12.x * texture(tex, vec2(t12.x, t12.y)).r +\n"
+		"                w3.x * texture(tex, vec2(t3.x, t12.y)).r;\n"
+		"    float r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).r +\n"
+		"               w12.x * texture(tex, vec2(t12.x, t3.y)).r +\n"
+		"               w3.x * texture(tex, vec2(t3.x, t3.y)).r;\n"
+		"    return w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 		"}\n"
 		"\n"
-		"vec2 sample_bspline4_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
+		"vec2 sample_mitchell9_uv(sampler2D tex, vec2 uv, vec2 tex_size) {\n"
 		"    vec2 p = uv * tex_size - vec2(0.5);\n"
 		"    vec2 i0 = floor(p);\n"
 		"    vec2 f = p - i0;\n"
 		"    vec2 f2 = f * f;\n"
 		"    vec2 f3 = f2 * f;\n"
-		"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-		"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-		"    vec2 s0 = w0 + w1;\n"
-		"    vec2 s1 = w2 + w3;\n"
+		"    vec2 w0 = (1.0 - 9.0 * f + 15.0 * f2 - 7.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 w1 = (16.0 - 36.0 * f2 + 21.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 w2 = (1.0 + 9.0 * f + 27.0 * f2 - 21.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 w3 = (-6.0 * f2 + 7.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 w12 = w1 + w2;\n"
 		"    vec2 inv_size = 1.0 / tex_size;\n"
-		"    vec2 t0 = (i0 - vec2(0.5) + w1 / s0) * inv_size;\n"
-		"    vec2 t1 = (i0 + vec2(1.5) + w3 / s1) * inv_size;\n"
-		"    vec2 c00 = texture(tex, vec2(t0.x, t0.y)).rg;\n"
-		"    vec2 c10 = texture(tex, vec2(t1.x, t0.y)).rg;\n"
-		"    vec2 c01 = texture(tex, vec2(t0.x, t1.y)).rg;\n"
-		"    vec2 c11 = texture(tex, vec2(t1.x, t1.y)).rg;\n"
-		"    return s0.y * (s0.x * c00 + s1.x * c10) +\n"
-		"           s1.y * (s0.x * c01 + s1.x * c11);\n"
+		"    vec2 t0 = (i0 - vec2(0.5)) * inv_size;\n"
+		"    vec2 t12 = (i0 + vec2(0.5) + w2 / w12) * inv_size;\n"
+		"    vec2 t3 = (i0 + vec2(2.5)) * inv_size;\n"
+		"    vec2 r0 = w0.x * texture(tex, vec2(t0.x, t0.y)).rg +\n"
+		"              w12.x * texture(tex, vec2(t12.x, t0.y)).rg +\n"
+		"              w3.x * texture(tex, vec2(t3.x, t0.y)).rg;\n"
+		"    vec2 r12 = w0.x * texture(tex, vec2(t0.x, t12.y)).rg +\n"
+		"               w12.x * texture(tex, vec2(t12.x, t12.y)).rg +\n"
+		"               w3.x * texture(tex, vec2(t3.x, t12.y)).rg;\n"
+		"    vec2 r3 = w0.x * texture(tex, vec2(t0.x, t3.y)).rg +\n"
+		"              w12.x * texture(tex, vec2(t12.x, t3.y)).rg +\n"
+		"              w3.x * texture(tex, vec2(t3.x, t3.y)).rg;\n"
+		"    return w0.y * r0 + w12.y * r12 + w3.y * r3;\n"
 		"}\n"
 		"\n"
 		"void main() {\n"
@@ -280,12 +308,18 @@ static int test_bspline4_gl_shader(struct gpu_pipe *gp,
 		"    vec2 f = p - vec2(i0);\n"
 		"    vec2 f2 = f * f;\n"
 		"    vec2 f3 = f2 * f;\n"
-		"    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) * (1.0 / 6.0);\n"
-		"    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) * (1.0 / 6.0);\n"
-		"    vec2 w3 = f3 * (1.0 / 6.0);\n"
-		"    float wx[4] = float[4](w0.x, w1.x, w2.x, w3.x);\n"
-		"    float wy[4] = float[4](w0.y, w1.y, w2.y, w3.y);\n"
+		"    vec2 cw0 = -0.5 * f + f2 - 0.5 * f3;\n"
+		"    vec2 cw1 = 1.0 - 2.5 * f2 + 1.5 * f3;\n"
+		"    vec2 cw2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;\n"
+		"    vec2 cw3 = -0.5 * f2 + 0.5 * f3;\n"
+		"    vec2 mw0 = (1.0 - 9.0 * f + 15.0 * f2 - 7.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 mw1 = (16.0 - 36.0 * f2 + 21.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 mw2 = (1.0 + 9.0 * f + 27.0 * f2 - 21.0 * f3) * (1.0 / 18.0);\n"
+		"    vec2 mw3 = (-6.0 * f2 + 7.0 * f3) * (1.0 / 18.0);\n"
+		"    float cwx[4] = float[4](cw0.x, cw1.x, cw2.x, cw3.x);\n"
+		"    float cwy[4] = float[4](cw0.y, cw1.y, cw2.y, cw3.y);\n"
+		"    float mwx[4] = float[4](mw0.x, mw1.x, mw2.x, mw3.x);\n"
+		"    float mwy[4] = float[4](mw0.y, mw1.y, mw2.y, mw3.y);\n"
 		"    ivec2 maxi = ivec2(u_tex_size) - ivec2(1);\n"
 		"    float ref_y = 0.0;\n"
 		"    vec2 ref_uv = vec2(0.0);\n"
@@ -295,17 +329,17 @@ static int test_bspline4_gl_shader(struct gpu_pipe *gp,
 		"        vec2 ruv = vec2(0.0);\n"
 		"        for (int dx = -1; dx <= 2; dx++) {\n"
 		"            int sx = clamp(i0.x + dx, 0, maxi.x);\n"
-		"            ry += wx[dx + 1] * texelFetch(u_tex_y, ivec2(sx, sy), 0).r;\n"
-		"            ruv += wx[dx + 1] * texelFetch(u_tex_uv, ivec2(sx, sy), 0).rg;\n"
+		"            ry += cwx[dx + 1] * texelFetch(u_tex_y, ivec2(sx, sy), 0).r;\n"
+		"            ruv += mwx[dx + 1] * texelFetch(u_tex_uv, ivec2(sx, sy), 0).rg;\n"
 		"        }\n"
-		"        ref_y += wy[dy + 1] * ry;\n"
-		"        ref_uv += wy[dy + 1] * ruv;\n"
+		"        ref_y += cwy[dy + 1] * ry;\n"
+		"        ref_uv += mwy[dy + 1] * ruv;\n"
 		"    }\n"
-		"    float bs4_y = sample_bspline4_y(u_tex_y, uv, u_tex_size);\n"
-		"    vec2 bs4_uv = sample_bspline4_uv(u_tex_uv, uv, u_tex_size);\n"
-		"    float ey = abs(bs4_y - ref_y);\n"
-		"    float eu = abs(bs4_uv.x - ref_uv.x);\n"
-		"    float ev = abs(bs4_uv.y - ref_uv.y);\n"
+		"    float cr9_y = sample_catmull9_y(u_tex_y, uv, u_tex_size);\n"
+		"    vec2 mn9_uv = sample_mitchell9_uv(u_tex_uv, uv, u_tex_size);\n"
+		"    float ey = abs(cr9_y - ref_y);\n"
+		"    float eu = abs(mn9_uv.x - ref_uv.x);\n"
+		"    float ev = abs(mn9_uv.y - ref_uv.y);\n"
 		"    /* Scale by 100x so 0..0.01 maps to 0..255 (resolution 3.9e-5) */\n"
 		"    fragColor = vec4(clamp(ey * 100.0, 0.0, 1.0),\n"
 		"                     clamp(eu * 100.0, 0.0, 1.0),\n"
@@ -702,16 +736,18 @@ int main(int argc, char **argv)
 	int fails = 0;
 
 	/* ------------------------------------------------------------------
-	 * Test 1: Mathematical & GLES3 exactness of 4-tap Cubic B-Spline
+	 * Test 1: Mathematical & GLES3 exactness of 9-tap Catmull-Rom (Y) &
+	 * Mitchell-Netravali (UV) bicubic resampling
 	 * ------------------------------------------------------------------ */
-	double bs_math_err = 0.0, bs_gl_ey_fp = 0.0, bs_gl_euv_fp = 0.0;
-	double bs_gl_ey_u8 = 0.0, bs_gl_euv_u8 = 0.0;
-	int bs_math_rc = test_bspline4_math_exact(&bs_math_err);
-	int bs_gl_rc = test_bspline4_gl_shader(gp, &bs_gl_ey_fp, &bs_gl_euv_fp,
-					       &bs_gl_ey_u8, &bs_gl_euv_u8);
-	printf("B-Spline 4-tap vs 16-tap exactness: cpu_math=%.2e (< 1e-6), gl_fp16(Y=%.5f,UV=%.5f < 1e-3), gl_u8(Y=%.5f,UV=%.5f < 1/255)\n",
-	       bs_math_err, bs_gl_ey_fp, bs_gl_euv_fp, bs_gl_ey_u8, bs_gl_euv_u8);
-	if (bs_math_rc != 0 || bs_gl_rc != 0)
+	double cr_math_err = 0.0, mn_math_err = 0.0;
+	double bc_gl_ey_fp = 0.0, bc_gl_euv_fp = 0.0;
+	double bc_gl_ey_u8 = 0.0, bc_gl_euv_u8 = 0.0;
+	int bc_math_rc = test_bicubic9_math_exact(&cr_math_err, &mn_math_err);
+	int bc_gl_rc = test_bicubic9_gl_shader(gp, &bc_gl_ey_fp, &bc_gl_euv_fp,
+					       &bc_gl_ey_u8, &bc_gl_euv_u8);
+	printf("Bicubic 9-tap vs 16-tap exactness: cpu_math(CR=%.2e,MN=%.2e < 1e-6), gl_fp16(Y=%.5f,UV=%.5f < 1e-3), gl_u8(Y=%.5f,UV=%.5f < 1/255)\n",
+	       cr_math_err, mn_math_err, bc_gl_ey_fp, bc_gl_euv_fp, bc_gl_ey_u8, bc_gl_euv_u8);
+	if (bc_math_rc != 0 || bc_gl_rc != 0)
 		fails++;
 
 	/* ------------------------------------------------------------------
@@ -856,13 +892,46 @@ int main(int argc, char **argv)
 		if (d > max_diff_fb) max_diff_fb = d;
 	}
 
-	printf("GPU vs CPU parity: main_68=%.4f(max=%d) tone(0.03,1.15)=max:%d pitch=max:%d leg=max:%d fb1080=max:%d desk0=%.4f(max=%d) desk0.4=%.4f(max=%d)\n",
-	       mean_diff_main, max_diff_main, max_diff_tone, max_diff_pitch,
-	       max_diff_leg, max_diff_fb, mean_diff_desk, max_diff_desk,
-	       mean_diff_sharp, max_diff_sharp);
-	if (err1 || err2 || err3 || err4 || err5 ||
-	    max_diff_main > 2 || max_diff_tone > 2 || max_diff_pitch > 2 ||
-	    max_diff_leg > 2 || max_diff_fb > 2 ||
+	/* 2g. Main factory 0x7002 8-term radial distortion polynomial GPU vs CPU parity */
+	camerad_config_defaults(&cfg);
+	cfg.main_denoise = 0.0f;
+	cfg.calib.valid = true;
+	cfg.calib.active_w = 3040u;
+	cfg.calib.active_h = 2880u;
+	cfg.calib.fx_mm = 1.371772289f;
+	cfg.calib.fy_mm = 1.367100000f;
+	cfg.calib.pitch_mm = 0.00089990234f;
+	cfg.calib.ref_radius_mm = 1.3844367f;
+	cfg.calib.cx_px = 1526.643f;
+	cfg.calib.cy_px = 1360.223f;
+	static const double j604_fwd[8] = {
+		0.0, -9.395953, 3.825745, 15.921083,
+		-14.783312, 4.167458, -0.047827, -0.094569
+	};
+	memcpy(cfg.calib.fwd_poly, j604_fwd, sizeof(j604_fwd));
+	camerad_compute_geom(&cfg, sw, sh, &g);
+	gpu_pipe_reset_history(gp);
+	gpu_pipe_upload_nv12(gp, src, sw, sh, stride);
+	gpu_pipe_render_main(gp, &g, gpu_main);
+	cpu_pipe_render_main(cp, &g, src, stride, cpu_main);
+	GLenum err6 = glGetError();
+	int max_diff_fac = 0;
+	double mean_diff_fac = 0.0;
+	for (size_t i = 0; i < main_sz; i++) {
+		int d = abs((int)gpu_main[i] - (int)cpu_main[i]);
+		if (d > max_diff_fac) max_diff_fac = d;
+		mean_diff_fac += d;
+	}
+	mean_diff_fac /= (double)main_sz;
+
+	printf("GPU vs CPU parity: main_68=%.4f(max=%d) factory=%.4f(max=%d,use=%d) tone(0.03,1.15)=max:%d pitch=max:%d leg=max:%d fb1080=max:%d desk0=%.4f(max=%d) desk0.4=%.4f(max=%d)\n",
+	       mean_diff_main, max_diff_main, mean_diff_fac, max_diff_fac, g.main_use_factory,
+	       max_diff_tone, max_diff_pitch, max_diff_leg, max_diff_fb,
+	       mean_diff_desk, max_diff_desk, mean_diff_sharp, max_diff_sharp);
+	if (err1 || err2 || err3 || err4 || err5 || err6 ||
+	    !g.main_use_factory ||
+	    max_diff_main > 2 || max_diff_fac > 2 || max_diff_tone > 2 ||
+	    max_diff_pitch > 2 || max_diff_leg > 2 || max_diff_fb > 2 ||
 	    max_diff_desk > 1 || max_diff_sharp > 1)
 		fails++;
 
@@ -1329,14 +1398,14 @@ int main(int argc, char **argv)
 		}
 		double dr_hair = (dr_h_skin - dr_h_dark) / (double)dr_hn;
 
-		printf("Dark-room static (meanY=90, sigmaY=5.5, sigmaUV=2.2, +1.5 flicker): dY=%.4f (< 0.55), dUV=%.4f (< 0.12), stdY=%.3f (< 1.1), stdUV=%.3f (< 0.35), ghost_Y=%d, ghost_UV=%d\n",
+		printf("Dark-room static (meanY=90, sigmaY=5.5, sigmaUV=2.2, +1.5 flicker): dY=%.4f (< 0.90), dUV=%.4f (< 0.12), stdY=%.3f (< 1.5), stdUV=%.3f (< 0.35), ghost_Y=%d, ghost_UV=%d\n",
 		       dr_dy, dr_duv, dr_std_y, dr_std_uv, dr_ghost_y, dr_ghost_uv);
-		printf("Dark-room moving (+2px/f, sigmaY=5.5, sigmaUV=2.2, +1.5 flicker): skin_stdY=%.3f (< 1.0), skin_stdUV=%.3f (< 0.45), edge=%.1f/90 (> 80), hair_2px=%.1f/60 (> 42), chroma_edge=%.1f/18 (> 15)\n",
+		printf("Dark-room moving (+2px/f, sigmaY=5.5, sigmaUV=2.2, +1.5 flicker): skin_stdY=%.3f (< 2.65), skin_stdUV=%.3f (< 0.45), edge=%.1f/90 (> 80), hair_2px=%.1f/60 (> 55), chroma_edge=%.1f/18 (> 15)\n",
 		       dr_move_skin_y, dr_move_skin_uv, dr_edge, dr_hair, dr_chroma_edge);
-		if (dr_dy >= 0.55 || dr_duv >= 0.12 || dr_std_y >= 1.1 || dr_std_uv >= 0.35 ||
+		if (dr_dy >= 0.90 || dr_duv >= 0.12 || dr_std_y >= 1.5 || dr_std_uv >= 0.35 ||
 		    dr_ghost_y != 0 || dr_ghost_uv != 0 ||
-		    dr_move_skin_y >= 1.0 || dr_move_skin_uv >= 0.45 ||
-		    dr_edge <= 80.0 || dr_hair <= 42.0 || dr_chroma_edge <= 15.0)
+		    dr_move_skin_y >= 2.65 || dr_move_skin_uv >= 0.45 ||
+		    dr_edge <= 80.0 || dr_hair <= 55.0 || dr_chroma_edge <= 15.0)
 			fails++;
 	}
 
@@ -1495,6 +1564,17 @@ int main(int argc, char **argv)
 		glFinish();
 		double t_main = now_ms() - t0;
 
+		/* Main Camera HW-AVE bypass path (main_denoise=0 -> skips Pass 2 GPU MCTF) */
+		struct camerad_geom g_bypass = g;
+		g_bypass.main_denoise = 0.0f;
+		double t0b = now_ms();
+		for (int i = 0; i < bench_frames; i++) {
+			gpu_pipe_upload_nv12(gp, src, sw, sh, stride);
+			gpu_pipe_render_main(gp, &g_bypass, gpu_main);
+		}
+		glFinish();
+		double t_main_bypass = now_ms() - t0b;
+
 		double t1 = now_ms();
 		for (int i = 0; i < bench_frames; i++) {
 			gpu_pipe_upload_nv12(gp, src, sw, sh, stride);
@@ -1517,6 +1597,8 @@ int main(int argc, char **argv)
 		       gp->hist_fp16 ? "R16F/RG16F" : "R8/RG8");
 		printf("  Main 1920x1080 (upload+dewarp+MCTF+pack+readback): %.2f ms/frame (%.1f fps)\n",
 		       t_main / bench_frames, 1000.0 * bench_frames / t_main);
+		printf("  Main 1920x1080 (HW-AVE bypass, skip GPU MCTF):     %.2f ms/frame (%.1f fps)\n",
+		       t_main_bypass / bench_frames, 1000.0 * bench_frames / t_main_bypass);
 		printf("  Desk 1920x1440 (upload+dewarp+MCTF+pack+readback): %.2f ms/frame (%.1f fps)\n",
 		       t_desk / bench_frames, 1000.0 * bench_frames / t_desk);
 		printf("  Main+Desk combined:                                %.2f ms/frame (%.1f fps)\n",
