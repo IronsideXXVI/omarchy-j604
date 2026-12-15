@@ -592,7 +592,7 @@ int main(int argc, char **argv)
 		int timeout_ms = -1;
 		int prc;
 
-		if (desk_out.active || (main_out.active && cfg.main_fov_deg >= 1.0f))
+		if (desk_out.active)
 			want_mode = ISP_MODE_FULL_SENSOR;
 		else if (main_out.active)
 			want_mode = ISP_MODE_MAIN_1080P;
