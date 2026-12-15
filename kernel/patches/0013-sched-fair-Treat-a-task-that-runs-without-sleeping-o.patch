@@ -1,0 +1,186 @@
+From a036ac43b7c94c1c3cd24c973f04bbb419651238 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Sat, 21 Nov 2026 16:25:02 +0000
+Subject: [PATCH] sched/fair: Treat a task that runs without sleeping on a
+ smaller CPU as misfit
+
+A task becomes a misfit, and can be pulled up by an idle bigger CPU or
+rotated by MISFIT_ROTATE, only once task_fits_cpu() fails, i.e. once its
+PELT utilization exceeds 80 % of the smaller CPU's capacity. From zero
+utilization, a task that runs without a break on a CPU of capacity c (in
+1/1024) at its highest frequency gets there after
+32 / c * log2(1 / (1 - 0.8 c)) ms. On the M4 (T8132) the E-cores have
+c = 754 * 2892 MHz / (1024 * 4464 MHz) = 0.48, so that is about 46 ms at
+their top frequency, and longer at lower ones. Work that lasts less than
+that never moves.
+
+On the M4 MacBook Pro (4 P-cores, 6 E-cores) a 10-thread memory
+bandwidth test that splits 1 GiB into equal slices finishes the P-core
+slices at 11 ms and the E-core slices at 32 ms, with 0-4 migrations:
+66-78 GB/s, against 97.2 GB/s for the same source on macOS on the same
+machine. A work queue over the same arrays reaches 95.8 GB/s, and
+uclamp_min 1024 on the test's threads 103 GB/s, so the loss is
+placement, not the memory system.
+
+A fair task that has run for MISFIT_SLICES (4) base slices without
+sleeping or migrating, on a CPU smaller than its maximum allowed
+capacity, now counts as misfit as well. A task that has used four full
+EEVDF requests in a row is CPU-bound by the scheduler's own measure. It
+is the interval misfit rotation already waits before a swap, which now
+uses the same constant, and it scales with the base slice and the CPU
+count as the slice does. With 10 CPUs the base slice is 2.8 ms, so the
+threshold is 11.2 ms. There is no feature bit and no tunable for it.
+
+The existing misfit balancing then moves the task to a bigger CPU with
+spare capacity, and MISFIT_ROTATE shares the bigger CPUs once they are
+all busy. The checkpoint is reset on fork, wakeup and migration. Kernel
+threads, SCHED_IDLE tasks and tasks whose uclamp_max is at or below the
+smaller CPU's capacity are left alone. On a CPU of the task's maximum
+allowed capacity, as on every CPU of a symmetric system, nothing
+changes.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ include/linux/sched.h |  2 ++
+ kernel/sched/core.c   |  1 +
+ kernel/sched/fair.c   | 56 ++++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index a6f978d4f3fe..ec611d4b4577 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -949,6 +949,8 @@ struct task_struct {
+ 	unsigned long			max_allowed_capacity;
+ 	/* Runtime checkpoint for misfit rotation, protected by the rq lock. */
+ 	u64				misfit_runtime;
++	/* Runtime at the last wakeup or migration, for MISFIT_RUNTIME. */
++	u64				burst_runtime;
+ 	int				nr_cpus_allowed;
+ 	const cpumask_t			*cpus_ptr;
+ 	cpumask_t			*user_cpus_ptr;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 2b30a9901e0c..3d926b3779a7 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4733,6 +4733,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.exec_start		= 0;
+ 	p->se.sum_exec_runtime		= 0;
+ 	p->misfit_runtime		= 0;
++	p->burst_runtime		= 0;
+ 	p->se.prev_sum_exec_runtime	= 0;
+ 	p->se.prev_sleep_sum_runtime	= 0;
+ 	p->se.burst_avg			= 0;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 1df6efd41a8a..74fdacd080f0 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -6337,6 +6337,48 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
+ 	return (util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0);
+ }
+ 
++/*
++ * Execution, in base slices, after which a task counts as CPU-bound: it has
++ * used this many full EEVDF requests without sleeping. It is also how long
++ * misfit rotation waits before it swaps a misfit task with a bigger CPU's.
++ */
++#define MISFIT_SLICES	4
++
++static inline u64 misfit_slices_ns(void)
++{
++	return MISFIT_SLICES * (u64)sysctl_sched_base_slice;
++}
++
++/*
++ * A new or newly woken task starts with a utilization well below a small
++ * CPU's capacity. Starting from zero, a task that runs without a break on a
++ * CPU of capacity c (in 1/1024) at its highest frequency reaches the 80 %
++ * fits_capacity() margin only after 32 / c * log2(1 / (1 - 0.8 c)) ms of
++ * PELT time: about 46 ms for c = 0.48, and longer at lower frequencies. A
++ * CPU-bound task placed on a small CPU therefore stays there for that long
++ * even when a bigger CPU is idle.
++ *
++ * A task that has run without sleeping or migrating for MISFIT_SLICES base
++ * slices on a CPU smaller than its maximum allowed capacity is a misfit as
++ * well. Tasks capped by uclamp_max at or below this CPU's capacity,
++ * SCHED_IDLE tasks and kernel threads are left alone.
++ */
++static inline bool task_misfit_runtime(struct task_struct *p, int cpu)
++{
++	unsigned long cap = arch_scale_cpu_capacity(cpu);
++
++	if (cap >= p->max_allowed_capacity || (p->flags & PF_KTHREAD) ||
++	    task_has_idle_policy(p) || uclamp_eff_value(p, UCLAMP_MAX) <= cap)
++		return false;
++
++	return p->se.sum_exec_runtime - p->burst_runtime >= misfit_slices_ns();
++}
++
++static inline bool task_is_misfit(struct task_struct *p, int cpu)
++{
++	return !task_fits_cpu(p, cpu) || task_misfit_runtime(p, cpu);
++}
++
+ static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+ {
+ 	int cpu = cpu_of(rq);
+@@ -6350,7 +6392,7 @@ static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+ 	 */
+ 	if (!p || (p->nr_cpus_allowed == 1) ||
+ 	    (arch_scale_cpu_capacity(cpu) == p->max_allowed_capacity) ||
+-	    task_fits_cpu(p, cpu)) {
++	    !task_is_misfit(p, cpu)) {
+ 
+ 		rq->misfit_task_load = 0;
+ 		if (p)
+@@ -8221,8 +8263,10 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	unsigned long weight;
+ 	bool curr;
+ 
+-	if (flags & ENQUEUE_WAKEUP)
++	if (flags & ENQUEUE_WAKEUP) {
+ 		p->misfit_runtime = se->sum_exec_runtime;
++		p->burst_runtime = se->sum_exec_runtime;
++	}
+ 
+ 	if (task_is_throttled(p) && enqueue_throttled_task(p))
+ 		return;
+@@ -10140,6 +10184,7 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
+ 	struct sched_entity *se = &p->se;
+ 
+ 	p->misfit_runtime = se->sum_exec_runtime;
++	p->burst_runtime = se->sum_exec_runtime;
+ 
+ 	if (!task_on_rq_migrating(p)) {
+ 		remove_entity_load_avg(se);
+@@ -11533,7 +11578,7 @@ static int detach_tasks(struct lb_env *env)
+ 
+ 		case migrate_misfit:
+ 			/* This is not a misfit task */
+-			if (task_fits_cpu(p, env->src_cpu))
++			if (!task_is_misfit(p, env->src_cpu))
+ 				goto next;
+ 
+ 			env->imbalance = 0;
+@@ -15251,7 +15296,7 @@ static void misfit_rotate_work(struct work_struct *work)
+ 
+ 	/* The task may have moved, slept or shrunk since the tick. */
+ 	if (task_cpu(p) != src_cpu || !task_on_rq_queued(p) ||
+-	    !misfit_rotate_candidate(p) || task_fits_cpu(p, src_cpu))
++	    !misfit_rotate_candidate(p) || !task_is_misfit(p, src_cpu))
+ 		goto out;
+ 
+ 	rcu_read_lock();
+@@ -15321,8 +15366,7 @@ static void misfit_rotate_trigger(struct rq *rq)
+ 		return;
+ 
+ 	/* Preemption must not restart a CPU-bound task's misfit interval. */
+-	if (p->se.sum_exec_runtime - p->misfit_runtime <
+-	    4ULL * sysctl_sched_base_slice)
++	if (p->se.sum_exec_runtime - p->misfit_runtime < misfit_slices_ns())
+ 		return;
+ 
+ 	if (READ_ONCE(rq->misfit_rotate_p))
+-- 
+2.55.0
+

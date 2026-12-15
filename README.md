@@ -152,13 +152,13 @@ To rebuild any component from source:
 
 ## Layout
 
-*Note: `j604-setup.sh`, `j604-verify.sh`, `alsa-ucm-conf-aurora/`, `aquamarine/`, `hyprland/`, `omarchy-hyprland-titlebars/`, `packages/aurora-audio/`, `packages/omarchy-mac/`, and `packages/omarchy-j604-config/` track the live Dec 8–13 `[j604]` 32-package repository; the remaining component recipe/patch subdirectories below preserve the `1.1717` / `1.8327` parity-baseline source tree.*
+*Note: `j604-setup.sh`, `j604-verify.sh`, `kernel/`, `alsa-ucm-conf-aurora/`, `aquamarine/`, `hyprland/`, `omarchy-hyprland-titlebars/`, `packages/aurora-audio/`, `packages/omarchy-mac/`, and `packages/omarchy-j604-config/` track the live Dec 8–15 `[j604]` 32-package repository; the remaining component recipe/patch subdirectories below preserve the `1.1717` / `1.8327` parity-baseline source tree.*
 
 | Directory / File | What | Upstream | License |
 | --- | --- | --- | --- |
 | `j604-setup.sh` | One-command `[j604]` pacman repo installer (`DatabaseRequired`), `pre-refresh-pacman` hook, always-on 10-bit XDR/VRR + fullscreen HDR + bounded gestures + keep-awake lid + dead XF86Kbd unbinds + Chrome AVD flags + LUKS2 discard helper, ESP Stage 1 `aura-enroll-j604` generator, and `--uninstall` cleaner | — | MIT |
 | `j604-verify.sh` | Read-only live installation & carry audit (kernel, `[j604]` package sync, camera/AVD/audio firmware, True Tone non-identity, services/sysctls, LUKS/Touch ID/Limine, eDP-1 EDID + 120 Hz/VRR + always-on XDR preset/luminances + HDR/BT.2020/chroma capabilities + keep-awake lid bindings) | — | MIT |
-| `kernel/` | 1,158-patch `git format-patch` series (`0001`–`1158`, apply in `series` order), `BASE`, `recipe/PKGBUILD`, and `recipe/config` | `aurora-silicon/linux` (`integration/aurora`) | GPL-2.0 (`kernel/COPYING`) |
+| `kernel/` | 81-patch `git format-patch` series (`0001`–`0081`, apply in `series` order) atop `c81f3f227cbe`, `BASE`, `recipe/PKGBUILD` (`7.3.0.aurora11-1.1735`), and resolved `recipe/config` | `aurora-silicon/linux` (`main`) | GPL-2.0 (`kernel/COPYING`) |
 | `packages/mesa-aurora/` | Mesa/Vulkan `1.8327` patches (`0001`–`0008`, `0010`–`0022`) and `mesa-aurora`/`vulkan-aurora` recipe | `aurora-silicon/mesa` (`aurora-wip`) | MIT (`packages/mesa-aurora/LICENSE`) |
 | `packages/omarchy-mac/` | `omarchy-mac 0.2.7-2.46` patches (`0001`–`0034`) and recipe | `omacom/omarchy-mac-pkgs` | MIT (`packages/omarchy-mac/LICENSE`) |
 | `packages/omarchy-mlx/` | `omarchy-mlx` / `omarchy-mlx-vulkan 0.7.55-3.604` patches and recipe | `joshuaswarren/omarchy-mlx` | MIT (`packages/omarchy-mlx/LICENSE`) |

@@ -1,0 +1,282 @@
+From 51fde517043e718d2352dd07e71ebed56260bb10 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 11 Dec 2026 00:52:47 -0600
+Subject: [PATCH] PCI: apple: radio: keep ASPM off while the radio restores
+ after a wake
+
+On J604, after a deep sleep on battery (power-loss wake), the radio
+sometimes drops off the bus during the PCI restore of its two functions:
+every config read then returns all-ones, and hci_bcm4377 panics because
+it cannot restore its private PCI windows.
+
+The Wi-Fi function restores its saved LNKCTL first, with ASPM L1 on.
+When the Bluetooth function writes its LNKCTL back, the link may enter
+L1 while Bluetooth is still being restored, and the radio stops
+answering right after that write.
+
+Clear the ASPM control bits in the saved LNKCTL of the root port and both
+radio functions before the restore (apple_radio_aspm_hold()), and set
+them back, root port first, in hardware and saved state once both
+functions have resumed (apple_radio_aspm_release()).
+
+Suggested-by: Espen Trydal <espen@trydal.io>
+Link: https://github.com/aurora-silicon/linux/pull/5557
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ drivers/pci/controller/pcie-apple-radio.c | 58 ++++++++++++++++++
+ tools/asahi/radio-sleep-power-tests.c     | 75 +++++++++++++++++++++++
+ tools/asahi/radio-sleep-power-tests.py    |  9 ++-
+ 3 files changed, 141 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pci/controller/pcie-apple-radio.c b/drivers/pci/controller/pcie-apple-radio.c
+index 834ff628ba52..03a5f549d168 100644
+--- a/drivers/pci/controller/pcie-apple-radio.c
++++ b/drivers/pci/controller/pcie-apple-radio.c
+@@ -64,6 +64,9 @@ struct apple_radio_sleep {
+ 	unsigned int nothers;
+ 	/* A DART of another port had not probed at bind: bound before a sleep */
+ 	bool ports_pending;
++	/* ASPM control bits held off in the saved LNKCTL: root port, fn[0], fn[1] */
++	u16 aspm_held[3];
++	bool aspm_holding;
+ 	struct notifier_block pm_nb;
+ };
+ 
+@@ -501,6 +504,59 @@ static int apple_radio_routes_restore(struct apple_radio_sleep *s)
+ 	return 0;
+ }
+ 
++static struct pci_dev *apple_radio_link_dev(struct apple_radio_sleep *s, unsigned int i)
++{
++	return i ? s->fn[i - 1].pdev : s->root;
++}
++
++/*
++ * After a power-loss wake, the root port and both radio functions restore
++ * their saved LNKCTL one after the other. Once the last function writes
++ * ASPM L1 back, the link may enter L1 while the other function is still
++ * being restored, and the radio then drops off the bus (all-ones reads).
++ * Restore with the ASPM control bits clear; put them back once both
++ * functions have resumed.
++ */
++static void apple_radio_aspm_hold(struct apple_radio_sleep *s)
++{
++	for (unsigned int i = 0; i < ARRAY_SIZE(s->aspm_held); i++) {
++		struct pci_cap_saved_state *save_state;
++		u16 *cap;
++
++		save_state = pci_find_saved_cap(apple_radio_link_dev(s, i), PCI_CAP_ID_EXP);
++		if (!save_state) {
++			s->aspm_held[i] = 0;
++			continue;
++		}
++		/* As in pci_update_aspm_saved_state(): cap[1] is LNKCTL */
++		cap = (u16 *)&save_state->cap.data[0];
++		s->aspm_held[i] = cap[1] & PCI_EXP_LNKCTL_ASPMC;
++		cap[1] &= ~PCI_EXP_LNKCTL_ASPMC;
++	}
++	s->aspm_holding = true;
++}
++
++static void apple_radio_aspm_release(struct apple_radio_sleep *s)
++{
++	if (!s->aspm_holding)
++		return;
++	s->aspm_holding = false;
++	/* Enable L1 upstream first, as pcie_config_aspm_link() does. */
++	for (unsigned int i = 0; i < ARRAY_SIZE(s->aspm_held); i++) {
++		struct pci_dev *dev = apple_radio_link_dev(s, i);
++		struct pci_cap_saved_state *save_state;
++
++		if (!s->aspm_held[i])
++			continue;
++		pcie_capability_set_word(dev, PCI_EXP_LNKCTL, s->aspm_held[i]);
++		save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
++		if (save_state)
++			((u16 *)&save_state->cap.data[0])[1] |= s->aspm_held[i];
++	}
++	dev_dbg(s->pcie->dev, "radio ASPM %#x/%#x/%#x back on after the wake\n",
++		s->aspm_held[0], s->aspm_held[1], s->aspm_held[2]);
++}
++
+ static int apple_radio_recover(struct apple_radio_sleep *s)
+ {
+ 	static const u32 identities[] = { 0x443414e4, 0x5f7214e4 };
+@@ -521,6 +577,7 @@ static int apple_radio_recover(struct apple_radio_sleep *s)
+ 		return ret;
+ 	/* Only this transaction's task may access config until the link is checked. */
+ 	s->config_ready = true;
++	apple_radio_aspm_hold(s);
+ 	pci_restore_state(s->root);
+ 	/* Keep the rail untouched and allow reference clocks to settle. */
+ 	msleep(100);
+@@ -1132,5 +1189,6 @@ static void apple_radio_complete(struct device *dev)
+ 		dev_emerg(dev, "native radio endpoints failed to resume: %d\n", ret);
+ 		apple_radio_terminal();
+ 	}
++	apple_radio_aspm_release(s);
+ 	dev_info(dev, "native radio transaction complete\n");
+ }
+diff --git a/tools/asahi/radio-sleep-power-tests.c b/tools/asahi/radio-sleep-power-tests.c
+index 47231d34d9d3..2fadd10d6c71 100644
+--- a/tools/asahi/radio-sleep-power-tests.c
++++ b/tools/asahi/radio-sleep-power-tests.c
+@@ -52,16 +52,31 @@ typedef uint64_t u64;
+ #define PCI_VENDOR_ID 0
+ #define PCI_COMMAND 4
+ #define PCI_COMMAND_MASTER 4
++#define PCI_CAP_ID_EXP 0x10
++#define PCI_EXP_LNKCTL 0x10
++#define PCI_EXP_LNKCTL_ASPMC 0x0003
+ struct device {
+ 	int unused;
+ };
+ struct gpio_desc {
+ 	int asserted;
+ };
++
++struct pci_cap_saved_data {
++	u32 data[4];
++};
++
++struct pci_cap_saved_state {
++	struct pci_cap_saved_data cap;
++};
++
+ struct pci_dev {
+ 	u32 identity;
+ 	u16 command;
++	u16 lnkctl;
+ 	bool state_saved;
++	bool has_exp_cap;
++	struct pci_cap_saved_state exp_cap;
+ };
+ struct hw_info {
+ 	u32 port_perst, port_msimap, port_msiaddr, port_msiaddr_hi;
+@@ -73,6 +88,7 @@ struct apple_tunable {
+ 	unsigned int id;
+ };
+ struct apple_pcie {
++	struct device *dev;
+ 	const struct hw_info *hw;
+ 	struct pci_config_window *cfg;
+ };
+@@ -97,6 +113,8 @@ struct apple_radio_sleep {
+ 	u32 appclk;
+ 	bool config_ready;
+ 	u32 rid[16], msi[32], msicfg, msibase, msiaddr, msiaddr_hi, intmask;
++	u16 aspm_held[3];
++	bool aspm_holding;
+ };
+ static u32 portregs[0x8000 / 4], phyregs[0x100 / 4], dbiregs[0x1000 / 4];
+ static unsigned int poll_fail, poll_count, table_count, table_at[4],
+@@ -268,8 +286,35 @@ static void writew(u16 v, void *p)
+ 	*(u16 *)p = v;
+ 	ops++;
+ }
++
++static struct pci_dev *aspm_release_order[3];
++static unsigned int aspm_release_count;
++
++static struct pci_cap_saved_state *pci_find_saved_cap(struct pci_dev *p, char cap)
++{
++	assert(cap == PCI_CAP_ID_EXP);
++	return p->has_exp_cap ? &p->exp_cap : NULL;
++}
++
++static int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set)
++{
++	assert(pos == PCI_EXP_LNKCTL);
++	assert(aspm_release_count < ARRAY_SIZE(aspm_release_order));
++	aspm_release_order[aspm_release_count++] = p;
++	p->lnkctl |= set;
++	return 0;
++}
++
++#define dev_dbg(d, ...) ((void)(d))
++
+ static void pci_restore_state(struct pci_dev *p)
+ {
++	if (p->has_exp_cap) {
++		u16 *cap = (u16 *)&p->exp_cap.cap.data[0];
++
++		assert(!(cap[1] & PCI_EXP_LNKCTL_ASPMC));
++		p->lnkctl = cap[1];
++	}
+ 	p->state_saved = false;
+ }
+ static int pci_read_config_dword(struct pci_dev *p, int off, u32 *v)
+@@ -344,6 +389,20 @@ static void fresh(void)
+ 	bt.identity = 0x5f7214e4;
+ 	wifi.command = bt.command = 0;
+ 	root.state_saved = true;
++	root.has_exp_cap = true;
++	wifi.has_exp_cap = true;
++	bt.has_exp_cap = true;
++	root.lnkctl = 0;
++	wifi.lnkctl = 0;
++	bt.lnkctl = 0;
++	memset(&root.exp_cap, 0, sizeof(root.exp_cap));
++	memset(&wifi.exp_cap, 0, sizeof(wifi.exp_cap));
++	memset(&bt.exp_cap, 0, sizeof(bt.exp_cap));
++	((u16 *)&root.exp_cap.cap.data[0])[1] = 0x0042;
++	((u16 *)&wifi.exp_cap.cap.data[0])[1] = 0x0142;
++	((u16 *)&bt.exp_cap.cap.data[0])[1] = 0x0142;
++	aspm_release_count = 0;
++	memset(aspm_release_order, 0, sizeof(aspm_release_order));
+ 	s.msicfg = 1;
+ 	s.msibase = s.msiaddr = 0xfffff000;
+ 	s.intmask = 0x1234;
+@@ -363,6 +422,22 @@ int main(void)
+ {
+ 	fresh();
+ 	assert(!apple_radio_recover(&s));
++	assert(s.aspm_holding);
++	assert(s.aspm_held[0] == 2 && s.aspm_held[1] == 2 && s.aspm_held[2] == 2);
++	assert((((u16 *)&root.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 0);
++	assert((((u16 *)&wifi.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 0);
++	assert((((u16 *)&bt.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 0);
++	assert((root.lnkctl & PCI_EXP_LNKCTL_ASPMC) == 0);
++	apple_radio_aspm_release(&s);
++	assert(!s.aspm_holding && aspm_release_count == 3);
++	assert(aspm_release_order[0] == &root && aspm_release_order[1] == &wifi &&
++	       aspm_release_order[2] == &bt);
++	assert((root.lnkctl & PCI_EXP_LNKCTL_ASPMC) == 2);
++	assert((wifi.lnkctl & PCI_EXP_LNKCTL_ASPMC) == 2);
++	assert((bt.lnkctl & PCI_EXP_LNKCTL_ASPMC) == 2);
++	assert((((u16 *)&root.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 2);
++	assert((((u16 *)&wifi.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 2);
++	assert((((u16 *)&bt.exp_cap.cap.data[0])[1] & PCI_EXP_LNKCTL_ASPMC) == 2);
+ 	assert(dart_restore_at < link_at && !reset.asserted);
+ 	assert(portregs[PORT_INTMSK / 4] == s.intmask && wifi.command == 0 &&
+ 	       bt.command == 0);
+diff --git a/tools/asahi/radio-sleep-power-tests.py b/tools/asahi/radio-sleep-power-tests.py
+index 080b45d1464b..6ea880f6c8b4 100644
+--- a/tools/asahi/radio-sleep-power-tests.py
++++ b/tools/asahi/radio-sleep-power-tests.py
+@@ -13,7 +13,11 @@ host = (root / "drivers/pci/controller/pcie-apple.c").read_text()
+ 
+ 
+ def extract(name):
+-    m = re.search(r"^static int " + name + r"\([^;]+?\{.*?\n\}", src, re.M | re.S)
++    m = re.search(
++        r"^static (?:int|void|struct pci_dev \*) ?" + name + r"\([^;]+?\{.*?\n\}",
++        src,
++        re.M | re.S,
++    )
+     assert m, name
+     return m.group()
+ 
+@@ -30,6 +34,9 @@ actual = regs + "\n" + "\n".join(
+     for n in (
+         "apple_radio_port_restore",
+         "apple_radio_routes_restore",
++        "apple_radio_link_dev",
++        "apple_radio_aspm_hold",
++        "apple_radio_aspm_release",
+         "apple_radio_recover",
+     )
+ )
+-- 
+2.55.0
+
