@@ -19,10 +19,11 @@ REL = sys.argv[1]
 DB_DIR = sys.argv[2]
 UP_PKGS = sys.argv[3]
 
-EXPECTED_32 = {
+EXPECTED_33 = {
     "alsa-ucm-conf-aurora": "10.aurora5-1.604",
     "aquamarine": "0.16.0-1.7604",
     "btop": "1.4.8-1.605",
+    "wf-recorder": "0.6.0-2.604",
     "hyprland": "0.57.2-18.604",
     "linux-aurora": "7.3.0.aurora11-1.1736",
     "linux-aurora-headers": "7.3.0.aurora11-1.1736",
@@ -204,16 +205,16 @@ def version_satisfies(have_ver, op, req_ver):
     raise ValueError(op)
 
 
-print("=== 1. VERIFY j604.db STRUCTURE, 32 ENTRIES, PGPSIG, COLON-FREE FILENAMES ===")
+print("=== 1. VERIFY j604.db STRUCTURE, 33 ENTRIES, PGPSIG, COLON-FREE FILENAMES ===")
 j604_pkgs, _ = load_db(os.path.join(REL, "j604.db"))
 j604_fpkgs, j604_files = load_db(os.path.join(REL, "j604.files"))
 
-assert len(j604_pkgs) == 32, f"Expected 32 entries in j604.db, got {len(j604_pkgs)}"
-assert set(j604_pkgs.keys()) == set(EXPECTED_32.keys()), (
-    f"Mismatch: extra={set(j604_pkgs)-set(EXPECTED_32)}, missing={set(EXPECTED_32)-set(j604_pkgs)}"
+assert len(j604_pkgs) == 33, f"Expected 33 entries in j604.db, got {len(j604_pkgs)}"
+assert set(j604_pkgs.keys()) == set(EXPECTED_33.keys()), (
+    f"Mismatch: extra={set(j604_pkgs)-set(EXPECTED_33)}, missing={set(EXPECTED_33)-set(j604_pkgs)}"
 )
 
-for name, exp_ver in sorted(EXPECTED_32.items()):
+for name, exp_ver in sorted(EXPECTED_33.items()):
     info = j604_pkgs[name]
     got_ver = info["VERSION"][0]
     fn = info["FILENAME"][0]
@@ -236,7 +237,7 @@ mesa_needed = scan_pkg_elf_needed(os.path.join(REL, mesa_fn))
 llvm_libs = [s for s in mesa_needed if "LLVM" in s]
 print(f"mesa-aurora ({j604_pkgs['mesa-aurora']['VERSION'][0]}) LLVM DT_NEEDED: {llvm_libs}")
 assert "libLLVM.so.23.1" in llvm_libs, f"Expected libLLVM.so.23.1 in mesa-aurora, got {llvm_libs}"
-print("PASS: 32/32 entries, exact versions, colon-free filenames, %PGPSIG% byte-matches .sig, mesa-aurora links libLLVM.so.23.1")
+print("PASS: 33/33 entries, exact versions, colon-free filenames, %PGPSIG% byte-matches .sig, mesa-aurora links libLLVM.so.23.1")
 
 
 print("\n=== 2. OFFLINE DEPENDENCY RESOLUTION AGAINST STABLE, RC, AND EDGE ===")
@@ -304,7 +305,7 @@ for channel, alarm_chan in (("stable", "stable"), ("rc", "stable"), ("edge", "ed
             if not ok:
                 rev_missing.append((f"{rp}@{rname}", dep, cands))
 
-    print(f"[{channel}] checked {checked} deps across 32 [j604] pkgs: missing={len(missing)} | rev-dep check ({len(rev_check_pkgs)} key upstream pkgs): missing={len(rev_missing)}")
+    print(f"[{channel}] checked {checked} deps across 33 [j604] pkgs: missing={len(missing)} | rev-dep check ({len(rev_check_pkgs)} key upstream pkgs): missing={len(rev_missing)}")
     for item in missing:
         print(f"  MISSING ({channel}): {item}")
     for item in rev_missing:
