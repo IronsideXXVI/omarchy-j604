@@ -22,7 +22,7 @@ UP_PKGS = sys.argv[3]
 EXPECTED_33 = {
     "alsa-ucm-conf-aurora": "10.aurora5-1.604",
     "aquamarine": "0.16.0-1.7604",
-    "btop": "1.4.8-1.605",
+    "btop": "1.4.8-1.606",
     "wf-recorder": "0.6.0-3.604",
     "hyprland": "0.57.2-20.604",
     "linux-aurora": "7.3.0.aurora11-1.1736",
