@@ -61,9 +61,9 @@ METADATA_FILES = {
 LIVE_DB_URLS = {
     "omarchy-stable.db": "https://pkgs.omarchy.org/stable/aarch64/omarchy.db",
     "omarchy-edge.db": "https://pkgs.omarchy.org/edge/aarch64/omarchy.db",
-    "alarm-stable-core.db": "https://mirror.archlinuxarm.org/aarch64/core/core.db",
-    "alarm-stable-extra.db": "https://mirror.archlinuxarm.org/aarch64/extra/extra.db",
-    "alarm-stable-alarm.db": "https://mirror.archlinuxarm.org/aarch64/alarm/alarm.db",
+    "alarm-stable-core.db": "https://arm-stable-mirror.omarchy.org/aarch64/core/core.db",
+    "alarm-stable-extra.db": "https://arm-stable-mirror.omarchy.org/aarch64/extra/extra.db",
+    "alarm-stable-alarm.db": "https://arm-stable-mirror.omarchy.org/aarch64/alarm/alarm.db",
 }
 
 
