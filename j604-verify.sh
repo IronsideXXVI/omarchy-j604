@@ -616,6 +616,8 @@ for cfg in \
   /usr/lib/NetworkManager/conf.d/25-j604-brcmfmac-powersave.conf \
   /usr/lib/udev/rules.d/94-j604-camera-mains.rules \
   /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/10-j604-wait-tray.conf \
+  /usr/lib/systemd/user/omarchy-browser-prewarm.service.d/20-j604-chrome-nosme.conf \
+  /usr/share/libalpm/hooks/92-j604-chrome-nosme.hook \
   /usr/lib/systemd/user/omarchy-j604-screensaver-inhibit.service \
   /usr/share/omarchy-j604/hypr/bounded-gestures.lua \
   /usr/share/omarchy-j604/hypr/macos-trackpad.lua \
@@ -650,6 +652,25 @@ if [[ -x /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings ]]; then
   ok "Keybindings platform modifier wrapper present: /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings"
 else
   fail "Missing executable /usr/lib/omarchy-j604/bin/omarchy-menu-keybindings"
+fi
+
+if [[ -r /usr/lib/omarchy-j604/libchrome-nosme.so && \
+      -x /usr/lib/omarchy-j604/bin/google-chrome-stable && \
+      -x /usr/lib/omarchy-j604/bin/omarchy-cmd-browser-handoff && \
+      -x /usr/libexec/omarchy-j604-launch-browser-prewarm && \
+      -x /usr/libexec/omarchy-j604-chrome-desktop-sync ]]; then
+  ok "Chrome-only Widevine SME mask shim & wrappers present (/usr/lib/omarchy-j604/libchrome-nosme.so)"
+else
+  fail "Missing Chrome Widevine nosme shim or launcher wrapper files"
+fi
+
+if [[ -x /usr/bin/google-chrome-stable && -r /usr/share/applications/google-chrome.desktop ]]; then
+  if [[ -r /usr/local/share/applications/google-chrome.desktop ]] && \
+     grep -Eq '^Exec=/usr/lib/omarchy-j604/bin/google-chrome-stable([[:space:]]|$)' /usr/local/share/applications/google-chrome.desktop; then
+    ok "Chrome desktop override active (/usr/local/share/applications/google-chrome.desktop -> J604 nosme wrapper)"
+  else
+    fail "Chrome desktop override missing or not pointing at /usr/lib/omarchy-j604/bin/google-chrome-stable"
+  fi
 fi
 
 input_lua="${REAL_HOME}/.config/hypr/input.lua"
