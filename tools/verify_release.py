@@ -39,7 +39,7 @@ EXPECTED_33 = {
     "j604-keyring": "20261106-1",
     "aura": "1.0.0b20-1.622",
     "uboot-aurora": "2026.07.aurora12-1.605",
-    "aurora-audio": "4.1.aurora5-1.608",
+    "aurora-audio": "4.1.aurora5-1.609",
     "aurora-fwextract": "0.9.2-2.610",
     "avd-fw": "0.2.aurora4-1.613",
     "omarchy-j604-config": "1.0.0-24",
