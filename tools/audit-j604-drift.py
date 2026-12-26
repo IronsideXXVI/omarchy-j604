@@ -30,8 +30,9 @@ import sys
 import tarfile
 import urllib.request
 
-DEFAULT_RELEASE_DIR = "/Volumes/j604build/tmp/item82-repo/j604-release"
-DEFAULT_DBS_DIR = "/Volumes/j604build/tmp/item82-audit/dbs"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_RELEASE_DIR = os.path.join(REPO_ROOT, ".work", "j604-release")
+DEFAULT_DBS_DIR = os.path.join(REPO_ROOT, ".work", "audit-dbs")
 
 BANNED_MODPROBE_PARAMS = (
     "show_notch",
