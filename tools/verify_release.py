@@ -44,7 +44,7 @@ EXPECTED_33 = {
     "avd-fw": "0.2.aurora4-1.613",
     "omarchy-j604-config": "1.0.0-24",
     "omarchy-mac": "0.2.14-1.607",
-    "omarchy-mac-boot": "20261206-1.604",
+    "omarchy-mac-boot": "20261206-1.605",
     "alsa-card-profiles": "1:1.6.12-1.605",
     "gst-plugin-pipewire": "1:1.6.12-1.605",
     "libpipewire": "1:1.6.12-1.605",
