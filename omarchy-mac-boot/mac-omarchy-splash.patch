@@ -1,0 +1,1145 @@
+From f237bdcda6c80cd06dac326bc3db67dd2fabb04b Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Mon, 28 Dec 2026 21:06:46 -0600
+Subject: [PATCH] omarchy-mac-boot: port Omarchy's boot splash (sway +
+ Quickshell) to systemd initramfs
+
+Port omarchy-settings' omarchy-splash (sway + seatd + Quickshell drawing
+Splash.qml) to Apple Silicon's systemd initramfs as omarchy-mac-splash,
+keeping Plymouth in the same UKI as a runtime fallback
+(omarchy.splash=plymouth) and systemd-ask-password-console as a
+lockout-proof text console fallback.
+
+sway acquires DRM master before probing connector modes, receiving the
+native 3024x1964 notch-shown mode immediately on apple-drm without
+Plymouth's non-master 3024x1890 -> RMFB -> panel power-cycle race that
+can drop the LUKS prompt or flash console text. The splash survives
+switch-root via IgnoreOnIsolate=yes and SurviveFinalKillSignal=yes and
+hands off seamlessly to omarchy-splash-hold.service and AQ_SPLASH_ADOPT.
+---
+ .../96-omarchy-mac-splash.conf                |  24 ++
+ .../lib/initcpio/install/omarchy-mac-splash   | 122 +++++++
+ .../usr/lib/omarchy/initcpio/splash/agent     | 130 +++++++
+ .../usr/lib/omarchy/initcpio/splash/latehook  | 111 ++++++
+ .../splash/omarchy-mac-splash-agent.service   |  19 +
+ .../omarchy-mac-splash-latehook.service       |  18 +
+ .../usr/lib/omarchy/initcpio/splash/plymouth  |  46 +++
+ .../usr/lib/omarchy/initcpio/splash/reply     |  75 ++++
+ .../usr/lib/omarchy/initcpio/splash/stop      |  77 ++++
+ .../usr/lib/omarchy/mac-boot/splash-cgroup    |  24 ++
+ .../systemd/system/omarchy-mac-splash.service |  32 ++
+ .../hooks/91-omarchy-mac-boot-initramfs.hook  |   2 +
+ .../test/mac-omarchy-splash-test.sh           | 333 ++++++++++++++++++
+ 13 files changed, 1013 insertions(+)
+ create mode 100644 omarchy-mac-boot/files/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf
+ create mode 100644 omarchy-mac-boot/files/usr/lib/initcpio/install/omarchy-mac-splash
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/agent
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/latehook
+ create mode 100644 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-agent.service
+ create mode 100644 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-latehook.service
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/plymouth
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/reply
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/stop
+ create mode 100755 omarchy-mac-boot/files/usr/lib/omarchy/mac-boot/splash-cgroup
+ create mode 100644 omarchy-mac-boot/files/usr/lib/systemd/system/omarchy-mac-splash.service
+ create mode 100644 omarchy-mac-boot/test/mac-omarchy-splash-test.sh
+
+diff --git a/omarchy-mac-boot/files/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf b/omarchy-mac-boot/files/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf
+new file mode 100644
+index 0000000..d8383d9
+--- /dev/null
++++ b/omarchy-mac-boot/files/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf
+@@ -0,0 +1,24 @@
++# Omarchy's own boot splash (sway and Quickshell, omarchy-settings'
++# omarchy-splash) draws the disk unlock prompt of a Mac's systemd initramfs, as
++# on x86 Omarchy, with Plymouth kept in the image as its fallback
++# (omarchy.splash=plymouth on the kernel command line). It goes right after
++# plymouth, only on a systemd+base image where its programs are installed, and
++# never twice.
++if [[ -f /usr/lib/initcpio/install/omarchy-mac-splash &&
++    " ${HOOKS[*]} " == *" base "* && " ${HOOKS[*]} " == *" systemd "* &&
++    " ${HOOKS[*]} " == *" plymouth "* && " ${HOOKS[*]} " != *" omarchy-mac-splash "* ]] &&
++    command -v sway >/dev/null && command -v seatd-launch >/dev/null && command -v quickshell >/dev/null; then
++  _omarchy_mac_splash_hooks=()
++  for _omarchy_mac_splash_hook in "${HOOKS[@]}"; do
++    _omarchy_mac_splash_hooks+=("$_omarchy_mac_splash_hook")
++    [[ $_omarchy_mac_splash_hook == plymouth ]] && _omarchy_mac_splash_hooks+=(omarchy-mac-splash)
++  done
++  HOOKS=("${_omarchy_mac_splash_hooks[@]}")
++  unset _omarchy_mac_splash_hooks _omarchy_mac_splash_hook
++  # Combined splash + Plymouth fallback adds ~20 MiB; compress tightly with
++  # standard 8 MiB zstd window (CONFIG_RD_ZSTD=y) so 500 MiB ESPs keep plenty
++  # of headroom while respecting explicit user compression settings.
++  if [[ ${COMPRESSION:-zstd} == zstd && ! -v COMPRESSION_OPTIONS ]]; then
++    COMPRESSION_OPTIONS=(-19 -T0)
++  fi
++fi
+diff --git a/omarchy-mac-boot/files/usr/lib/initcpio/install/omarchy-mac-splash b/omarchy-mac-boot/files/usr/lib/initcpio/install/omarchy-mac-splash
+new file mode 100644
+index 0000000..9360e17
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/initcpio/install/omarchy-mac-splash
+@@ -0,0 +1,122 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++#
++# Omarchy's own boot splash (omarchy-settings' omarchy-splash: sway drawing
++# with its software renderer through the kernel's KMS driver, and Quickshell
++# drawing the logo, the unlock prompt and the progress bar) in a Mac's systemd
++# initramfs, where Omarchy otherwise falls back to Plymouth.
++#
++# sway takes the DRM master before it reads the panel's modes, so an M4's
++# display driver offers it the full panel with the notch shown. Plymouth asks
++# before it takes the master, is offered the console's notch-free mode, and
++# throws that screen away once it sees the full one: the panel goes dark and
++# its prompt can be lost (omacom/omarchy-mac-pkgs: J604 boot splash notes).
++#
++# Plymouth stays in the image as the fallback, picked on the kernel command
++# line: omarchy.splash=plymouth boots it as before, and plymouth.enable=0 (or
++# no splash) asks for the password on the text console.
++
++build() {
++    local upstream=${OMARCHY_MAC_SPLASH_UPSTREAM:-/etc/initcpio/install/omarchy-splash}
++    local lib=${OMARCHY_MAC_SPLASH_LIB:-/usr/lib/omarchy/initcpio/splash}
++    local unit=${OMARCHY_MAC_SPLASH_UNIT:-/usr/lib/systemd/system/omarchy-mac-splash.service}
++    local self saved_runscript tool
++    local -a hooks=()
++
++    if [[ ! -r $upstream ]]; then
++        warning "omarchy-mac-splash: $upstream is missing; Plymouth draws the prompt"
++        return 0
++    fi
++    for tool in sway seatd-launch quickshell; do
++        if ! command -v "$tool" >/dev/null; then
++            warning "omarchy-mac-splash: $tool is missing; Plymouth draws the prompt"
++            return 0
++        fi
++    done
++
++    # Omarchy's build, as its busybox images run it. It refuses a HOOKS line
++    # with plymouth, which this image keeps as its fallback, and adds the
++    # busybox runscript, which a systemd initramfs never runs.
++    self=$(declare -f build)
++    saved_runscript=$(declare -f add_runscript)
++    # shellcheck disable=SC1090
++    source "$upstream" || return 1
++    eval "$(declare -f build | sed '1s/^build /omarchy_mac_splash_upstream_build /')"
++    eval "$self"
++    for tool in "${HOOKS[@]}"; do
++        [[ $tool == plymouth ]] || hooks+=("$tool")
++    done
++    add_runscript() { :; }
++    local -a HOOKS=("${hooks[@]}")
++    omarchy_mac_splash_upstream_build || {
++        eval "$saved_runscript"
++        return 1
++    }
++    eval "$saved_runscript"
++    unset -f omarchy_mac_splash_upstream_build
++
++    # Plymouth's client for the fallback, behind a dispatcher that sends the
++    # image's callers (omarchy-mac-encrypt, the unlock-failed notice, the
++    # emergency shell) to the splash's stand-in while the splash runs.
++    add_binary /usr/bin/plymouth /usr/lib/omarchy-mac-splash/plymouth-real
++    add_binary /usr/lib/systemd/systemd-reply-password
++    add_binary systemctl
++    local script
++    for script in agent reply latehook plymouth stop; do
++        add_file "$lib/$script" "/usr/lib/omarchy-mac-splash/$script" 755
++    done
++    # Fallback colors for non-UKI boots where systemd-stub does not pass
++    # loader/credentials/omarchy-splash.cred from the ESP.
++    if [[ -r /var/lib/omarchy/login/colors ]]; then
++        add_file /var/lib/omarchy/login/colors /usr/lib/omarchy-mac-splash/colors 644
++    fi
++    add_symlink /usr/bin/plymouth /usr/lib/omarchy-mac-splash/plymouth
++
++    add_file "$unit" /usr/lib/systemd/system/omarchy-mac-splash.service 644
++    add_file "$lib/omarchy-mac-splash-agent.service" \
++        /usr/lib/systemd/system/omarchy-mac-splash-agent.service 644
++    add_file "$lib/omarchy-mac-splash-latehook.service" \
++        /usr/lib/systemd/system/omarchy-mac-splash-latehook.service 644
++    add_symlink /usr/lib/systemd/system/sysinit.target.wants/omarchy-mac-splash.service \
++        ../omarchy-mac-splash.service
++    add_symlink /usr/lib/systemd/system/sysinit.target.wants/omarchy-mac-splash-agent.service \
++        ../omarchy-mac-splash-agent.service
++    add_symlink /usr/lib/systemd/system/initrd.target.wants/omarchy-mac-splash-latehook.service \
++        ../omarchy-mac-splash-latehook.service
++    add_symlink /usr/lib/systemd/system/initrd-switch-root.target.wants/omarchy-mac-splash-latehook.service \
++        ../omarchy-mac-splash-latehook.service
++
++    # Drop-ins for this image only: on the running system the same units
++    # keep their stock behaviour.
++    #
++    # Plymouth draws only when asked for (omarchy.splash=plymouth), or where
++    # the splash steps aside (no splash, plymouth.enable=0), as before.
++    printf '%s\n' '[Unit]' \
++        'ConditionKernelCommandLine=|omarchy.splash=plymouth' \
++        'ConditionKernelCommandLine=|!splash' \
++        'ConditionKernelCommandLine=|plymouth.enable=0' |
++        add_file - /usr/lib/systemd/system/plymouth-start.service.d/50-omarchy-mac-splash.conf 644
++    # systemd's console agent only where no splash answers: with the splash
++    # up it would reset the console under sway. The splash's agent starts it
++    # itself whenever it gives the prompt to the console.
++    printf '%s\n' '[Unit]' \
++        'ConditionKernelCommandLine=|omarchy.splash=plymouth' \
++        'ConditionKernelCommandLine=|!splash' \
++        'ConditionKernelCommandLine=|plymouth.enable=0' \
++        'ConditionPathExists=|/run/omarchy-splash/console' |
++        add_file - /usr/lib/systemd/system/systemd-ask-password-console.path.d/50-omarchy-mac-splash.conf 644
++    # In-place encryption asks `plymouth --ping` for the splash it reports to.
++    printf '%s\n' '[Unit]' 'After=omarchy-mac-splash.service' |
++        add_file - /usr/lib/systemd/system/omarchy-mac-encrypt.service.d/50-omarchy-mac-splash.conf 644
++}
++
++help() {
++    cat <<HELPEOF
++Omarchy's boot splash (sway and Quickshell, from omarchy-settings'
++omarchy-splash hook) for a Mac's systemd initramfs: it draws the disk unlock
++prompt, answers systemd's password requests, and leaves its last frame for
++the login screen or desktop to adopt. Plymouth stays as the fallback:
++omarchy.splash=plymouth on the kernel command line boots it instead, and the
++text console takes the prompt if the splash cannot (Escape, or a failure).
++HELPEOF
++}
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/agent b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/agent
+new file mode 100755
+index 0000000..2f414a1
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/agent
+@@ -0,0 +1,130 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++#
++# systemd's password agent for Omarchy's boot splash in a Mac's initramfs.
++# Each request systemd-cryptsetup (or anything else) files under
++# /run/systemd/ask-password becomes a request for the splash's prompt
++# (/run/omarchy-splash/request, read by ui/shell.qml), which runs `reply` with
++# the password typed. Whenever the splash cannot take a request, because it
++# never came up, it went away (Escape, a crash) or the request needs what is
++# typed shown, the splash is taken down and systemd's console agent asks on
++# the text console instead: there is always an agent to answer.
++
++run=${OMARCHY_SPLASH_RUN:-/run/omarchy-splash}
++asks=${OMARCHY_SPLASH_ASKS:-/run/systemd/ask-password}
++reply=${OMARCHY_SPLASH_REPLY:-/usr/lib/omarchy-mac-splash/reply}
++systemctl=${OMARCHY_SPLASH_SYSTEMCTL:-systemctl}
++step=${OMARCHY_SPLASH_STEP:-0.1}
++ready_steps=${OMARCHY_SPLASH_READY_STEPS:-200}
++
++log() {
++    echo "omarchy-mac-splash-agent: $*"
++}
++
++alive() {
++    local pid
++    read -r pid 2>/dev/null <"$run/session.pid" && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
++}
++
++# Whether an attempt of the splash at request $1 is still running (see answer).
++answering() {
++    local request pid
++    read -r request pid 2>/dev/null <"$run/answering" || return 1
++    [ "$request" = "$1" ] && kill -0 "$pid" 2>/dev/null
++}
++
++console() {
++    log "$1; asking on the text console"
++    touch "$run/console"
++    "$systemctl" stop omarchy-mac-splash.service
++    "$systemctl" --no-block start systemd-ask-password-console.service
++    exit 0
++}
++
++field() {
++    sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1
++}
++
++uptime_usec() {
++    local seconds rest
++    read -r seconds rest </proc/uptime
++    echo $((${seconds%.*} * 1000000 + 10#${seconds#*.} * 10000))
++}
++
++# Writes file $1 in one step, for the splash's file watchers.
++publish() {
++    printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"
++}
++
++mkdir -m 0700 -p "$run"
++echo "$$" >"$run/agent.pid"
++trap 'rm -f "$run/agent.pid"' EXIT
++
++has_ask_for_pid() {
++    local ask
++    for ask in "$asks"/ask.*; do
++        [ -f "$ask" ] || continue
++        [ "$(field PID "$ask")" = "$1" ] && return 0
++    done
++    return 1
++}
++
++i=0
++until [ -e "$run/ready" ]; do
++    alive || console "the splash is not running"
++    [ "$i" -lt "$ready_steps" ] || console "the splash did not come up"
++    sleep "$step"
++    i=$((i + 1))
++done
++[ ! -e "$run/console-keys" ] || console "the keymap types only on the console"
++
++id=$(cat "$run/last-request" 2>/dev/null)
++case $id in '' | *[!0-9]*) id=0 ;; esac
++current=""
++current_ask=""
++current_pid=""
++
++while :; do
++    if ! alive && ! answering "$id"; then
++        console "the splash went away"
++    fi
++    if [ -n "$current_ask" ] && [ ! -e "$current_ask" ] && ! answering "$id"; then
++        if ! has_ask_for_pid "$current_pid"; then
++            publish "$run/unlocked" "$id"
++            current_ask=""
++            current_pid=""
++        fi
++    fi
++    for ask in "$asks"/ask.*; do
++        [ -f "$ask" ] || continue
++        socket=$(field Socket "$ask")
++        [ -n "$socket" ] && [ "$socket" != "$current" ] || continue
++        pid=$(field PID "$ask")
++        case $pid in '' | *[!0-9]*) continue ;; esac
++        kill -0 "$pid" 2>/dev/null || continue
++        not_after=$(field NotAfter "$ask")
++        case $not_after in '' | *[!0-9]*) not_after=0 ;; esac
++        if [ "$not_after" -gt 0 ] && [ "$(uptime_usec)" -gt "$not_after" ]; then
++            continue
++        fi
++        # The prompt draws dots only.
++        [ "$(field Echo "$ask")" != 1 ] || console "a request wants what is typed shown"
++        case $socket in *[[:space:]]*) console "a request's socket has a space in its name" ;; esac
++
++        id=$((id + 1))
++        current=$socket
++        current_ask=$ask
++        current_pid=$pid
++        publish "$run/last-request" "$id"
++        message=$(field Message "$ask")
++        case $message in
++            '' | "Please enter passphrase for disk"*) ;;
++            *) publish "$run/message" "$message" ;;
++        esac
++        printf 'id=%s\ncommand=%s %s %s\n' "$id" "$reply" "$socket" "$pid" >"$run/request.new" &&
++            mv -f "$run/request.new" "$run/request"
++        log "request $id from pid $pid on the splash"
++        break
++    done
++    sleep "$step"
++done
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/latehook b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/latehook
+new file mode 100755
+index 0000000..afa15c3
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/latehook
+@@ -0,0 +1,111 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++#
++# Before the switch to the real root: leaves Omarchy's boot splash up until
++# the login screen or the desktop takes its picture, as the omarchy-splash
++# hook's late hook (omarchy-settings, etc/initcpio/hooks/omarchy-splash) does
++# in a busybox initramfs, or takes it down where something else needs the
++# console. The units written here live in /run, so for this boot only.
++
++run=${OMARCHY_SPLASH_RUN:-/run/omarchy-splash}
++units=${OMARCHY_SPLASH_UNITS:-/run/systemd/system}
++sysroot=${OMARCHY_SPLASH_SYSROOT:-/sysroot}
++mapper=${OMARCHY_SPLASH_MAPPER:-/dev/mapper}
++systemctl=${OMARCHY_SPLASH_SYSTEMCTL:-systemctl}
++step=${OMARCHY_SPLASH_STEP:-0.1}
++
++log() {
++    echo "omarchy-mac-splash: $*"
++}
++
++alive() {
++    local pid
++    read -r pid 2>/dev/null <"$run/session.pid" && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
++}
++
++# Whether crypttab $1 names a volume the real root still needs to unlock at
++# boot with a passphrase typed on the console. Volumes already opened in the
++# initramfs (such as root on a systemd-initramfs Mac) already have their
++# mapping in /dev/mapper and never prompt again in the real root.
++asks_passphrase() {
++    local name
++    [ -r "$1" ] || return 1
++    while read -r name; do
++        [ -n "$name" ] || continue
++        [ -e "$mapper/$name" ] || return 0
++    done < <(awk '!/^[[:space:]]*(#|$)/ && ($3 == "" || $3 == "-" || $3 == "none") && ("," $4 ",") !~ /,noauto,/ { print $1 }' "$1" 2>/dev/null)
++    return 1
++}
++
++take_down() {
++    log "$1; taking the splash down before the real root"
++    touch "$run/console"
++    "$systemctl" stop omarchy-mac-splash.service
++    exit 0
++}
++
++mkdir -p "$units"
++# Plymouth's boot splash would start again in the real root, over this one or
++# over its console. The shutdown splash is other units, and keeps drawing.
++ln -sf /dev/null "$units/plymouth-start.service"
++# omarchy-mac-boot's Plymouth handoff has no Plymouth to hand over, and shares
++# omarchy-splash-hold's runtime directory.
++ln -sf /dev/null "$units/omarchy-mac-plymouth-handoff.service"
++
++[ ! -e "$run/console" ] || take_down "the prompt went to the console"
++alive || take_down "the splash is not running"
++asks_passphrase "$sysroot/etc/crypttab" && take_down "the real root asks for a passphrase on the console"
++
++# The switch moves /dev and /sys away: wait for a splash that has already
++# picked a display, and take down one still waiting for a GPU or dead.
++if [ ! -e "$run/ready" ] && [ -e "$run/starting" ]; then
++    i=0
++    while [ ! -e "$run/ready" ] && alive && [ "$i" -lt 50 ]; do
++        sleep "$step"
++        i=$((i + 1))
++    done
++fi
++[ -e "$run/ready" ] && alive || take_down "the splash did not come up"
++
++# The real root keeps /dev/shm as its own; never let default/splash/stop
++# unmount it in the real root.
++rm -f "$run/shm"
++
++# The real root takes the splash down just before the login screen, a
++# console login or an emergency shell, with its own copy of omarchy-settings'
++# stop. Before that, its processes move from this unit into init.scope, where
++# stop and hold (omarchy-splash-hold.service) look for the splash a busybox
++# initramfs leaves behind.
++cat >"$units/omarchy-splash-stop.service" <<'UNIT'
++[Unit]
++Description=Take down the boot splash
++DefaultDependencies=no
++After=systemd-user-sessions.service omarchy-mac-first-boot.service
++Before=display-manager.service getty@tty1.service emergency.service rescue.service omarchy-provision-owner.service
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++ExecStartPre=-/usr/lib/omarchy/mac-boot/splash-cgroup
++ExecStart=-/bin/sh /usr/share/omarchy/default/splash/stop
++UNIT
++mkdir -p "$units/emergency.service.d"
++printf '%s\n' '[Service]' 'TTYReset=yes' >"$units/emergency.service.d/omarchy-splash.conf"
++for target in graphical multi-user emergency rescue; do
++    mkdir -p "$units/$target.target.wants"
++    ln -sf ../omarchy-splash-stop.service "$units/$target.target.wants/"
++done
++
++# Release any held external displays after the splash's sway has stopped and
++# before the display manager starts, while hold preserves the built-in frame.
++mkdir -p "$units/omarchy-mac-external-displays.service.d"
++printf '%s\n' '[Unit]' 'After=omarchy-splash-stop.service' \
++    >"$units/omarchy-mac-external-displays.service.d/50-omarchy-mac-splash.conf"
++
++# The splash's displays stay open over the stop for the login screen or the
++# desktop to adopt (omarchy-settings' default/splash/hold, AQ_SPLASH_ADOPT).
++mkdir -p "$units/graphical.target.wants" "$units/omarchy-splash-hold.service.d"
++ln -sf /etc/systemd/system/omarchy-splash-hold.service "$units/graphical.target.wants/"
++printf '%s\n' '[Service]' 'ExecStartPre=-/usr/lib/omarchy/mac-boot/splash-cgroup' \
++    >"$units/omarchy-splash-hold.service.d/50-omarchy-mac-splash.conf"
++log "the splash stays up into the real root"
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-agent.service b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-agent.service
+new file mode 100644
+index 0000000..fb188ca
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-agent.service
+@@ -0,0 +1,19 @@
++# Answers systemd's password requests in a Mac's initramfs through Omarchy's
++# boot splash (omarchy-mac-splash hook), and hands them to the text console
++# whenever the splash cannot take them.
++[Unit]
++Description=Ask for passwords on the Omarchy boot splash
++DefaultDependencies=no
++ConditionPathExists=/etc/initrd-release
++ConditionKernelCommandLine=splash
++ConditionKernelCommandLine=!plymouth.enable=0
++ConditionKernelCommandLine=!omarchy.splash=plymouth
++Wants=omarchy-mac-splash.service
++After=omarchy-mac-splash.service
++Before=cryptsetup.target
++Conflicts=emergency.service rescue.service shutdown.target initrd-switch-root.target
++Before=emergency.service rescue.service shutdown.target initrd-switch-root.target
++
++[Service]
++ExecStart=/usr/lib/omarchy-mac-splash/agent
++SyslogIdentifier=omarchy-mac-splash-agent
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-latehook.service b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-latehook.service
+new file mode 100644
+index 0000000..06d0c9f
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/omarchy-mac-splash-latehook.service
+@@ -0,0 +1,18 @@
++# Once the real root is mounted, leaves the splash up into it until the login
++# screen or desktop takes its picture, as the omarchy-splash hook's late hook
++# does in a busybox initramfs (omarchy-mac-splash hook).
++[Unit]
++Description=Leave the Omarchy boot splash to the real root
++DefaultDependencies=no
++ConditionPathExists=/etc/initrd-release
++ConditionKernelCommandLine=splash
++ConditionKernelCommandLine=!plymouth.enable=0
++ConditionKernelCommandLine=!omarchy.splash=plymouth
++After=initrd-root-fs.target initrd-fs.target sysroot.mount
++Before=initrd-cleanup.service initrd-switch-root.service
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++ExecStart=-/usr/lib/omarchy-mac-splash/latehook
++SyslogIdentifier=omarchy-mac-splash
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/plymouth b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/plymouth
+new file mode 100755
+index 0000000..53e8dcc
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/plymouth
+@@ -0,0 +1,46 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++#
++# /usr/bin/plymouth in a Mac's initramfs with Omarchy's boot splash. While the
++# splash is what this boot draws, the image's callers (omarchy-mac-encrypt,
++# omarchy-mac-unlock-failed, the emergency shell, Plymouth's own initrd units)
++# reach omarchy-settings' stand-in for Plymouth's client; with
++# omarchy.splash=plymouth, no splash or plymouth.enable=0, Plymouth's own.
++
++real=/usr/lib/omarchy-mac-splash/plymouth-real
++shim=/usr/lib/omarchy-splash/plymouth
++run=/run/omarchy-splash
++
++case " $(cat /proc/cmdline 2>/dev/null) " in
++    *" omarchy.splash=plymouth "* | *" plymouth.enable=0 "*) exec "$real" "$@" ;;
++    *" splash "*) ;;
++    *) exec "$real" "$@" ;;
++esac
++
++# `plymouth --wait quit` (the emergency shell): the stand-in reads only $1.
++while [ "${1:-}" = --wait ]; do
++    shift
++done
++
++case ${1:-} in
++    system-update)
++        # In-place encryption's progress. The prompt shows its own bar; the
++        # last value is kept for whatever draws it.
++        for arg in "$@"; do
++            case $arg in
++                --progress=*)
++                    printf '%s\n' "${arg#--progress=}" >"$run/progress.new" 2>/dev/null &&
++                        mv -f "$run/progress.new" "$run/progress"
++                    ;;
++            esac
++        done
++        exit 0
++        ;;
++    quit | --quit)
++        # The stand-in's own stop leaves a splash a unit started alone; take
++        # it down the way systemd started it.
++        systemctl stop omarchy-mac-splash.service 2>/dev/null
++        exit 0
++        ;;
++esac
++exec "$shim" "$@"
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/reply b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/reply
+new file mode 100755
+index 0000000..94e59ff
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/reply
+@@ -0,0 +1,75 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++#
++#   reply SOCKET PID   (the password on stdin)
++#
++# The splash's unlock attempt for one of systemd's password requests (see
++# agent): it hands the typed password to the request's socket, then waits to
++# learn whether it opened the volume, for the prompt to show. systemd-reply-
++# password itself returns once the datagram is sent, before the disk is tried.
++# Exit 0 once the asker (PID) is done with no new request; 1 when it asks
++# again (a wrong password) or the password could not be handed over.
++
++socket=$1
++pid=$2
++run=${OMARCHY_SPLASH_RUN:-/run/omarchy-splash}
++asks=${OMARCHY_SPLASH_ASKS:-/run/systemd/ask-password}
++reply_password=${OMARCHY_SPLASH_REPLY_PASSWORD:-/usr/lib/systemd/systemd-reply-password}
++mapper=${OMARCHY_SPLASH_MAPPER:-/dev/mapper}
++step=${OMARCHY_SPLASH_STEP:-0.1}
++steps=${OMARCHY_SPLASH_REPLY_STEPS:-1200}
++
++[ -n "$socket" ] && [ -n "$pid" ] || exit 2
++
++field() {
++    sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1
++}
++
++# The socket of PID's latest request other than $1, if any.
++newer_request() {
++    local ask found=""
++    for ask in "$asks"/ask.*; do
++        [ -f "$ask" ] || continue
++        [ "$(field PID "$ask")" = "$pid" ] || continue
++        [ "$(field Socket "$ask")" != "$1" ] || continue
++        found=$(field Socket "$ask")
++    done
++    [ -n "$found" ] && echo "$found"
++}
++
++# Wait briefly for agent to publish the retry request so shell.qml already has
++# the incremented requestId before onExited(1) returns the UI to password phase.
++wait_request_published() {
++    local target=$1 agent_pid="" j=0
++    read -r agent_pid 2>/dev/null <"$run/agent.pid" || return 0
++    [ -n "$agent_pid" ] && kill -0 "$agent_pid" 2>/dev/null || return 0
++    while [ "$j" -lt 10 ]; do
++        grep -Fq " $target " "$run/request" 2>/dev/null && return 0
++        sleep "$step"
++        j=$((j + 1))
++    done
++    return 0
++}
++
++# A password typed for a request that has since been replaced (the asker
++# asked again) goes to the request that is open now.
++if [ ! -e "$socket" ]; then
++    socket=$(newer_request "$socket") || exit 1
++fi
++"$reply_password" 1 "$socket" || exit 1
++
++i=0
++while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$steps" ]; do
++    if next=$(newer_request "$socket"); then
++        wait_request_published "$next"
++        exit 1
++    fi
++    sleep "$step"
++    i=$((i + 1))
++done
++kill -0 "$pid" 2>/dev/null && exit 0
++
++for device in "$mapper"/*; do
++    [ "${device##*/}" = control ] || [ ! -e "$device" ] || exit 0
++done
++exit 1
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/stop b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/stop
+new file mode 100755
+index 0000000..3f4eedc
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/initcpio/splash/stop
+@@ -0,0 +1,77 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++#
++# Takes Omarchy's boot splash down inside the initramfs (ExecStop of
++# omarchy-mac-splash.service: Escape, a fallback to the text console, an
++# un-opened crypttab volume, or an emergency/rescue shell).
++#
++# Signals only sway first and waits for the session to exit so seatd stays
++# alive long enough to return the VT to text mode with its keyboard enabled,
++# matching omarchy-settings' default/splash/stop.
++
++run=${OMARCHY_SPLASH_RUN:-/run/omarchy-splash}
++cgroup=${OMARCHY_SPLASH_CGROUP:-/sys/fs/cgroup/system.slice/omarchy-mac-splash.service}
++proc=${OMARCHY_SPLASH_PROC:-/proc}
++step=${OMARCHY_SPLASH_STEP:-0.1}
++steps=${OMARCHY_SPLASH_STOP_STEPS:-30}
++
++signal_cgroup() {
++    local signal=$1 pid comm name
++    shift
++    [ -r "$cgroup/cgroup.procs" ] || return 0
++    while read -r pid; do
++        [ -n "$pid" ] || continue
++        if [ $# -eq 0 ]; then
++            kill "-$signal" "$pid" 2>/dev/null
++            continue
++        fi
++        read -r comm 2>/dev/null <"$proc/$pid/comm" || continue
++        for name in "$@"; do
++            if [ "$comm" = "$name" ]; then
++                kill "-$signal" "$pid" 2>/dev/null
++                break
++            fi
++        done
++    done <"$cgroup/cgroup.procs"
++}
++
++mkdir -m 0700 -p "$run" 2>/dev/null || true
++touch "$run/stopping"
++
++session=""
++read -r session 2>/dev/null <"$run/session.pid" || true
++rm -f "$run/session.pid"
++
++if [ -n "$session" ] && kill -0 "$session" 2>/dev/null; then
++    signal_cgroup TERM sway
++    i=0
++    while kill -0 "$session" 2>/dev/null && [ "$i" -lt "$steps" ]; do
++        sleep "$step"
++        i=$((i + 1))
++    done
++    if kill -0 "$session" 2>/dev/null; then
++        signal_cgroup KILL quickshell sway seatd seatd-launch
++        kill -9 "$session" 2>/dev/null || true
++        if command -v kbd_mode >/dev/null 2>&1; then
++            if [ -e /keymap.bin ] && [ ! -e /keymap.utf8 ]; then
++                kbd_mode -a -C /dev/console 2>/dev/null || true
++            else
++                kbd_mode -u -C /dev/console 2>/dev/null || true
++            fi
++        fi
++    fi
++fi
++
++signal_cgroup KILL quickshell sway seatd seatd-launch
++
++if [ -e "$run/shm" ]; then
++    umount /dev/shm 2>/dev/null && rmdir /dev/shm 2>/dev/null || true
++    rm -f "$run/shm"
++fi
++if [ -e "$run/awake" ]; then
++    while read -r control; do
++        [ -n "$control" ] && echo auto >"$control" 2>/dev/null || true
++    done <"$run/awake"
++    rm -f "$run/awake"
++fi
++exit 0
+diff --git a/omarchy-mac-boot/files/usr/lib/omarchy/mac-boot/splash-cgroup b/omarchy-mac-boot/files/usr/lib/omarchy/mac-boot/splash-cgroup
+new file mode 100755
+index 0000000..f3c81e8
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/omarchy/mac-boot/splash-cgroup
+@@ -0,0 +1,24 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++#
++# Moves the processes of Omarchy's boot splash, which a Mac's systemd
++# initramfs ran as omarchy-mac-splash.service and which survived the switch
++# to the real root in that unit's cgroup, into init.scope: where a busybox
++# initramfs leaves them, and where omarchy-settings' splash stop and hold
++# look for them. Run before both (omarchy-splash-stop.service and
++# omarchy-splash-hold.service, as the omarchy-mac-splash late hook wires them).
++
++cgroup=${OMARCHY_SPLASH_CGROUP:-/sys/fs/cgroup/system.slice/omarchy-mac-splash.service}
++target=${OMARCHY_SPLASH_INIT_SCOPE:-/sys/fs/cgroup/init.scope}
++
++[ -r "$cgroup/cgroup.procs" ] && [ -w "$target/cgroup.procs" ] || exit 0
++# A process can fork while it moves; look until none is left.
++for _ in 1 2 3 4 5; do
++    moved=0
++    while read -r pid; do
++        [ -n "$pid" ] || continue
++        echo "$pid" >"$target/cgroup.procs" 2>/dev/null && moved=1
++    done <"$cgroup/cgroup.procs"
++    [ "$moved" = 1 ] || exit 0
++done
++exit 0
+diff --git a/omarchy-mac-boot/files/usr/lib/systemd/system/omarchy-mac-splash.service b/omarchy-mac-boot/files/usr/lib/systemd/system/omarchy-mac-splash.service
+new file mode 100644
+index 0000000..3d14d61
+--- /dev/null
++++ b/omarchy-mac-boot/files/usr/lib/systemd/system/omarchy-mac-splash.service
+@@ -0,0 +1,32 @@
++# Omarchy's boot splash in a Mac's systemd initramfs (omarchy-mac-splash hook).
++# The same file is on the running system, so that the splash, which stays up
++# across the switch to the real root until the login screen or desktop takes
++# its picture, keeps a unit there; it never starts outside an initramfs.
++[Unit]
++Description=Omarchy boot splash
++DefaultDependencies=no
++ConditionPathExists=/etc/initrd-release
++ConditionKernelCommandLine=splash
++ConditionKernelCommandLine=!plymouth.enable=0
++ConditionKernelCommandLine=!omarchy.splash=plymouth
++After=systemd-udevd.service systemd-vconsole-setup.service
++Wants=systemd-udev-trigger.service
++Before=cryptsetup-pre.target omarchy-mac-encrypt.service systemd-ask-password-console.service
++# An emergency or rescue shell gets the console.
++Conflicts=emergency.service emergency.target rescue.service rescue.target shutdown.target
++Before=emergency.service emergency.target rescue.service rescue.target shutdown.target
++# Up from the initramfs into the real root: neither the isolate to
++# initrd-switch-root.target nor PID 1's kill at the switch takes it down.
++IgnoreOnIsolate=yes
++SurviveFinalKillSignal=yes
++
++[Service]
++Type=simple
++ExecStartPre=/bin/sh -c 'mkdir -m 0700 -p /run/omarchy-splash; for c in /run/credentials/@encrypted/omarchy-splash /.extra/global_credentials/omarchy-splash.cred /usr/lib/omarchy-mac-splash/colors; do if [ -r "$c" ]; then head -c 4096 "$c" >/run/omarchy-splash/colors; break; fi; done'
++# The pid upstream's stop and the plymouth stand-in look for, as the session.
++ExecStart=/bin/sh -c 'echo $$ >/run/omarchy-splash/session.pid; exec /usr/lib/omarchy-splash/session'
++ExecStop=-/bin/sh -c '[ -x /usr/lib/omarchy-mac-splash/stop ] && exec /usr/lib/omarchy-mac-splash/stop; exit 0'
++SuccessExitStatus=SIGTERM SIGKILL 137 143
++StandardInput=null
++TimeoutStopSec=5
++SyslogIdentifier=omarchy-mac-splash
+diff --git a/omarchy-mac-boot/files/usr/share/libalpm/hooks/91-omarchy-mac-boot-initramfs.hook b/omarchy-mac-boot/files/usr/share/libalpm/hooks/91-omarchy-mac-boot-initramfs.hook
+index d89d1f1..ab0be2a 100644
+--- a/omarchy-mac-boot/files/usr/share/libalpm/hooks/91-omarchy-mac-boot-initramfs.hook
++++ b/omarchy-mac-boot/files/usr/share/libalpm/hooks/91-omarchy-mac-boot-initramfs.hook
+@@ -13,6 +13,8 @@ Target = etc/mkinitcpio.conf.d/92-omarchy-mac-pmp.conf
+ Target = etc/mkinitcpio.conf.d/92-omarchy-mac-display-gate.conf
+ Target = etc/mkinitcpio.conf.d/93-omarchy-mac-plymouth.conf
+ Target = etc/mkinitcpio.conf.d/94-omarchy-mac-vconsole.conf
++Target = etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf
++Target = usr/lib/systemd/system/omarchy-mac-splash.service
+ Target = usr/lib/udev/rules.d/90-omarchy-mac-kbd-backlight.rules
+ Target = etc/initcpio/install/*
+ Target = usr/lib/initcpio/install/*
+diff --git a/omarchy-mac-boot/test/mac-omarchy-splash-test.sh b/omarchy-mac-boot/test/mac-omarchy-splash-test.sh
+new file mode 100644
+index 0000000..fac1b3e
+--- /dev/null
++++ b/omarchy-mac-boot/test/mac-omarchy-splash-test.sh
+@@ -0,0 +1,333 @@
++#!/bin/bash
++
++set -euo pipefail
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++# Omarchy's boot splash in the Mac's systemd initramfs: the password agent,
++# the unlock attempt, the late hook, the plymouth dispatcher, the cgroup move,
++# the HOOKS drop-in and the units.
++FILES=$ROOT/files
++LIB=$FILES/usr/lib/omarchy/initcpio/splash
++AGENT=$LIB/agent
++REPLY=$LIB/reply
++LATE=$LIB/latehook
++DISPATCH=$LIB/plymouth
++STOP=$LIB/stop
++CGROUP=$FILES/usr/lib/omarchy/mac-boot/splash-cgroup
++HOOK=$FILES/usr/lib/initcpio/install/omarchy-mac-splash
++DROPIN=$FILES/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf
++SESSION_UNIT=$FILES/usr/lib/systemd/system/omarchy-mac-splash.service
++AGENT_UNIT=$LIB/omarchy-mac-splash-agent.service
++LATE_UNIT=$LIB/omarchy-mac-splash-latehook.service
++
++tmp=$(mktemp -d)
++cleanup() {
++  jobs -p | xargs -r kill 2>/dev/null || true
++  rm -rf "$tmp"
++}
++trap cleanup EXIT
++
++for script in "$AGENT" "$REPLY" "$LATE" "$DISPATCH" "$STOP" "$CGROUP"; do
++  [[ -x $script ]] || fail "${script##*/} is executable"
++  bash -n "$script" || fail "${script##*/} parses"
++done
++for unit in "$SESSION_UNIT" "$AGENT_UNIT" "$LATE_UNIT" "$DROPIN"; do
++  [[ ! -x $unit ]] || fail "${unit##*/} is not executable"
++done
++pass "scripts are executable and parse; units and drop-ins are not executable"
++
++# ── reply ───────────────────────────────────────────────────────────────────
++asks=$tmp/asks
++mkdir -p "$asks" "$tmp/mapper" "$tmp/bin"
++: >"$tmp/mapper/control"
++cat >"$tmp/bin/reply-password" <<EOF
++#!/bin/bash
++[[ \$1 == 1 ]] || exit 3
++[[ -S \$2 || -f \$2 ]] || exit 4
++echo "\$2 \$(cat)" >>"$tmp/replies"
++EOF
++chmod +x "$tmp/bin/reply-password"
++ask_file() { # name pid socket [echo] [message]
++  printf '[Ask]\nPID=%s\nSocket=%s\nAcceptCached=0\nEcho=%s\nNotAfter=0\nMessage=%s\nId=cryptsetup:/dev/disk/by-uuid/x\n' \
++    "$2" "$3" "${4:-0}" "${5:-Please enter passphrase for disk root:}" >"$asks/$1"
++}
++run_reply() {
++  OMARCHY_SPLASH_ASKS=$asks OMARCHY_SPLASH_REPLY_PASSWORD=$tmp/bin/reply-password \
++    OMARCHY_SPLASH_MAPPER=$tmp/mapper OMARCHY_SPLASH_STEP=0.01 OMARCHY_SPLASH_REPLY_STEPS=300 \
++    "$REPLY" "$@"
++}
++
++# A right password: the asker ends and a volume appears.
++sleep 30 & asker=$!
++: >"$asks/sck.1"
++ask_file ask.1 "$asker" "$asks/sck.1"
++( sleep 0.2; : >"$tmp/mapper/root"; kill "$asker" ) &
++printf 'secret\n' | run_reply "$asks/sck.1" "$asker" || fail "a right password reports success"
++grep -Fxq "$asks/sck.1 secret" "$tmp/replies" || fail "the password goes to the request's socket" "$(cat "$tmp/replies")"
++
++# A wrong password: the asker asks again with a new socket.
++rm -f "$tmp/mapper/root" "$tmp/replies" "$asks"/*
++sleep 30 & asker=$!
++: >"$asks/sck.2"
++ask_file ask.2 "$asker" "$asks/sck.2"
++( sleep 0.2; : >"$asks/sck.3"; ask_file ask.3 "$asker" "$asks/sck.3"; rm -f "$asks/ask.2" "$asks/sck.2" ) &
++status=0
++printf 'wrong\n' | run_reply "$asks/sck.2" "$asker" || status=$?
++[[ $status == 1 ]] || fail "a wrong password reports failure ($status)"
++
++# A password typed for a request since replaced goes to the open one.
++rm -f "$tmp/replies"
++( sleep 0.2; : >"$tmp/mapper/root"; kill "$asker" ) &
++printf 'retyped\n' | run_reply "$asks/sck.2" "$asker" || fail "a password for a replaced request still unlocks"
++grep -Fxq "$asks/sck.3 retyped" "$tmp/replies" || fail "it goes to the open request's socket" "$(cat "$tmp/replies" 2>/dev/null)"
++
++# The asker ends without a volume: failure.
++rm -f "$tmp/mapper/root" "$asks"/*
++sleep 30 & asker=$!
++: >"$asks/sck.4"
++ask_file ask.4 "$asker" "$asks/sck.4"
++( sleep 0.2; kill "$asker" ) &
++status=0
++printf 'x\n' | run_reply "$asks/sck.4" "$asker" || status=$?
++[[ $status == 1 ]] || fail "an asker that ends without a volume reports failure ($status)"
++pass "reply hands the password over, tells a right password from a wrong one, and follows a replaced request"
++
++# ── agent ───────────────────────────────────────────────────────────────────
++run=$tmp/run
++mkdir -p "$run"
++rm -f "$asks"/*
++cat >"$tmp/bin/systemctl" <<EOF
++#!/bin/bash
++echo "systemctl \$*" >>"$tmp/systemctl.log"
++EOF
++chmod +x "$tmp/bin/systemctl"
++start_agent() {
++  OMARCHY_SPLASH_RUN=$run OMARCHY_SPLASH_ASKS=$asks OMARCHY_SPLASH_REPLY=/r \
++    OMARCHY_SPLASH_SYSTEMCTL=$tmp/bin/systemctl OMARCHY_SPLASH_STEP=0.01 OMARCHY_SPLASH_READY_STEPS=50 \
++    "$AGENT" >"$tmp/agent.log" 2>&1 &
++  agent=$!
++}
++wait_for() { # file [steps]
++  local i=0
++  until [[ -e $1 ]]; do
++    (( i++ < ${2:-300} )) || return 1
++    sleep 0.01
++  done
++}
++
++# The splash comes up; a request becomes the prompt's request.
++sleep 60 & session=$!
++echo "$session" >"$run/session.pid"
++: >"$run/ready"
++sleep 60 & asker=$!
++: >"$asks/sck.a"
++ask_file ask.a "$asker" "$asks/sck.a"
++start_agent
++wait_for "$run/request" || fail "the agent writes a request" "$(cat "$tmp/agent.log")"
++[[ $(cat "$run/request") == $'id=1\ncommand=/r '"$asks/sck.a $asker" ]] ||
++  fail "the request names the reply, its socket and the asker" "$(cat "$run/request")"
++[[ ! -e $run/message ]] || fail "the stock passphrase message is left to the prompt"
++
++# A retry (new socket, same asker) becomes request 2; a custom message shows.
++: >"$asks/sck.b"
++ask_file ask.b "$asker" "$asks/sck.b" 0 "Please enter the recovery key"
++rm -f "$asks/ask.a" "$asks/sck.a"
++i=0
++until grep -q '^id=2$' "$run/request" 2>/dev/null; do
++  (( i++ < 300 )) || fail "a retry becomes request 2" "$(cat "$run/request")"
++  sleep 0.01
++done
++[[ $(cat "$run/message") == "Please enter the recovery key" ]] || fail "a custom message reaches the prompt"
++[[ $(cat "$run/last-request") == 2 ]] || fail "the last request is recorded"
++
++# The splash goes away (Escape): the console takes the prompt.
++kill "$session"; wait "$session" 2>/dev/null || true
++wait "$agent" || true
++[[ -e $run/console ]] || fail "the agent marks the console"
++grep -Fxq "systemctl stop omarchy-mac-splash.service" "$tmp/systemctl.log" &&
++  grep -Fxq "systemctl --no-block start systemd-ask-password-console.service" "$tmp/systemctl.log" ||
++  fail "the agent stops the splash and starts the console agent" "$(cat "$tmp/systemctl.log")"
++
++# A splash that never comes up: the console within the time limit.
++rm -rf "$run" "$tmp/systemctl.log"; mkdir -p "$run"
++sleep 60 & session=$!
++echo "$session" >"$run/session.pid"
++start_agent
++wait "$agent" || true
++grep -q "did not come up" "$tmp/agent.log" && [[ -e $run/console ]] || fail "a splash that never comes up hands over" "$(cat "$tmp/agent.log")"
++
++# An ask file that disappears without reply answering it signals unlocked elsewhere.
++rm -rf "$run" "$tmp/systemctl.log" "$asks"/*; mkdir -p "$run"
++echo "$session" >"$run/session.pid"
++: >"$run/ready"
++: >"$asks/sck.u"
++ask_file ask.u "$asker" "$asks/sck.u"
++start_agent
++wait_for "$run/request" || fail "the agent writes the request before external unlock"
++rm -f "$asks/ask.u" "$asks/sck.u"
++wait_for "$run/unlocked" || fail "an ask file removed externally publishes unlocked"
++[[ $(cat "$run/unlocked") == 1 ]] || fail "unlocked carries the request id" "$(cat "$run/unlocked")"
++kill "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true
++
++# A request that shows what is typed goes to the console.
++rm -rf "$run" "$tmp/systemctl.log" "$asks"/*; mkdir -p "$run"
++echo "$session" >"$run/session.pid"
++: >"$run/ready"
++: >"$asks/sck.e"
++ask_file ask.e "$asker" "$asks/sck.e" 1 "Enter PIN"
++start_agent
++wait "$agent" || true
++grep -q "typed shown" "$tmp/agent.log" || fail "an echoing request goes to the console" "$(cat "$tmp/agent.log")"
++kill "$session" "$asker" 2>/dev/null || true
++pass "the agent turns requests and retries into prompts, and hands the prompt to the console whenever the splash cannot"
++
++# ── latehook ────────────────────────────────────────────────────────────────
++late() {
++  rm -rf "$tmp/units" "$tmp/systemctl.log"
++  OMARCHY_SPLASH_RUN=$run OMARCHY_SPLASH_UNITS=$tmp/units OMARCHY_SPLASH_SYSROOT=$tmp/sysroot \
++    OMARCHY_SPLASH_MAPPER=$tmp/mapper OMARCHY_SPLASH_SYSTEMCTL=$tmp/bin/systemctl OMARCHY_SPLASH_STEP=0.01 \
++    "$LATE" >"$tmp/late.log" 2>&1
++}
++rm -rf "$run" "$tmp/mapper"; mkdir -p "$run" "$tmp/sysroot/etc" "$tmp/mapper"
++: >"$tmp/mapper/root"
++# Mac /etc/crypttab lists root even though the initramfs already unlocked it.
++printf 'root UUID=x none luks\n' >"$tmp/sysroot/etc/crypttab"
++sleep 60 & session=$!
++echo "$session" >"$run/session.pid"
++: >"$run/ready"
++: >"$run/shm"
++late
++u=$tmp/units
++[[ ! -e $run/shm ]] || fail "the late hook clears the shm marker so real root /dev/shm is never unmounted"
++[[ $(readlink "$u/plymouth-start.service") == /dev/null && $(readlink "$u/omarchy-mac-plymouth-handoff.service") == /dev/null ]] ||
++  fail "the late hook masks Plymouth's boot splash and the Plymouth handoff for this boot"
++grep -Fxq 'ExecStartPre=-/usr/lib/omarchy/mac-boot/splash-cgroup' "$u/omarchy-splash-stop.service" &&
++  grep -Fxq 'ExecStart=-/bin/sh /usr/share/omarchy/default/splash/stop' "$u/omarchy-splash-stop.service" &&
++  grep -q '^After=.*omarchy-mac-first-boot.service' "$u/omarchy-splash-stop.service" ||
++  fail "the stop unit moves the splash into init.scope and runs omarchy-settings' stop after first boot" "$(cat "$u/omarchy-splash-stop.service")"
++grep -Fxq 'After=omarchy-splash-stop.service' "$u/omarchy-mac-external-displays.service.d/50-omarchy-mac-splash.conf" ||
++  fail "external displays release after the splash stops"
++for target in graphical multi-user emergency rescue; do
++  [[ -L $u/$target.target.wants/omarchy-splash-stop.service ]] || fail "$target.target wants the stop"
++done
++[[ $(readlink "$u/graphical.target.wants/omarchy-splash-hold.service") == /etc/systemd/system/omarchy-splash-hold.service ]] &&
++  grep -Fxq 'ExecStartPre=-/usr/lib/omarchy/mac-boot/splash-cgroup' "$u/omarchy-splash-hold.service.d/50-omarchy-mac-splash.conf" ||
++  fail "graphical.target wants omarchy-settings' hold, which moves the splash first"
++[[ ! -e $tmp/systemctl.log ]] || fail "an already-unlocked root in crypttab keeps the splash up"
++
++printf 'root UUID=x none luks\ndata UUID=y none luks\n' >"$tmp/sysroot/etc/crypttab"
++late
++grep -Fxq "systemctl stop omarchy-mac-splash.service" "$tmp/systemctl.log" && [[ ! -e $u/omarchy-splash-stop.service ]] ||
++  fail "an un-opened volume in crypttab takes the splash down"
++printf '# none\n' >"$tmp/sysroot/etc/crypttab"
++kill "$session"; wait "$session" 2>/dev/null || true; rm -f "$run/console"
++late
++grep -q "not running" "$tmp/late.log" && [[ -L $u/plymouth-start.service ]] || fail "a splash that is gone is not left to the real root, and Plymouth stays masked"
++pass "the late hook leaves the splash to the real root's stop and hold, ignores already-open crypttab entries, or takes it down"
++
++# ── initrd stop helper ──────────────────────────────────────────────────────
++rm -rf "$run" "$tmp/stop-cg" "$tmp/stop-proc" "$tmp/awake-ctrl"
++mkdir -p "$run" "$tmp/stop-cg" "$tmp/stop-proc"
++printf 'on\n' >"$tmp/awake-ctrl"
++printf '%s\n' "$tmp/awake-ctrl" >"$run/awake"
++( trap 'exit 0' TERM; sleep 30 ) & sway_fake=$!
++( wait "$sway_fake" 2>/dev/null || true ) & sess_fake=$!
++mkdir -p "$tmp/stop-proc/$sway_fake" "$tmp/stop-proc/$sess_fake"
++printf 'sway\n' >"$tmp/stop-proc/$sway_fake/comm"
++printf 'session\n' >"$tmp/stop-proc/$sess_fake/comm"
++printf '%s\n%s\n' "$sess_fake" "$sway_fake" >"$tmp/stop-cg/cgroup.procs"
++printf '%s\n' "$sess_fake" >"$run/session.pid"
++OMARCHY_SPLASH_RUN=$run OMARCHY_SPLASH_CGROUP=$tmp/stop-cg OMARCHY_SPLASH_PROC=$tmp/stop-proc \
++  OMARCHY_SPLASH_STEP=0.01 OMARCHY_SPLASH_STOP_STEPS=50 "$STOP"
++wait "$sess_fake" 2>/dev/null || true
++[[ -e $run/stopping && ! -e $run/session.pid && $(cat "$tmp/awake-ctrl") == auto && ! -e $run/awake ]] ||
++  fail "stop signals sway in the cgroup, waits for session exit and restores GPU power control"
++pass "the initrd stop helper shuts sway down cleanly and restores runtime state"
++
++# ── plymouth dispatcher ─────────────────────────────────────────────────────
++grep -Fq '*" omarchy.splash=plymouth "*' "$DISPATCH" && grep -Fq 'exec "$real"' "$DISPATCH" ||
++  fail "omarchy.splash=plymouth reaches Plymouth's own client"
++grep -Fq 'exec "$shim"' "$DISPATCH" && grep -Fq 'systemctl stop omarchy-mac-splash.service' "$DISPATCH" ||
++  fail "the splash's callers reach the stand-in, and quit stops the unit"
++pass "the dispatcher picks Plymouth or the splash from the command line"
++
++# ── cgroup move ─────────────────────────────────────────────────────────────
++mkdir -p "$tmp/cg/svc" "$tmp/cg/init"
++printf '101\n102\n' >"$tmp/cg/svc/cgroup.procs"
++: >"$tmp/cg/init/cgroup.procs"
++OMARCHY_SPLASH_CGROUP=$tmp/cg/svc OMARCHY_SPLASH_INIT_SCOPE=$tmp/cg/init "$CGROUP"
++grep -Fxq 102 "$tmp/cg/init/cgroup.procs" || fail "the splash's processes move into init.scope"
++OMARCHY_SPLASH_CGROUP=$tmp/cg/none OMARCHY_SPLASH_INIT_SCOPE=$tmp/cg/init "$CGROUP" || fail "no splash cgroup is fine"
++pass "the cgroup move puts the splash where omarchy-settings' stop and hold look"
++
++# ── HOOKS drop-in ───────────────────────────────────────────────────────────
++mkdir -p "$tmp/hookdir/usr/lib/initcpio/install"
++compose() {
++  bash -c '
++    HOOKS=($1)
++    sed "s#/usr/lib/initcpio/install/omarchy-mac-splash#$2#" "$3" >"$4/dropin"
++    source "$4/dropin"
++    echo "${HOOKS[*]}"
++  ' bash "$1" "$HOOK" "$DROPIN" "$tmp"
++}
++have() { command -v sway >/dev/null && command -v seatd-launch >/dev/null && command -v quickshell >/dev/null; }
++line=$(compose "base systemd plymouth autodetect kms sd-encrypt filesystems")
++if have; then
++  [[ $line == "base systemd plymouth omarchy-mac-splash autodetect kms sd-encrypt filesystems" ]] || fail "the splash goes right after plymouth: $line"
++  [[ $(compose "base systemd plymouth omarchy-mac-splash kms") == "base systemd plymouth omarchy-mac-splash kms" ]] || fail "the splash is added once"
++  comp=$(bash -c '
++    HOOKS=(base systemd plymouth kms)
++    COMPRESSION=zstd
++    sed "s#/usr/lib/initcpio/install/omarchy-mac-splash#$1#" "$2" >"$3/dropin"
++    source "$3/dropin"
++    echo "${COMPRESSION_OPTIONS[*]}"
++  ' bash "$HOOK" "$DROPIN" "$tmp")
++  [[ $comp == "-19 -T0" ]] || fail "zstd compression options default to -19 -T0: $comp"
++  kept=$(bash -c '
++    HOOKS=(base systemd plymouth kms)
++    COMPRESSION=zstd
++    COMPRESSION_OPTIONS=(-5)
++    sed "s#/usr/lib/initcpio/install/omarchy-mac-splash#$1#" "$2" >"$3/dropin"
++    source "$3/dropin"
++    echo "${COMPRESSION_OPTIONS[*]}"
++  ' bash "$HOOK" "$DROPIN" "$tmp")
++  [[ $kept == "-5" ]] || fail "explicit COMPRESSION_OPTIONS are preserved: $kept"
++fi
++[[ $(compose "base systemd autodetect kms") == "base systemd autodetect kms" ]] || fail "a line without plymouth is left alone"
++[[ $(compose "base udev plymouth autodetect kms") == "base udev plymouth autodetect kms" ]] || fail "a non-systemd line is left alone"
++pass "the HOOKS drop-in adds the splash after plymouth, once, only with its programs"
++
++# ── units ───────────────────────────────────────────────────────────────────
++grep -Fxq 'IgnoreOnIsolate=yes' "$SESSION_UNIT" && grep -Fxq 'SurviveFinalKillSignal=yes' "$SESSION_UNIT" ||
++  fail "the session survives the isolate and PID 1's kill at the switch"
++for unit in "$SESSION_UNIT" "$AGENT_UNIT" "$LATE_UNIT"; do
++  grep -Fxq 'ConditionKernelCommandLine=!omarchy.splash=plymouth' "$unit" &&
++    grep -Fxq 'ConditionPathExists=/etc/initrd-release' "$unit" ||
++    fail "${unit##*/} runs only in the initramfs, and steps aside for omarchy.splash=plymouth"
++done
++grep -q '^Conflicts=.*initrd-switch-root.target' "$AGENT_UNIT" || fail "the agent ends before the switch"
++grep -q '^Before=.*initrd-switch-root.service' "$LATE_UNIT" || fail "the late hook runs before the switch"
++if command -v systemd-analyze >/dev/null; then
++  mkdir -p "$tmp/vroot/usr/lib/systemd/system"
++  cp "$SESSION_UNIT" "$AGENT_UNIT" "$LATE_UNIT" "$tmp/vroot/usr/lib/systemd/system/"
++  out=$(systemd-analyze --root="$tmp/vroot" verify --man=no \
++    /usr/lib/systemd/system/omarchy-mac-splash.service \
++    /usr/lib/systemd/system/omarchy-mac-splash-agent.service \
++    /usr/lib/systemd/system/omarchy-mac-splash-latehook.service 2>&1) ||
++    ! grep -v -e 'not found' -e 'not executable' -e 'Cannot add dependency' -e 'No such file' \
++      -e 'is not an absolute path' -e 'Failed to load' <<<"$out" | grep -q . ||
++    fail "the units verify" "$out"
++fi
++pass "the units survive the switch, stay in the initramfs and verify"
++
++# ── install hook ────────────────────────────────────────────────────────────
++bash -n "$HOOK" || fail "the install hook parses"
++grep -Fq 'add_binary /usr/bin/plymouth /usr/lib/omarchy-mac-splash/plymouth-real' "$HOOK" &&
++  grep -Fq 'add_symlink /usr/bin/plymouth /usr/lib/omarchy-mac-splash/plymouth' "$HOOK" ||
++  fail "the image keeps Plymouth's client behind the dispatcher"
++"$ROOT/install" "$tmp/stage"
++[[ -x $tmp/stage/usr/lib/omarchy/initcpio/splash/agent && -x $tmp/stage/usr/lib/omarchy/mac-boot/splash-cgroup &&
++  $(stat -c %a "$tmp/stage/usr/lib/systemd/system/omarchy-mac-splash.service") == 644 &&
++  $(stat -c %a "$tmp/stage/etc/mkinitcpio.conf.d/96-omarchy-mac-splash.conf") == 644 ]] ||
++  fail "install stages the splash's scripts, unit and drop-in with their modes"
++pass "the install hook keeps Plymouth's client as the fallback, and install stages everything"
+-- 
+2.56.1
+
